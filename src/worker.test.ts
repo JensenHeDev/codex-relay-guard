@@ -1772,6 +1772,7 @@ for (const mode of ['ok', 'wrapped', 'structured', 'wrapped-structured'] as cons
     const waiting = (await w.request('guard.snapshot')).active[0]
     assert.equal(waiting.brakeUnavailable, true)
     assert.equal(waiting.chainCount, 0)
+    assert.equal(waiting.relayOrigin, 'pending')
     f.setLink(successorThread)
     const card = (await w.request('guard.refresh')).active[0]
     assert.equal(card.binding, 'launch')
@@ -1781,6 +1782,8 @@ for (const mode of ['ok', 'wrapped', 'structured', 'wrapped-structured'] as cons
     const restored = await f.mount()
     const bound = (await restored.request('guard.snapshot')).active[0]
     assert.equal(bound.chainCount, 1)
+    assert.equal(bound.relayOrigin, 'verified')
+    assert.equal(initial.recent[0].relayLimit, initial.settings.maxRelaysPerChain)
     const result = await restored.request('guard.brake', {
       key: bound.key, sessionId: successorThread, stateStartedAt: child.stateStartedAt
     })
@@ -1828,9 +1831,11 @@ test('late Chat evidence updates just the original relay, without granting a bra
   f.agents.pop()
   const next = await w.request('guard.refresh')
   assert.deepEqual(next.recent, [{ ...original, outcome: 'relayed' }])
+  assert.equal(next.recent[0].relayLimit, before.settings.maxRelaysPerChain)
   assert.ok(mobileContent(next, [], false).includes('Chat · 接力已投递'))
   assert.equal(next.active[0].brakeUnavailable, true)
   assert.equal(next.active[0].chainCount, 0)
+  assert.equal(next.active[0].relayOrigin, 'pending')
   assert.equal((await w.request('guard.brake', { key: next.active[0].key })).ok, false)
   for (const snapshot of [before, waiting, next]) {
     assert.ok(!JSON.stringify(snapshot).includes(marker))
@@ -2131,6 +2136,7 @@ test('an unknown delivery stays pending and the child inherits the limit across 
   const worker = await f.mount()
   const restored = await worker.request('guard.snapshot')
   assert.equal(restored.active.find((item) => item.terminalId === child.terminalId)?.chainCount, 1)
+  assert.equal(restored.active.find((item) => item.terminalId === child.terminalId)?.relayOrigin, 'pending')
   assert.equal(restored.recent.length, 1)
   await worker.request('guard.setSetting', { key: 'maxRelaysPerChain', value: 1 })
   f.writeDoc(continueDoc(f.host, 'demo', child.terminalId))
@@ -2303,15 +2309,125 @@ for (const start of ['done', 'working']) {
       inputEvent(launch, at) + model.replace(String(now), String(at)) + synthetic + '\n' + testEvidence(at))
     const running = await w.request('guard.refresh')
     assert.equal(running.active[0]?.chain?.step, 2)
+    assert.equal(running.active[0].relayOrigin, 'verified')
+    assert.equal(running.recent[0].stage, 2)
+    assert.equal(running.recent[0].stageTotal, 2)
+    assert.equal(running.recent[0].relayLimit, running.settings.maxRelaysPerChain)
     f.writeDoc(doc(2, launch.match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]))
     appendFileSync(childFile, logEvent('task_complete', at + 1, { turn_id: 'child' }))
     child.state = 'done'
     child.stateStartedAt = at + 1
     const final = await w.request('guard.refresh')
     assert.equal(final.recent[0].outcome, 'done', final.logs[0]?.message)
+    assert.equal(final.recent[0].stage, 2)
+    assert.equal(final.recent[0].chainCount, 1)
+    assert.ok(![...final.active, ...final.finished].some(item => item.chain?.issue))
     assert.equal(launches, 1)
     assert.equal(f.host.callsOf('terminal.sendText').length, 0)
     await w.deactivate()
+  })
+}
+
+for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch', 'approval', 'input', 'conflicting-agent',
+  'natural', 'blocked', 'done', 'model', 'instance', 'missing', 'foreign', 'timeout', 'race', 'budget']) {
+  test('successor-only grant is scoped, bounded and never submits to the source: ' + mode, async () => {
+    const f = makeFixture({ rounds: 18, tokens: 11000 })
+    const cli = mode === 'cli' || mode === 'instance'
+    if (!cli) f.agent.terminalId = null
+    let time = Date.now(), brake = '', instance = cliInstance
+    let stopping: Promise<unknown> | undefined
+    const file = f.addLog(cliThread, 18)
+    appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
+    let engine!: GuardEngine
+    const launches: string[] = []
+    const mount = () => mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => time, desktop: {
+        openPanel: async () => {},
+        terminalInstance: async () => instance,
+        resolveChat: async () => ({ threadId: cliThread, chatId: successorChat, worktreeId: 'fixture', fence: 1, turnAt: time }),
+        linkedThread: chat => chat === successorChat ? cliThread : successorThread,
+        completed: async (_, request) => mode !== 'missing' && request === cliInstance,
+        steer: async (_, text) => { brake = text; return { attempted: true, requestId: cliInstance } },
+        launch: async spec => {
+          if (mode === 'race') stopping = engine.stopChain(savedChain(f.host).id)
+          if (!await spec.canLaunch?.()) throw Error('cancelled')
+          launches.push(spec.prompt)
+          return { surface: 'chat', terminalId: null, terminalCreated: false, promptDelivered: true, chatId: cliInstance }
+        }
+      } })
+    } }, { host: f.host })
+    let worker = await mount()
+    if (mode === 'budget') await engine.setSetting('maxRelaysPerChain', 1)
+    const card = (await engine.refresh()).active[0]
+    assert.ok(card.directTicket)
+    const grant = (ticket: string) => engine.authorizeDirect(windowRef(card), ticket, 'Implement parser', 'Pass parser tests')
+    assert.ok(await grant('old').then(() => false, () => true))
+    if (mode === 'stale') {
+      appendFileSync(file, inputEvent('changed scope', ++time))
+      assert.ok(await grant(card.directTicket!).then(() => false, () => true))
+      assert.equal(brake, '')
+      await worker.deactivate()
+      return
+    }
+    const running = await grant(card.directTicket!)
+    const c = savedChain(f.host)
+    assert.equal(c.phase, 'running', c.issue)
+    assert.ok(c.direct && running.active[0].chain?.direct)
+    assert.equal(running.active[0].relayOrigin, 'verified')
+    assert.ok(!JSON.stringify(running).includes('Implement parser'))
+    assert.ok(await grant(card.directTicket!).then(() => false, () => true))
+    assert.equal(brake, '')
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    if (mode === 'restart') { await worker.deactivate(); worker = await mount(); await engine.refresh() }
+    if (mode === 'stop') await engine.stopChain(c.id)
+    if (mode === 'ignore') await engine.toggleIgnore(card.key, true)
+    if (mode === 'switch') await engine.setSetting('autoRelay', false)
+    if (mode === 'input') appendFileSync(file, inputEvent('change the goal', ++time))
+    if (mode === 'approval') f.agent.state = 'waiting'
+    if (mode === 'conflicting-agent') {
+      const ws = await engine.refresh()
+      assert.equal(ws.active[0]?.branch, 'main')
+      f.agents.push({ ...f.agent, sessionId: successorThread })
+    }
+    if (mode === 'timeout') time += 12 * 3600000
+    if (mode === 'instance') instance = successorThread
+    if (mode === 'model') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
+    if (mode === 'natural') {
+      appendFileSync(file, logEvent('task_complete', ++time, { turn_id: '1' }))
+      f.agent.state = 'done'
+    }
+    await engine.refresh()
+    if (savedChain(f.host).phase === 'running') {
+      const sent = await engine.manualBrake(card.key)
+      assert.ok(sent.ok, sent.message)
+      if (cli) brake = (f.host.callsOf('terminal.sendText')[0] as { text: string }).text
+      assert.ok(brake && !brake.includes('guard-check'))
+      const marker = brake.match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+      appendFileSync(file, inputEvent(brake, ++time) + logEvent('task_complete', ++time, { turn_id: '1' }))
+      f.agent.state = 'done'
+      f.agent.stateStartedAt = time
+      f.writeDoc(['# demo 1/1 ' + (mode === 'done' || mode === 'blocked' ? mode.toUpperCase() : 'CONTINUE'),
+        mode === 'foreign' ? marker.replace(c.marker, cliInstance) : marker, '## 当前进度', 'fixed',
+        '## 已改文件', 'src/parser.ts', '## 验证结果', 'passed', '## 下一步清单', 'test parser'].join('\n'))
+      if (mode === 'budget') await engine.setSetting('maxRelaysPerChain', 10)
+    }
+    await engine.refresh()
+    await engine.refresh()
+    await stopping
+    const end = savedChain(f.host)
+    const allowed = ['chat','cli','restart','budget'].includes(mode)
+    assert.equal(launches.length, Number(allowed), end.issue ?? end.phase)
+    if (allowed) {
+      assert.ok(launches[0].includes('Implement parser') && launches[0].includes('Pass parser tests'))
+      assert.ok(launches[0].includes('xhigh') && !launches[0].includes('等待用户确认'))
+      assert.equal(end.count, 1)
+      assert.equal(end.max, mode === 'budget' ? 1 : 24)
+      assert.ok(!end.parent && !end.file && end.marker !== c.marker && end.direct)
+    } else {
+      assert.equal(end.phase, mode === 'done' ? 'done' : 'paused', end.issue)
+      assert.ok(!JSON.stringify(end).includes('Implement parser'))
+    }
+    await worker.deactivate()
   })
 }
 
@@ -2388,7 +2504,9 @@ for (const mode of ['late', 'timeout', 'restart', 'wait-ok', 'wait-expired', 'wa
       if (mode === 'ignore') await engine.toggleIgnore(card.key, true)
       if (mode === 'stop') await engine.stopChain(id)
       if (pending || mode === 'late' || mode === 'restart' || mode === 'empty-work' || mode === 'no-check') {
-        await engine.refresh()
+        const verified = (await engine.refresh()).active[0]
+        assert.equal(verified.relayOrigin, 'verified')
+        assert.equal(verified.chain?.count, 0)
         assert.equal(savedChain(f.host).phase, 'running')
         time += 130000
         if (mode !== 'empty-work') appendFileSync(file, mode === 'no-check' ?
@@ -2541,6 +2659,9 @@ test('continuous CLI brake uses its stage marker and closes only after a matchin
   appendModel(f.file, 'lab/general', 'medium', f.at)
   appendFileSync(f.file, testEvidence(f.at))
   const card = (await f.worker.request('guard.refresh')).active[0]
+  assert.equal(card.relayOrigin, 'verified')
+  assert.equal(card.chain?.step, 1)
+  assert.equal(card.chain?.count, 0)
   const result = await f.worker.request('guard.brake', { key: card.key, sessionId: card.sessionId!,
     stateStartedAt: card.stateStartedAt })
   assert.ok(result.ok, result.message)

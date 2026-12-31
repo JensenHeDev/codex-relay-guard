@@ -45,6 +45,8 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     orca.panels.handle('guard.brake', async ({ key, sessionId, stateStartedAt }) =>
       wake().manualBrake(key, sessionId, stateStartedAt)),
     orca.panels.handle('guard.authorize', ({ ref, plan }) => wake().authorize(ref, plan)),
+    orca.panels.handle('guard.authorizeDirect', ({ ref, ticket, scope, acceptance }) =>
+      wake().authorizeDirect(ref, ticket, scope, acceptance)),
     orca.panels.handle('guard.stopChain', ({ id }) => wake().stopChain(id)),
     orca.panels.handle('guard.prepareCli', ({ key, stateStartedAt }) => wake().prepareCli(key, stateStartedAt)),
     orca.panels.handle('guard.bindCli', ({ ticket, thread }) => wake().bindCli(ticket, thread)),

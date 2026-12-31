@@ -1,5 +1,21 @@
 # Changelog · 版本变更
 
+## [0.12.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0)
+
+### Verified relays and the community listing
+
+- A verified working Chat or CLI can authorize direct successors for one task. The original turn receives no extra input. A matching stop and fresh `CONTINUE` are required. Strict first windows, read-only audits and stage plans keep their own rules.
+- The sidebar and phone reports distinguish window origin, relay budget, stage, pending verification and closing progress. History retains the budget at the time of the event.
+- Stage verification recognizes isolated Python checks and additional wrappers. Failed, unfinished and conflicting receipts cannot establish success.
+- Added a bilingual cover, native light and dark previews and linked nine-chapter manuals. The eight host capabilities and both off-by-default switches are unchanged.
+
+### 可核验的接力与商店展示
+
+- 已核实的运行中 Chat 或 CLI 可按任务范围与验收要求单独授权后继。不会向原窗追加输入，只有刹车后核实本次 `CONTINUE` 才直接执行。保留严格首窗确认、只读审计与阶段计划规则。
+- 侧栏和手机摘要区分首窗、接力次数与预算、阶段、待核对和收尾状态，历史记录保留当时预算。
+- 阶段验收支持隔离 Python 和更多常见包装方式，拒绝失败、未结束和互相矛盾的回执。
+- 加入双语封面、原生深浅色预览和九章双语说明书。沿用八项宿主权限，新装默认关闭自动守护与接力。
+
 ## [0.11.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0)
 
 ### Community directory review and quick start

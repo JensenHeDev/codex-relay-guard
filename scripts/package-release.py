@@ -11,8 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "orca-plugin.json", "package.json", "tsconfig.json", "LICENSE", "assets/icon.png",
     "README.md", "README.en.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md",
-    "docs/en/README.md", "docs/zh-CN/README.md",
-    "docs/en/QUICKSTART.md", "docs/zh-CN/QUICKSTART.md",
+    "assets/store/crg-orca-cover.jpg", "assets/store/relay-dark.png", "assets/store/relay-light.png",
+    *(f"docs/{locale}/{chapter}.md" for locale in ("en", "zh-CN") for chapter in (
+        "README", "QUICKSTART", "INSTALL", "PANEL", "RELAY", "CHECKS", "STATUS", "MODELS", "MOBILE", "INTERNALS"
+    )),
     "assets/github/crg-hero-banner-en.jpg", "assets/github/crg-hero-banner-zh.jpg",
     "assets/github/crg-social-preview-en.png", "assets/github/crg-social-preview-zh.png",
 }

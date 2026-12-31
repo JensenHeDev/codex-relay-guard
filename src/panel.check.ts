@@ -1,6 +1,7 @@
 // Named scenarios for `orca plugin check` and `orca plugin shot --scenario <name>`.
 // Uses synthetic, anonymized data only.
 import { defineCheck } from 'orca/testing'
+import { closingLabel } from './closing'
 import { DEFAULT_SETTINGS, type ComplianceSample, type GuardSnapshot } from './protocol'
 
 const NOW = Date.now()
@@ -357,9 +358,86 @@ export function chainCard(): GuardSnapshot['active'][number] {
     userRoles: 2, instructionRoles: 0, programTools: 8, binding: 'host', roundStatus: 'in_range', canAuthorize: true }
 }
 
+export function relayWindows(language: GuardSnapshot['settings']['language'] = 'zh-CN') {
+  const snap = dashboard(language)
+  const [first, regular, near, last, full, plan] = snap.active
+  for (const [i, item] of snap.active.entries()) {
+    item.binding = i ? 'launch' : 'host'
+    item.relayOrigin = i ? 'verified' : 'first'
+    item.chainCount = [0, 3, 20, 23, 24, 5][i]
+    item.project = ['alpha', 'beta', 'catalog', 'delta', 'export', 'flux'][i]
+  }
+  regular.branch = 'feature/export-large-collections-2026'
+  near.project = 'catalog-with-a-very-long-project-name'
+  last.project = language === 'en' ? 'delta' : '多窗口数据导入和导出工具测试项目'
+  last.terminalId = 'other-000002'
+  full.branch = 'release'
+  first.branch = 'main'
+  plan.chain = { id: 'plan', step: 3, total: 8, count: 5, max: 24, until: NOW + 3600000 }
+  snap.recent = snap.recent.map((r, i) => ({ ...r, relayLimit: i ? 12 : 24 }))
+  return snap
+}
+
+export function relayIssues(language: GuardSnapshot['settings']['language'] = 'zh-CN') {
+  const snap = relayWindows(language)
+  const [closing, paused, pending, over] = snap.active
+  const reason = closingLabel('responding', NOW, NOW, language)
+  Object.assign(closing, { health: 'braked', warned: true, rounds: 75, roundStatus: 'in_range',
+    userRoles: 2, brakeUnavailable: true, healthReason: reason, brakeReason: reason,
+    closing: { phase: 'responding', since: NOW } })
+  paused.chain = { id: 'paused', step: 2, total: 8, count: 3, max: 24, until: NOW,
+    issue: language === 'en' ? 'Check the original window.' : '请核对原窗口' }
+  pending.relayOrigin = 'pending'
+  pending.binding = 'observed'
+  pending.brakeUnavailable = true
+  over.chainCount = 25
+  snap.active = [closing, paused, pending, over]
+  snap.summary.activeCount = 4
+  return snap
+}
+
+function relayHistory(language: GuardSnapshot['settings']['language']) {
+  const snap = dashboard(language, 30)
+  snap.recent[0] = { ...snap.recent[0], stage: 3, stageTotal: 8, chainCount: 5, relayLimit: 24, surface: 'chat' }
+  snap.recent[1] = { ...snap.recent[1], chainCount: 21, relayLimit: 24, outcome: 'needs_review' }
+  snap.recent[2] = { ...snap.recent[2], chainCount: 12, relayLimit: 12, outcome: 'chain_limit' }
+  return snap
+}
+
+function closingCard(language: GuardSnapshot['settings']['language']) {
+  const snap = relayIssues(language)
+  snap.active = snap.active.slice(0, 1)
+  snap.summary = { activeCount: 1, warningCount: 1, alertCount: 0, maxUsagePct: 100 }
+  return snap
+}
+
+export function directCards(language: GuardSnapshot['settings']['language']) {
+  const snap = relayWindows(language)
+  const [first, regular, , , , plan] = snap.active
+  first.directTicket = 'sample'
+  first.canAuthorize = true
+  first.terminalId = null
+  regular.chain = { direct: true, id: 'direct', count: 3, max: 24, step: 1, total: 1, until: NOW + 3600000 }
+  regular.branch = 'feature/export'
+  snap.active = [first, regular, plan]
+  return snap
+}
+
 export default defineCheck({
+  direct: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => directCards('zh-CN') } },
+  direct_en: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => directCards('en') } },
+  relay_windows: { requests: { 'guard.snapshot': () => relayWindows() } },
+  relay_windows_en: { requests: { 'guard.snapshot': () => relayWindows('en') } },
+  relay_issues: { requests: { 'guard.snapshot': () => relayIssues() } },
+  relay_issues_en: { requests: { 'guard.snapshot': () => relayIssues('en') } },
+  closing_card: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => closingCard('zh-CN') } },
+  closing_card_en: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => closingCard('en') } },
   dashboard: { requests: { 'guard.snapshot': () => dashboard() } },
   dashboard_en: { requests: { 'guard.snapshot': () => dashboard('en') } },
+  relay_history: { persisted: { plugin: { recentOpen: true } },
+    requests: { 'guard.snapshot': () => relayHistory('zh-CN') } },
+  relay_history_en: { persisted: { plugin: { recentOpen: true } },
+    requests: { 'guard.snapshot': () => relayHistory('en') } },
   history_full: { persisted: { plugin: { recentOpen: true } },
     requests: { 'guard.snapshot': () => dashboard('en', 30) } },
   settings_open: { persisted: { plugin: { settingsOpen: true } },
@@ -379,6 +457,7 @@ export default defineCheck({
     ...emptySnapshot, active: [undefined, '本窗未核实成功的检查结果，请人工复核'].map((issue, i) => ({
       ...chainCard(), key: 'sess:chain-' + i, project: 'demo-parser-' + i,
       sessionId: '00000000-0000-4000-8000-00000000000' + i, canAuthorize: false,
+      chainCount: 17, relayOrigin: 'verified', binding: 'launch',
       chain: { id: 'chain-' + i, step: 16, total: 24, count: 17, max: 48, until: NOW + 3600000, ...(issue ? { issue } : {}) }
     })), summary: { activeCount: 2, warningCount: 1, alertCount: 0, maxUsagePct: 36 }
   }) } },

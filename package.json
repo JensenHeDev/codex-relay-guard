@@ -1,7 +1,13 @@
 {
   "name": "codex-relay-guard",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
+  "author": {
+    "name": "JensenHeDev",
+    "url": "https://github.com/JensenHeDev"
+  },
+  "repository": "https://github.com/JensenHeDev/codex-relay-guard",
+  "homepage": "https://github.com/JensenHeDev/codex-relay-guard#readme",
   "license": "MIT",
   "description": "Multi-window Codex monitoring, model-aware guardrails and verified handoffs for Orca.",
   "scripts": {

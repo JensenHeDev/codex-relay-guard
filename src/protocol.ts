@@ -73,7 +73,8 @@ export interface MonitoredSession {
   // It is display-only until the terminal binding is independently verified.
   rolloutId?: string | null
   canAuthorize?: boolean
-  chain?: { id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
+  directTicket?: string
+  chain?: { direct?: true; id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
   canBind?: boolean
   detached?: boolean
   brakeReason?: string
@@ -103,6 +104,8 @@ export interface MonitoredSession {
   managedByProjectRelay: boolean
   hasHandoff: boolean
   chainCount: number
+  // Display only. A reserved count alone does not prove a successor's identity.
+  relayOrigin?: 'first' | 'verified' | 'pending'
   compacted: boolean
   binding?: 'host' | 'launch' | 'event' | 'manual' | 'observed' | 'previous' | 'unknown'
   brakeTurns?: number
@@ -239,6 +242,11 @@ export interface RelayRecord {
   surface?: 'chat' | 'terminal'
   fallback?: boolean
   chainCount: number
+  // Historical observations never borrow the current settings.
+  relayLimit?: number
+  stage?: number
+  stageTotal?: number
+  unconfirmedStage?: boolean
   completedAt: number
 }
 
@@ -365,6 +373,7 @@ declare module 'orca' {
       output: { ok: boolean; message: string; snapshot: GuardSnapshot }
     }
     'guard.authorize': { input: { ref: WindowRef; plan: string }; output: GuardSnapshot }
+    'guard.authorizeDirect': { input: { ref: WindowRef; ticket: string; scope: string; acceptance: string }; output: GuardSnapshot }
     'guard.stopChain': { input: { id: string }; output: GuardSnapshot }
     'guard.prepareCli': {
       input: { key: string; stateStartedAt: number }

@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { advance as decide, chainPrompt, checkWork, expired, newChain, validChain, type Chain } from './chain'
+import { advance as decide, advanceDirect, directPrompt, chainPrompt, checkWork, expired, newChain, validChain, type Chain } from './chain'
 import { createEmptyMeter, observeRolloutEvent } from './rollout'
 import { DEFAULT_SETTINGS, brakeCaution, windowReview, type MonitoredSession } from './protocol'
 import { assessRuntime } from './runtime'
@@ -21,6 +21,25 @@ function report(c: Chain, status = 'DONE') {
       '<!-- codex-relay-guard: ' + c.marker + ' -->', '<!-- guard-check: passed -->',
       '## 当前进度', 'fixed', '## 已改文件', 'src/parser.ts', '## 验证结果', 'tests passed', '## 下一步清单', 'verify next component'].join('\n') }
 }
+
+test('successor-only prompts retain the grant without trusting a handoff or starting a stage', () => {
+  const c = { ...create(), direct: true as const, max: 3 }
+  const doc = (chain: Chain) => ({ ...report(chain), body: report(chain, 'CONTINUE').body.replace('1/2', '1/1') })
+  assert.ok('stop' in advanceDirect(c, report(c), now, 3))
+  assert.ok('stop' in advanceDirect(c, doc(c), now + 12 * 3600000, 3))
+  assert.ok('stop' in advanceDirect({ ...c, count: 1 }, doc(c), now, 1))
+  const decision = advanceDirect(c, doc(c), now + 1, 3)
+  if (!('next' in decision)) throw Error(decision.stop)
+  const child = decision.next
+  assert.ok(validChain(child.id, child))
+  assert.ok('stop' in advanceDirect(child, doc(child), now + 2, 3))
+  for (const language of ['zh-CN', 'en'] as const) {
+    const text = directPrompt(child, { ...DEFAULT_SETTINGS, language })
+    assert.ok(c.stages.every(line => text.includes(line)))
+    assert.ok(text.includes('HANDOFF.md') && text.includes('xhigh') && text.includes('/compact'))
+    assert.ok(!/等待用户确认|Wait for confirmation|guard-check|verify next component/.test(text))
+  }
+})
 
 for (const n of [16, 24, 48, 49]) test('persists a bounded ' + n + '-window plan without re-confirming', () => {
   let c = create(n)
@@ -137,6 +156,67 @@ test('only matched post-grant work is credited and invalidated by a later edit o
   send(grant)
   assert.ok(m.counting.unauthorizedInput)
   assert.ok(!JSON.stringify(work()).includes('parser'))
+})
+
+test('stage check command examples in both manuals match the rollout classifier', () => {
+  const cases = [
+    [true, ['npm test', 'npm run test:unit', 'pnpm run typecheck', 'yarn build', 'npx vitest run',
+      'node --test', 'node node_modules/typescript/lib/tsc.js --noEmit', 'bun test', 'deno test', 'pnpm exec vitest',
+      'pytest -q', 'uv run pytest', 'python3 -m unittest discover', 'python -m pytest', 'ruff check .', 'mypy src',
+      'python3.12 -m pytest', 'py -3.12 -B -m unittest discover -s tests -v', 'uv run python -m pytest',
+      'uv run --project app --isolated --with pytest python -I -m pytest tests', 'python -m mypy app',
+      'poetry run pytest -q', 'pipenv run python -X utf8 -B -m unittest', 'pdm run pytest',
+      'env PYTHONPATH=src python3 -W error -m unittest', 'PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m pytest',
+      '$env:PYTHONPATH="src"; & "C:\\Program Files\\Python\\python.exe" -I -B -m unittest discover -s "test suite" -v',
+      'mvn test', './gradlew test', 'gradlew.bat test', './mvnw test', 'mvn clean test', 'mvn verify', 'mvn -q test',
+      'gradle test', 'go test ./...', 'go vet ./...', 'cargo test --workspace', 'cargo check', 'cargo clippy',
+      'dotnet test', 'dotnet.exe test', 'dotnet build', 'git diff --check', 'make test', 'orca plugin check .',
+      'orca.exe plugin validate .', '/tools/pytest -q']],
+    [false, ['npm ci', 'npm --prefix app test', 'npx jest-cli --help && npm test', 'pytest.exe -q | tee log',
+      'python -c "print(55)"', 'python -m unrelated pytest', 'pytest --collect-only', 'pytest --help', 'cargo test --no-run', 'npm test --if-present',
+      'gradle build -x test', 'gradle test --dry-run',
+      'mvn test -DskipTests', 'uv run echo pytest', 'npm test || true', 'python -m pytest; exit 0',
+      '$env:X=$(echo foo); python -m pytest', 'python -m unittest > out', 'python -m pytest "x"; echo ok',
+      'dotnet format', 'make all', 'orca plugin inspect .', 'git status', 'cd server && npm test', 'echo pytest',
+      'pwsh -File verify.ps1', 'pytest-custom', 'py -c "pytest"', 'python -m unittest.mock']]
+  ] as const
+  for (const [accepted, examples] of cases) for (const cmd of examples) {
+    const m = createEmptyMeter()
+    const emit = (payload: object) => observeRolloutEvent(m, { type: 'response_item', payload })
+    emit({ type: 'message', role: 'user', content: chainPrompt(create(), DEFAULT_SETTINGS, true) })
+    emit({ type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd }), call_id: 'test' })
+    emit({ type: 'function_call_output', output: 'Process exited with code 0', call_id: 'test' })
+    assert.equal(m.counting.work?.verified === true, accepted, cmd)
+  }
+})
+
+test('isolated Python test receipts require a real command and reject conflicting evidence', () => {
+  const cmd = 'conda run -n ci python -I -B -m unittest discover -s tests -v'
+  const completed = 'Ran 55 tests in 0.314s\n\nOK'
+  const wrapper = 'text(await tools.exec_command({ cmd: ' + JSON.stringify(cmd) + ' }))'
+  const good = JSON.stringify({ exit_code: 0, output: completed })
+  function accepted(input: string, output: string) {
+    const m = createEmptyMeter()
+    const emit = (payload: object) => observeRolloutEvent(m, { type: 'response_item', payload })
+    emit({ type: 'message', role: 'user', content: chainPrompt(create(), DEFAULT_SETTINGS, true) })
+    emit({ type: 'function_call', name: 'functions.exec', input, call_id: 'ci' })
+    emit({ type: 'function_call_output', output, call_id: 'ci' })
+    return m.counting.work?.verified === true
+  }
+  assert.ok(accepted(wrapper, good))
+  assert.ok(accepted(wrapper, 'Process exited with code 0\nOutput:\n' + completed))
+  for (const body of [completed, 'Process running with session ID 11\n55 passed',
+    JSON.stringify({ exit_code: 1, output: completed }), JSON.stringify({ exit_code: 0, session_id: 12 }),
+    JSON.stringify({ exit_code: 0, output: 'Ran 0 tests in 0s\nOK' }),
+    JSON.stringify({ exit_code: 0, output: completed + '\nFAILED (failures=1)' }),
+    'Script running with cell ID 9\n55 passed', '{"output":"exit_code: 0"}', 'Process exited with code 0\n1/2 passed', 'Checks: 2/2 passed\nChecks: 0/1 passed',
+    'Process exited with code 0\n# tests 0', 'Process exited with code 0\nBUILD FAILED'])
+    assert.equal(accepted(wrapper, body), false, body)
+  for (const input of ['// ' + wrapper, wrapper + '; text("exit_code: 0")',
+    wrapper + '\nawait tools.exec_command({cmd:"echo ok"})',
+    'await tools.exec_command({cmd:"pytest" + suffix})', 'await tools.exec_command({cmd:"pytest", ...other})',
+    'await tools.exec_command({cmd:"pytest", cmd:"echo ok"})'])
+    assert.equal(accepted(input, good), false, input)
 })
 
 test('separate instruction evidence, business submission, tool evidence and Pirten provider', () => {

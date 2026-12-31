@@ -1,0 +1,55 @@
+# Sidebar and settings
+
+[Manual](README.md) · [简体中文](../zh-CN/PANEL.md) · [Home](../../README.en.md) · v0.12.0
+
+Open the sidebar from **Codex** in the status bar or the command palette. Palette commands can also refresh the monitor or toggle protection.
+
+## Settings
+
+**New installs start in monitoring mode.** Auto guard and Automatic relay are both off by default. Review active windows, then enable Auto guard in Settings for stop prompts. Also enable Automatic relay to allow verified successors. Upgrades of the same copy preserve explicitly saved choices. Unset switches default to off.
+
+The first setting in Orca is **界面与指令语言 / Language**. These are the twelve host settings.
+
+| Key | Default | Behavior |
+| --- | --- | --- |
+| `language` | `zh-CN` | Simplified Chinese or `en` for English |
+| `enabled` | off | Enables automatic stop requests and relays |
+| `autoRelay` | off | Allows verified successor launches |
+| `warningRounds` | 75 | Response threshold, 10–95 |
+| `warningTokensK` | 150 | Peak context threshold, 40–240 thousand tokens |
+| `stallMinutes` | 5 | Flag no progress after 2–60 minutes |
+| `maxRelaysPerChain` | 24 | 1–48 successor launches, excluding the initial window |
+| `pollIntervalSec` | 5 | Active scan cadence, 3–60 seconds |
+| `notifyOnEvents` | on | Desktop notifications for key events |
+| `strictModelAliases` | empty | Additional exact model IDs, up to 512 characters in total |
+| `defaultModel` | `gpt-6.3-astra` | Model for new tasks, up to 64 characters |
+| `defaultEffort` | `auto` | Model default for general models. Strict models use `xhigh` |
+
+Two sidebar preferences live in private storage. `launchSurface` defaults to `chat` and can be changed to `terminal`. `mobileReport` defaults to enabled and requires a registered folder. Clearing history leaves these preferences and delivery safeguards intact.
+
+Switching languages preserves workspace selection, drafts and authorization. Newly generated instructions, summaries and notifications use the selected language. Historical events retain their original text. Project names, user input and external errors are not translated. Static manifest commands use bilingual labels.
+
+## Read the panel
+
+**Active** counts all displayed windows whose host state is working, waiting or blocked. This includes stalled windows and ignored windows. Ignored is a subset of active and is excluded from the highest guarded usage and automatic interventions. **Finished** counts every displayed card whose host state is `done`, including pending verification, interruptions awaiting dismissal and follow-ups. Their sum is the full list size before filters. Healthy completions may leave the desktop list. The status bar tooltip uses the same counts. The review strip counts only its own subset. Historical samples have a separate denominator.
+
+The **Settings / 守护设置** section starts closed. Open it for language, automatic protection, automatic relays, native Chat, mobile reports and the rules and paths section. The panel remembers this layout locally. Pause, invalid model and report errors remain visible when closed. Select the metrics row for sample counts, uncertain cases, the observation start and the strict comparison. Output is measured in tokens per second.
+
+**Recent relays** previews the two latest results when available. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
+
+Windows start in a compact, risk-first list. Expand one row for details. With one to four windows, **Full cards** restores the review strip and detailed cards. **Compact** returns to the list. This preference is remembered. At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
+
+Each compact row shows separate meters for assistant responses and context. A typical new task keeps initial target shortfalls inside the details. At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 150K threshold, 149,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
+
+- **Locate Chat** verifies the workspace and session, then opens only the workspace. Orca 1.4.329 has no Host API to select a specific Chat tab. Another tab may still be active. Select the tab yourself and check the identifier and last task before pasting. **Locate terminal** requests focus for a verified terminal. Neither action sends input. Results show the action, time, project and short identifier on the originating row. Dismiss them manually or wait five seconds for a focused terminal and ten for other outcomes.
+- **Ignore** suspends automatic handling for the selected window. **Dismiss** removes a specific finished notice or follow-up. Neither closes a terminal. A fresh event or resumed task can change the card again.
+
+## Read relay progress
+
+**First window** marks a verified starting point. A count of 3/24 means three successors have opened and 21 remain. The initial window is excluded. **Stage 3/8** is a position in the plan. **Direct continuation** covers one task. A warning appears at 80% or with one relay left. Reaching or exceeding the limit prevents another relay. Pausing leaves in-flight work alone.
+
+A pending review means the link is uncertain. Check the original before opening anything. Ended and detached cards show the last count. History retains the budget recorded then. Normal closing shows the outstanding event while actual risks stay visible.
+
+---
+
+[Install, update and roll back](INSTALL.md) ← [Contents](README.md) → [Choose a relay mode](RELAY.md)

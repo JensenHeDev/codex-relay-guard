@@ -1,5 +1,6 @@
 // Read-only local Codex session JSONL parser, rollout matcher, project-relay avoidance,
 // HANDOFF.md classifier, and Pirten-compliant prompt builders.
+import { checkInvocation } from './check-command'
 import { observeShell, unfinishedCommand, type ShellHints } from './background'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -190,19 +191,14 @@ function programmingCall(payload: Record<string, unknown>) {
 
 function workKind(payload: Record<string, unknown>): 'edit' | 'check' | 'read' {
   const name = String(payload.name ?? '')
-  const raw = String(payload.input ?? payload.arguments ?? '').slice(0, 32768)
+  const input = String(payload.input ?? payload.arguments ?? '')
+  const raw = input.slice(0, 32768)
   const wrapper = /^(?:functions\.)?exec$/.test(name)
   if (/^(?:mcp__)?agy_fast(?:__|\.)run_checks$/.test(name) ||
       (wrapper && /\btools\.mcp__agy_fast__run_checks\s*\(/.test(raw))) return 'check'
   if (/^(?:functions\.)?(?:shell_command|shell|exec_command)$/.test(name) ||
       (wrapper && /\btools\.exec_command\s*\(/.test(raw))) {
-    // A quoted example in a search, a file write or a shell echo is not a test.
-    const command = /["']?\b(?:cmd|command)["']?\s*:\s*["'\x60]([^"'\x60]+)/.exec(raw)?.[1] ?? raw
-    const executable = command.trim().replace(/^(?:[a-z]:)?(?:[^\s"';&|]+[\\/])/i, '')
-    if (!/[;&|\r\n]/.test(executable) &&
-        (/^(?:vitest|jest|pytest|tsc|eslint|ruff|mypy)\b/i.test(executable) ||
-         /^(?:npm|pnpm|yarn|bun|deno|cargo|go|dotnet|uv|gradle|mvn|make|python3?|node|npx|git|orca(?:\.exe)?)\s+(?:(?:run|plugin|-m|diff|[^\s]*tsc\.js)\s+)?(?:--)?(?:tests?|check|typecheck|lint|build|validate|pytest|unittest|noEmit|vitest|jest|tsc)\b/i.test(executable)))
-      return 'check'
+    if (input.length === raw.length && checkInvocation(raw, wrapper)) return 'check'
   }
   if (!/HANDOFF\.md/i.test(raw) && (/(?:^|[._])(?:apply_patch|apply_edits)$/.test(name) ||
       (wrapper && /\btools\.(?:apply_patch|mcp__agy_fast__apply_edits)\s*\(/.test(raw)))) return 'edit'
@@ -211,14 +207,32 @@ function workKind(payload: Record<string, unknown>): 'edit' | 'check' | 'read' {
 
 // Classify bounded result metadata in memory. Never persist commands or output.
 // An unfamiliar result cannot attest a successful check.
-function successfulResult(output: unknown) {
-  const text = typeof output === 'string' ? output.slice(0, 16384) : ''
-  if (unfinishedCommand(text) || !text || /(?:exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|\b[1-9]\d* (?:failed|errors?)\b|"isError"\s*:\s*true|^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]|"ok"\s*:\s*false)/im.test(text)) return false
-  if (/exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*0\b/i.test(text)) return true
-  if (typeof output !== 'string' || output.length > text.length) return false
-  const summary = /(?:Checks:\s*)?(\d+)\/(\d+) passed\b/i.exec(text)
-  if (summary) return +summary[1] > 0 && summary[1] === summary[2]
-  return /(?:^\s*[1-9]\d* passed\b|"success"\s*:\s*true|^Success\. Updated the following files|^Applied edits to [1-9])/im.test(text)
+function successfulResult(output: unknown, edit = false) {
+  if (typeof output !== 'string' || !output || output.length > 65536) return false
+  let text = output.replace(/^Script completed\r?\n(?:Wall time: [^\r\n]+\r?\n)?Output:\s*/, '').trim()
+  if (unfinishedCommand(text)) return false
+  let exited = false
+  if (text.startsWith('{')) {
+    try {
+      const result = JSON.parse(text)
+      if (result.isError || result.ok === false || result.success === false || result.session_id != null) return false
+      if ('exit_code' in result) {
+        if (result.exit_code !== 0) return false
+        exited = true
+        text = typeof result.output === 'string' ? result.output : ''
+      }
+    } catch { return false }
+  }
+  if (unfinishedCommand(text) || /^(?:BUILD FAILED|# tests 0|# cancelled [1-9]|\s*FATAL\b)/im.test(text) ||
+      /\b(?:Ran 0 tests?|no tests? (?:ran|collected|found)|collected 0 items|Tests run: 0|0 passed(?!,\s*[1-9])|no tests to run|tests are skipped)\b/i.test(text) ||
+      /\b(?:failures|errors)\s*[:=]\s*[1-9]|\bBUILD FAILURE\b|\b[1-9]\d* (?:failed|errors?)\b/i.test(text) ||
+      /exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|"isError"\s*:\s*true|"ok"\s*:\s*false/i.test(text) ||
+      /^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]/im.test(text)) return false
+  const summaries = [...text.matchAll(/^(?:Checks:\s*)?(\d+)\/(\d+) passed\b/gim)]
+  if (summaries.length) return summaries.every(([, passed, total]) => +passed > 0 && +passed === +total)
+  if (exited || /^(?:Chunk ID: [^\r\n]+\r?\n)?(?:Wall time: [^\r\n]+\r?\n)?(?:Process exited with code 0|exit[_ ]code\s*[:=]\s*0)\b/i.test(text)) return true
+  return edit ? /(?:"success"\s*:\s*true|^Success\. Updated the following files|^Applied edits to [1-9])/im.test(text)
+    : /^\s*[1-9]\d* passed\b/im.test(text)
 }
 
 function recordWork(c: RolloutCursor['counting'], payload: Record<string, unknown>, key: string,
@@ -236,7 +250,7 @@ function recordWork(c: RolloutCursor['counting'], payload: Record<string, unknow
     w.paired++
     if (kind === 'check') w.verified = successfulResult(payload.output)
     if (kind === 'edit') {
-      w.changed ||= successfulResult(payload.output)
+      w.changed ||= successfulResult(payload.output, true)
       w.verified = undefined
     }
   }

@@ -2,7 +2,7 @@ import { translator, fixedMessage } from './messages'
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { closingLabel, closingPhase } from './closing'
 import { uuid } from './chat'
-import { advance, boundInput, chainPrompt, checkWork, expired, handoffRules, handoffSnapshot, newChain, NIGHT, validChain, type Chain } from './chain'
+import { advance, advanceDirect, directPrompt, boundInput, chainPrompt, checkWork, expired, handoffRules, handoffSnapshot, newChain, NIGHT, validChain, type Chain } from './chain'
 import { launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
 import { MobileReport } from './mobile'
 import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliBinding, type CliLaunch } from './cli'
@@ -13,7 +13,7 @@ import {
   type LaunchExpectations, type RolloutCacheEntry
 } from './scanner'
 import { basename } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { type DesktopActions, type DesktopLaunch, desktopActions } from './desktop'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
@@ -398,7 +398,7 @@ export class GuardEngine {
   }
 
   private addRecent(record: Omit<StoredRelay, 'id'>): void {
-    const full: StoredRelay = { id: this.nextId('rel'), ...record }
+    const full: StoredRelay = { id: this.nextId('rel'), relayLimit: this.settings.maxRelaysPerChain, ...record }
     this.store.recent = [full, ...this.store.recent].slice(0, MAX_RECENT_RECORDS)
   }
 
@@ -1386,16 +1386,46 @@ export class GuardEngine {
             (agent.state === 'working' ? !matched.cursor.counting.closed : agent.state === 'done' && meter?.ended &&
               nowMs - rec.stateStartedAt < 3600000 && matched.cursor.counting.completedTask && matched.cursor.counting.completedTask === matched.cursor.counting.lastTaskId &&
               !meter.unmatchedTools && !pendingRound) && this.desktop.submitPlan && this.desktop.resolveChat)
-          if (canAuthorize && matched) this.authorizable.set(key, matched)
+          // Bind the open form to this task, not to a reused tab or to its display name.
+          const directTicket = eligible && complete && matched && rec.sessionId && settings.enabled && settings.autoRelay &&
+            !rec.chainId && !this.busyPath(rec.workspacePath) && !high && !matched.cursor.counting.readOnlyAudit &&
+            !matched.cursor.counting.grantMarker && !!matched.cursor.counting.lastTaskId && !meter?.abnormal &&
+            !meter?.compacted && !meter?.interrupted && !meter?.failed && !meter?.brakeTurns &&
+            !!runtime?.model && !runtime.redline && !runtime.switched && !runtime.effortChanged &&
+            !!meter?.runtime?.effort && relayTarget(settings, meter.runtime).effort === meter.runtime.effort &&
+            rec.rounds < Math.min(settings.warningRounds, NIGHT.rounds) && pressure < Math.min(warningTokens, 150000) &&
+            rec.chainCount < settings.maxRelaysPerChain && !agents.some(a => a !== agent && a.state !== 'done') &&
+            (!launchMarker || (expected && expected.thread === meter.meta?.id && expected.identity === matched.identity &&
+              (agent.terminalId ? rec.cliLaunch?.marker : rec.chatLaunchMarker) === launchMarker)) &&
+            (agent.terminalId ? this.desktop.terminalInstance : this.desktop.linkedThread && this.desktop.completed)
+            ? createHash('sha256').update(JSON.stringify([key, rec.workspaceId, rec.workspacePath, rec.branch, rec.sessionId,
+              rec.stateStartedAt, matched.identity, matched.cursor.counting.lastTaskId, meter.userTurns, meter.userRoles,
+              runtime.model, meter.runtime.effort, rec.chainCount, settings.maxRelaysPerChain])).digest('hex') : undefined
+          if ((canAuthorize || directTicket) && matched) this.authorizable.set(key, matched)
           if (finished && !recent && !short && !continuous && !(canAuthorize && nowMs - rec.stateStartedAt < 3600000)) continue
 
           const activityAt = agent.state === 'working' && (health === 'normal' || health === 'stalled')
             ? stallSince : rec.lastEventAt
           const cards = finished ? nextFinished : nextActive
+          // A receipt can reserve budget before a thread is known. Only label the
+          // current window after matching its launch (or an in-place plan grant).
+          const verifiedLaunch = !!(exact && matched && launchMarker && expected &&
+            expected.thread === matched.meter.meta?.id && expected.identity === matched.identity &&
+            (agent.terminalId ? rec.cliLaunch?.marker === launchMarker : rec.chatLaunchMarker === launchMarker))
+          const verifiedGrant = !!(exact && chain?.parent && matched && (chain.direct ?
+            boundInput(chain, matched.cursor, rec.warned) : matched.cursor.counting.grantMarker === chain.marker) &&
+            chain.file === matched.identity && chain.thread === matched.meter.meta?.id)
+          const relayOrigin: MonitoredSession['relayOrigin'] = chain && !rec.relayed
+            ? (chain.parent ? verifiedGrant : verifiedLaunch && chain.marker === launchMarker) ? 'verified' : 'pending'
+            : rec.chainCount > 0 ? verifiedLaunch ? 'verified' : 'pending'
+            : rec.chainId ? undefined
+            : (launchMarker || rec.cliLaunch || rec.chatLaunchMarker) && !verifiedLaunch ? 'pending'
+            : exact ? 'first' : undefined
           const card: MonitoredSession = {
+            relayOrigin,
             key: rec.key,
-            canAuthorize,
-            chain: chain && !rec.relayed ? { id: chain.id, step: chain.index + 1, total: chain.stages.length,
+            canAuthorize, ...(directTicket ? { directTicket } : {}),
+            chain: chain && !rec.relayed && chain.phase !== 'done' ? { id: chain.id, ...(chain.direct ? { direct: true as const } : {}), step: chain.index + 1, total: chain.direct ? 1 : chain.stages.length,
               count: chain.count, max: chain.max, until: chain.started + NIGHT.hours * 3600000, issue: chain.issue } : undefined,
             workspaceId: rec.workspaceId,
             workspacePath: rec.workspacePath,
@@ -1637,6 +1667,7 @@ export class GuardEngine {
   private async finishChain(c: Chain, issue: string, done = false) {
     issue = fixedMessage(this.settings.language, issue)
     if (this.store.chains[c.id] !== c || c.phase === 'paused' || c.phase === 'done') return
+    const unconfirmedStage = c.phase === 'reserved'
     c.phase = done ? 'done' : 'paused'
     c.issue = issue
     // Keep only fences and a redacted result once authority has ended.
@@ -1646,9 +1677,11 @@ export class GuardEngine {
       rounds: c.thread ? this.store.sessions['sess:' + c.thread]?.rounds ?? 0 : 0,
       contextTokens: c.thread ? this.store.sessions['sess:' + c.thread]?.contextTokens ?? 0 : 0,
       outcome: done ? 'done' : 'blocked', handoffStatus: done ? 'DONE' : 'BLOCKED',
-      relayedToTerminalId: null, chainCount: c.count, completedAt: this.now() })
+      relayedToTerminalId: null, chainCount: c.count, completedAt: this.now(),
+      relayLimit: Math.min(c.max, this.settings.maxRelaysPerChain), ...(c.direct ? {} : { stage: c.index + 1, stageTotal: c.stages.length }),
+      ...(unconfirmedStage ? { unconfirmedStage: true } : {}) })
     await this.saveStore()
-    await this.notify(this.t('Codex 连续任务') + (done ? this.t('完成') : this.t('暂停')) + ' · ' + c.project, issue)
+    await this.notify((c.direct ? this.t('后继直接执行') : this.t('Codex 连续任务')) + (done ? this.t('完成') : this.t('暂停')) + ' · ' + c.project, issue)
   }
 
   async stopChain(id: string) {
@@ -1659,7 +1692,7 @@ export class GuardEngine {
     return this.refresh(true)
   }
 
-  private async chainReady(c: Chain, path: string, excluding?: string) {
+  private async chainReady(c: Chain, path: string, excluding?: string, terminal?: string) {
     if (this.stopped || this.lastError || !this.settings.enabled || !this.settings.autoRelay || this.reservations.has(c.path) ||
         (taskTarget(this.settings, { model: c.target.model, effort: c.target.effort ?? 'auto' }).effort !== c.target.effort) ||
         this.store.chains[c.id] !== c || c.phase !== 'reserved' || expired(c, this.now()) ||
@@ -1668,7 +1701,7 @@ export class GuardEngine {
     const matches = list.workspaces.filter(w => isLocalWorkspace(w.hostId, w.path) && normalizePath(w.path) === c.path)
     if (list.truncated !== false || matches.length !== 1 || matches[0].id !== c.workspace || matches[0].branch !== c.branch) return false
     const live = await this.orca.host.call('agents.list', { workspaceId: c.workspace })
-    if (incompleteList(live) || live.agents.some(a => a.state !== 'done' && (a.sessionId !== excluding || !excluding))) return false
+    if (incompleteList(live) || live.agents.some(a => a.state !== 'done' && (terminal ? a.terminalId !== terminal : a.sessionId !== excluding || !excluding))) return false
     return (await handoffSnapshot(path)).hash === c.before && c.phase === 'reserved' && !this.stopped &&
       this.settings.enabled && this.settings.autoRelay && this.store.chains[c.id] === c
   }
@@ -1683,7 +1716,7 @@ export class GuardEngine {
       if (!await permitted()) throw Error()
       const receipt = await this.desktop.launch({
         workspaceId, path, ...c.target, surface,
-        prompt: markedPrompt(c.marker, chainPrompt(c, this.settings), this.settings.language), canLaunch: permitted
+        prompt: markedPrompt(c.marker, c.direct ? directPrompt(c, this.settings) : chainPrompt(c, this.settings), this.settings.language), canLaunch: permitted
       })
       if (c.phase !== 'reserved' || !receipt.promptDelivered || receipt.fallback || receipt.surface !== surface) throw Error()
       const { terminalId, instance } = receipt
@@ -1708,6 +1741,62 @@ export class GuardEngine {
       await this.finishChain(c, this.t('启动条件变化或回执不明，已停止本链，请核对原窗口，勿重复启动'))
       throw Error(this.t('连续启动未确认，请先核对原窗口'))
     }
+  }
+
+  async authorizeDirect(ref: WindowRef, ticket: string, scope: string, acceptance: string) {
+    await this.ensureLoaded()
+    const card = this.findCard(ref)
+    const rec = this.store.sessions[ref.key]
+    const row = this.authorizable.get(ref.key)
+    const invalid = () => Error(this.t('窗口不再可授权，请刷新'))
+    if (!card?.directTicket || ticket !== card.directTicket || !rec || !row || !card.sessionId ||
+        card.agentState !== 'working' || rec.chainId || rec.relayed || rec.warned || rec.brakePending ||
+        rec.brakeError || this.hasOtherBrake(rec) || this.targets.get(ref.key) !== row ||
+        this.store.deliveries[threadKey(card.sessionId)] || !row.cursor.counting.lastTaskId) throw invalid()
+    if (![scope, acceptance].every(s => typeof s === 'string' && s.trim() && !/[\r\n]/.test(s) && s.length <= 900))
+      throw Error(this.t('请分两栏填写任务范围与验收要求，每栏一行。'))
+    const target = relayTarget(this.settings, row.meter.runtime)
+    const id = threadKey(card.sessionId).slice(7)
+    if (!uuid(id) || !target.effort || row.meter.runtime?.model !== target.model ||
+        row.meter.runtime.effort !== target.effort) throw invalid()
+    const c = newChain(card.workspaceId, card.workspacePath, card.branch, card.project, target,
+      scope + '\n' + acceptance, this.settings, this.now(), (await handoffSnapshot(card.workspacePath)).hash)
+    c.direct = true
+    c.count = rec.chainCount
+    c.parent = c.thread = id
+    c.file = row.identity
+    c.task = c.priorTask = row.cursor.counting.lastTaskId
+    c.priorTurns = row.meter.userTurns
+    c.priorBrakes = row.meter.brakeTurns
+    c.priorRoles = row.meter.userRoles
+    c.startDone = false
+    if (card.terminalId) {
+      const instance = await this.desktop.terminalInstance?.(card.terminalId, card.workspacePath)
+      if (!uuid(instance)) throw invalid()
+      c.terminal = card.terminalId
+      c.instance = instance
+    } else {
+      const link = await this.desktop.resolveChat?.(card.workspacePath, id)
+      if (!link || link.threadId !== id || !uuid(link.chatId)) throw invalid()
+      c.chat = link.chatId
+    }
+    if (rec.chainId || this.busyPath(c.path) || c.count >= c.max || !validChain(c.id, c) ||
+        this.findCard(ref)?.directTicket !== ticket || !boundInput(c, row.cursor, false)) throw invalid()
+    rec.chainId = c.id
+    await this.reserve(c)
+    try {
+      if (!await this.chainReady(c, card.workspacePath, card.sessionId, c.terminal) ||
+          !await this.index.confirmForAction(row) ||
+          !await this.currentBinding(rec, 'working', ref.stateStartedAt, row) ||
+          this.store.chains[c.id] !== c || c.phase !== 'reserved' || rec.warned || rec.brakePending ||
+          rec.brakeError || rec.relayed || !this.settings.enabled || !this.settings.autoRelay) throw invalid()
+      c.phase = 'running'
+      await this.saveStore()
+    } catch {
+      await this.finishChain(c, this.t('窗口不再可授权，请刷新'))
+      throw invalid()
+    }
+    return this.refresh(true)
   }
 
   async authorize(ref: WindowRef, plan: string) {
@@ -1780,7 +1869,7 @@ export class GuardEngine {
     }
     if (!row || !m || !k || !rec.sessionId || rec.brakePending || !m.meta?.id) return late()
     const thread = m.meta.id
-    if (c.parent ? k.grantMarker !== c.marker : k.launchId !== c.marker ||
+    if (c.parent ? !c.direct && k.grantMarker !== c.marker : k.launchId !== c.marker ||
         this.store.expectations[c.marker]?.thread !== thread || this.store.expectations[c.marker]?.identity !== row.identity)
       return late()
     if (!k.lastTaskId || !m.runtime?.model || (rec.warned && !k.guardMarker && !k.closedGuard)) return late()
@@ -1800,7 +1889,11 @@ export class GuardEngine {
     }
     if (protection(check.rule, m.rounds, contextPressure(row), pendingResponse(row)).hard)
       return stop(this.t('已到守护硬上限，禁止继续自动投递'))
+    if (c.direct && (c.count > this.settings.maxRelaysPerChain || m.runtime.effort !== c.target.effort ||
+        (c.parent && c.terminal && await this.desktop.terminalInstance?.(c.terminal, rec.workspacePath) !== c.instance)))
+      return stop(this.t('输入、任务或线程发生变化，请核对范围'))
     if (!done) { delete c.pendingAt; return }
+    if (c.direct && !rec.warned) return stop(this.t('原窗自然结束，不自动开窗'))
     if (!m.ended || !k.closed || k.completedTask !== k.lastTaskId || k.awaitingSnapshot || m.unmatchedTools ||
         (c.target.effort && m.runtime.effort !== c.target.effort) || (rec.warned && k.closedGuard !== rec.marker))
       return late()
@@ -1816,15 +1909,19 @@ export class GuardEngine {
     if (reason || (rec.warned && !(check.rule === 'general' ? rec.generalRelay : rec.canRelay)))
       return stop(reason ?? this.t('刹车前工作量不足'))
     const snap = await handoffSnapshot(rec.workspacePath)
-    if (!snap.hash || snap.hash === c.before) return late()
+    if (!snap.hash || snap.hash === c.before || (c.direct && snap.time <= rec.handoffMtimeBeforeWarn)) return late()
     const verify = async () => await this.index.confirmForAction(row) &&
       await this.currentBinding(rec, 'done', rec.stateStartedAt, row, snap.time) &&
       (await handoffSnapshot(rec.workspacePath)).hash === snap.hash && !rec.brakeError && !rec.brakePending &&
-      (!c.chat || this.desktop.linkedThread?.(c.chat, true) === thread)
+      (!c.chat || this.desktop.linkedThread?.(c.chat, true) === thread) &&
+      (!c.direct || ((!c.terminal || !c.instance ||
+        await this.desktop.terminalInstance?.(c.terminal, rec.workspacePath) === c.instance) &&
+        !rec.ignored && rec.chainId === c.id && rec.marker === c.marker))
     if (!await verify() || c.phase !== 'running') return late()
     if (overdue()) return stop(this.t('无法核实完成状态、绑定或工具返回'))
     if (expired(c, this.now())) return stop(this.t('连续授权已过期'))
-    const decision = advance(c, snap, now, this.settings.maxRelaysPerChain, k.work)
+    const decision = c.direct ? advanceDirect(c, snap, now, this.settings.maxRelaysPerChain)
+      : advance(c, snap, now, this.settings.maxRelaysPerChain, k.work)
     rec.relayed = true
     if ('stop' in decision) return this.finishChain(c, decision.stop, decision.done)
     const next = decision.next
@@ -1833,6 +1930,7 @@ export class GuardEngine {
     this.addRecent({ project: c.project, workspaceId: c.workspace, branch: c.branch,
       rounds: m.rounds, contextTokens: m.context, outcome: 'relayed', handoffStatus: next.index > c.index ? 'DONE' : 'CONTINUE',
       relayedToTerminalId: next.terminal ?? null, chainCount: next.count, completedAt: now,
+      relayLimit: Math.min(next.max, this.settings.maxRelaysPerChain), ...(next.direct ? {} : { stage: next.index + 1, stageTotal: next.stages.length }),
       surface: next.chat ? 'chat' : 'terminal' })
     await this.saveStore()
   }
@@ -2036,6 +2134,13 @@ export class GuardEngine {
           this.store.deliveries[fence]) return deny(this.t('会话绑定已变化，已停止投递'))
       const owned = rec.chainId ? this.store.chains[rec.chainId] : undefined
       const chain = !final && owned?.phase === 'running' ? owned : undefined
+      if (chain?.direct && (this.assessment(target).redline || target.meter.runtime?.effortChanged ||
+          chain.branch !== rec.branch || chain.path !== path ||
+          chain.workspace !== rec.workspaceId || chain.target.model !== target.meter.runtime?.model ||
+          chain.target.effort !== target.meter.runtime.effort || expired(chain, this.now()) ||
+          (chain.chat && chain.chat !== link?.chatId) || (chain.terminal && chain.terminal !== terminal) ||
+          (chain.instance && terminal && await this.desktop.terminalInstance?.(terminal, rec.workspacePath) !== chain.instance)))
+        return deny(this.t('窗口不再可授权，请刷新'))
       const marker = chain?.marker ?? randomUUID()
       if (final) defense.status = 'pending'
       else {
@@ -2079,7 +2184,7 @@ export class GuardEngine {
             context < Math.min(this.settings.warningTokensK, chain ? 150 : Infinity) * 1000)))) return await cancelUnsent()
       const audit = !!target.cursor.counting.readOnlyAudit
       const standard = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker, this.assessment(target).rule, audit, this.settings.language)
-      const prompt = chain && !audit ? [standard.split('\n').slice(0, 3).join('\n'),
+      const prompt = chain && !chain.direct && !audit ? [standard.split('\n').slice(0, 3).join('\n'),
         this.settings.language === 'en' ? 'Write root HANDOFF.md within one or two necessary calls and finish. Do not continue development or open a window.' :
           '请在 1～2 次必要调用内写根目录 HANDOFF.md 并结束，不要继续开发或自行开窗。', ...handoffRules(chain, this.settings.language)].join('\n') : standard
       try {
@@ -2355,7 +2460,7 @@ export class GuardEngine {
       fallback: launched.fallback,
       pendingChat: launched.reviewableChat && launched.chatId && warning
         ? { marker: launchId, chatId: launched.chatId, path: rec.workspacePath, at: launchAt } : undefined,
-      chainCount: nextChain,
+      chainCount: nextChain, relayLimit: launchSettings.maxRelaysPerChain,
       completedAt: nowMs
     })
     const msg = warning ? this.t('{0}（请求 {1}）', warning, targetLabel(choice, launchSettings.language)) : this.t('已自动开新窗接力 · {0}（第 {1} 次，请求 {2}）', launchLabel(launched, this.t), nextChain, targetLabel(choice, launchSettings.language))

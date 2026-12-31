@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
 import { Box } from 'orca'
 import * as panelModule from './panel'
-import { chainCard, dashboard, manyWindows, sixWindows } from './panel.check'
+import { chainCard, dashboard, manyWindows, sixWindows, relayIssues, relayWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -39,6 +39,51 @@ for (const language of ['zh-CN', 'en'] as const) {
   const search = { label: en ? 'Search windows' : '搜索窗口' }
   const show = { text: en ? 'Show all' : '全部记录' }
   const hide = { text: en ? 'Show less' : '收起记录' }
+  test('relay progress survives folding, history, filtering and expansion · ' + language, async () => {
+    const snap = relayWindows(language)
+    view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+    const label = en ? 'Relay 3/24 · 21 left' : '接力 3/24 · 余21'
+    assert.equal(view.find({ text: label })?.props.tone, 'accent')
+    assert.equal(view.find({ text: en ? 'Relay 20/24 · 4 left' : '接力 20/24 · 余4' })?.props.tone, 'warning')
+    assert.equal(view.find({ text: en ? 'Relay 23/24 · 1 left' : '接力 23/24 · 仅余1次' })?.props.weight, 'semibold')
+    assert.equal(view.find({ text: en ? 'Relay 24/24 · Chain limit' : '接力 24/24 · 已达链上限' })?.props.tone, 'danger')
+    assert.ok(view.find({ text: en ? 'Stage 3/8' : '阶段 3/8' }))
+    assert.ok(view.find({ text: en ? 'Stop chain' : '停止本链' }))
+    assert.ok(!view.find({ text: /首窗|First window|0\/24 · 24 left/ }))
+    assert.equal(view.findAll({ type: 'Progress' }).length, 12)
+    await view.press({ label: en ? /^Expand window beta / : /^展开窗口 beta / })
+    assert.ok(view.find({ text: label }))
+    assert.ok(!view.find({ text: / · #4/ }))
+    await view.press(show)
+    assert.ok(view.find({ text: en ? /Relay 1\/12/ : /接力 1\/12/ }))
+    await view.press(hide)
+    await view.press(filters)
+    await view.select({ label: en ? 'Filter windows' : '窗口筛选' }, 'attention')
+    assert.equal(view.findAll({ label: en ? /^Expand window / : /^展开窗口 / }).length, 3)
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
+  test('confirmed closure reads as progress while delivery errors and hard limits stay visible · ' + language, async () => {
+    const snap = relayIssues(language)
+    const item = snap.active[0]
+    view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+    assert.ok(view.find({ text: en ? 'Review relay' : '接力待核对' }))
+    assert.ok(view.find({ text: en ? /Relay 3\/24 · Paused/ : /接力 3\/24 · 已暂停/ }))
+    assert.ok(view.find({ text: en ? /Relay 25\/24 · Over limit/ : /接力 25\/24 · 已超链上限/ }))
+    assert.ok(!view.find({ text: /20\/24/ }))
+    await view.press({ label: en ? /^Expand window alpha / : /^展开窗口 alpha / })
+    assert.equal(view.findAll({ text: item.healthReason! }).length, 1)
+    assert.equal(view.find({ text: item.healthReason! })?.props.tone, 'accent')
+    assert.ok(!view.find({ text: /刹车不可用|Stop unavailable/ }))
+    const issue = en ? 'Receipt unknown' : '刹车投递结果不明'
+    await view.post('guard.updated', { ...snap, active: [{ ...item, health: 'interrupted',
+      healthReason: issue, brakeReason: issue, warned: false }] })
+    assert.equal(view.find({ text: issue })?.props.tone, 'danger')
+    await view.post('guard.updated', { ...snap, active: [{ ...item, contextTokens: 250000 }] })
+    assert.ok(view.find({ text: /250K.*(勿|limit)/ }))
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
   test('monitor first, persistent settings, two previews and full history · ' + language, async () => {
     const snap = dashboard(language, 30)
     const host = mockHost({ requests: {
@@ -200,10 +245,39 @@ test('continuous launch consumes the switch and never splits the feature templat
   assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
 })
 
+for (const en of [false, true]) test('direct continuation needs both fields, then stops without a stage: ' + en, async () => {
+  const item = { ...chainCard(), directTicket: 'bound', chainCount: 0 }
+  const settings = { ...DEFAULT_SETTINGS, language: en ? 'en' as const : 'zh-CN' as const, enabled: true, autoRelay: true }
+  let count = 0
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => makeSnapshot({ active: [item], settings }),
+    'guard.authorizeDirect': ({ scope, acceptance, ticket }) => {
+      assert.deepEqual([scope, acceptance, ticket], ['parser', 'unit tests', 'bound'])
+      count++
+      return makeSnapshot({ settings, active: [{ ...chainCard(), canAuthorize: false, relayOrigin: 'verified',
+        chain: { direct: true, id: 'direct', step: 1, total: 1, count: 0, max: 24, until: NOW + 1000 } }] })
+    },
+    'guard.stopChain': ({ id }) => { assert.equal(id, 'direct'); count++; return makeSnapshot({ settings }) }
+  } }) })
+  await view.press({ text: en ? 'Full cards' : '展开卡片' })
+  await view.press({ text: en ? 'Authorize successors' : '授权后继直接执行' })
+  const submit = { text: en ? 'Authorize successors only' : '仅授权后继' }
+  await view.type({ label: en ? 'Task scope' : '任务范围' }, 'parser')
+  assert.ok(view.find(submit)?.props.disabled)
+  await view.type({ label: en ? 'Acceptance criteria' : '验收要求' }, 'unit tests')
+  await view.press(submit)
+  assert.equal(count, 1)
+  assert.ok(view.find({ text: en ? 'Direct continuation' : '后继直接执行' }), JSON.stringify(view.tree()).slice(0,700))
+  assert.ok(!view.find({ text: /Stage 1\/1|阶段 1\/1/ }))
+  await view.press({ text: en ? 'Stop chain' : '停止本链' })
+  assert.equal(count, 2)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
 test('original Chat grant, stop and 3 submissions minus 1 brake render without a false warning', async () => {
   const item = chainCard(), original = makeSnapshot({ active: [item] })
   const chain = { id: 'demo', step: 1, total: 2, count: 0, max: 24, until: NOW + 3600000 }
-  const running = { ...item, canAuthorize: false, chain }
+  const running = { ...item, canAuthorize: false, chain, relayOrigin: 'verified' as const }
   let granted = '', stopped = ''
   view = await mount(panelModule, { host: mockHost({ requests: {
     'guard.snapshot': () => original,
@@ -618,7 +692,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
 
   await view.press({ text: '刹车' })
   assert.equal(brakedKey, 'term:t-1')
-  assert.ok(view.find({ text: '已发刹车' }))
+  assert.ok(view.find({ text: '收尾中' }))
 
   await view.press({ label: '忽略窗口 demo-app' })
   assert.deepEqual(toggledIgnore, { key: 'term:t-1', ignored: true })

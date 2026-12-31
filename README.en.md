@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="docs/en/QUICKSTART.md"><strong>Quick start · Essentials</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0"><strong>Download v0.11.0</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0"><strong>Download v0.12.0</strong></a> &nbsp;·&nbsp;
   <a href="docs/en/README.md">User guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
@@ -28,6 +28,20 @@
 **Unofficial community plugin. Not affiliated with or endorsed by OpenAI.**
 
 Monitor local Codex Chat and CLI windows from the Orca sidebar. See which task needs attention, how many responses it has used and how close it is to the context limit. Guard can ask a verified window to finish its work and write `HANDOFF.md`. It opens a successor in the same workspace only after checking the handoff, completion and delivery evidence.
+
+[Install, update and roll back](docs/en/INSTALL.md) · [Sidebar and settings](docs/en/PANEL.md) · [Choose a relay mode](docs/en/RELAY.md) · [Stage verification](docs/en/CHECKS.md) · [Status and recovery](docs/en/STATUS.md) · [Phone reports](docs/en/MOBILE.md)
+
+**New installs monitor only.** Open **Codex** in the status bar and verify your windows before enabling protection and relays.
+
+## Three relay modes
+
+**Regular automatic relay** opens a successor only after a verified stop and handoff. Strict successors review the plan first. Choose a separate grant for direct execution.
+
+**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+
+**Authorize stages here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
+
+Both grants last up to 12 hours. Use **Stop chain** to end one. See the [full manual](docs/en/README.md) for model rules and limits.
 
 ## Install and update from GitHub
 
@@ -50,15 +64,15 @@ A version tag tracks newer tags. A branch follows its latest commit and a commit
 
 Use Orca Desktop with plugins enabled. The manifest requires **Orca 1.4.300 or later**. This version was checked on Windows with **1.4.329**. Native Chat verification depends on a local Windows index. Remote and WSL workspaces are outside the supported scope.
 
-1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0). Compare the hash, then extract the archive into an empty folder.
+1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0). Compare the hash, then extract the archive into an empty folder.
 2. From the folder containing `orca-plugin.json`, inspect the version, publisher and [eight permissions](SECURITY.md). Run the install command only if you trust the source.
 3. If Orca returns `approval_required`, review the grants and use the exact command from **that install response**. Confirm that `local.codex-relay-guard` is running. No dependency install is needed for the ZIP.
 
 ```powershell
-Get-FileHash ./codex-relay-guard-0.11.0.zip -Algorithm SHA256
-Get-Content ./codex-relay-guard-0.11.0.zip.sha256
-Expand-Archive ./codex-relay-guard-0.11.0.zip -DestinationPath ./guard-0.11.0
-Set-Location ./guard-0.11.0
+Get-FileHash ./codex-relay-guard-0.12.0.zip -Algorithm SHA256
+Get-Content ./codex-relay-guard-0.12.0.zip.sha256
+Expand-Archive ./codex-relay-guard-0.12.0.zip -DestinationPath ./guard-0.12.0
+Set-Location ./guard-0.12.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -73,26 +87,6 @@ orca plugin install . --json
 - The default stop thresholds are **75 responses or 150K context tokens**. Reconnect messages alone no longer hide a possible stall. A stall alert never restarts a task.
 - For one approved plan, authorize an eligible native Chat or start a new staged task. Give each stage an outcome and a check. The default model is `gpt-6.3-astra` with `xhigh` locked for strict models. Read-only audits report in chat.
 - During closing, distinguish a background receipt from an exit result. Pending evidence may take up to about two minutes to reconcile. Check the original window before taking any manual action.
-
-## Choose the relay mode first
-
-Both modes require **Auto guard** and **Automatic relay** to be on. **Regular automatic relay** fits ordinary work whose scope may still change. After the current window receives a stop request, Guard opens one successor in the same workspace only when it can verify the handoff, completion state, tool receipts, workspace and delivery evidence. It does not pre-approve a list of stages. `DONE` or `BLOCKED` ends that relay and leaves the next decision to you.
-
-**Authorize stages here** fits a sequence whose scope and acceptance checks are already agreed. On an eligible native Chat card, write one approved stage per line and include the result and check for that stage. Authorization binds the current workspace, branch, Chat, model and effort. Guard advances only this list. Each stage can use up to five windows, the plan lasts up to 12 hours, and the relay limit is the setting between 1 and 48 with a default of 24.
-
-### When to authorize
-
-Click it after you have agreed on the plan and acceptance checks in the original Chat. Confirm the card's workspace, branch, session identifier, model and effort. Both switches must be on. The window should have no stop warning or unfinished tool call and should still be below the continuous-task limits of **65 responses and 150K context tokens**. An active turn receives steering. A verified settled Chat that remains listed receives a new turn, and its authorization entry is available for up to one hour.
-
-Do not authorize while approval or scope is unclear, extra input has changed the task, work is failed or blocked, the card is a read-only audit, Chat identity cannot be unique, another stage plan or delivery is active, or a delivery is still unconfirmed. Do not copy an authorization marker to restart a plan. If the action is missing, Guard could not verify the conditions safely, so inspect the original window and relay history first.
-
-### Guardrails after authorization and how to stop
-
-Each stage receives a fixed scope and a unique marker. Successor windows stay in the same workspace and must not switch models, compact the conversation, open their own windows, grant approval or expand the scope. Guard requires paired coding-tool activity after authorization, a recognized successful check after the last edit and a marked four-section `HANDOFF.md`. Any ambiguity in identity, task, branch, file version, receipt or tool result pauses the plan without a blind retry. Two windows without verifiable progress, five windows on one stage, the 12-hour lifetime or the relay limit also pause it.
-
-Choose **Stop chain** to prevent future launches. Ignoring the window or turning off **Auto guard** or **Automatic relay** also ends the authorization. In-flight tools may finish normally, and turning the switches on again does not restore the old plan. Check the original window and handoff before deciding whether to continue manually.
-
-[Configuration and operating limits](docs/en/README.md#settings) · [Staged work](docs/en/README.md#authorized-stages) · [Troubleshooting](docs/en/README.md#troubleshooting) · [Development and packaging](CONTRIBUTING.md)
 
 Local compliance estimates use local logs only. Guard does not access account scoring or guarantee acceptance. See the [MIT license](LICENSE).
 

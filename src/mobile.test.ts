@@ -50,6 +50,29 @@ test('phone ranks by danger, then pressure, and leaves the complete list below t
   assert.equal(cards[0].project, 'idle')
 })
 
+for (const language of ['zh-CN', 'en'] as const) {
+  test('verified relay budgets in glance, alerts and historical records · ' + language, () => {
+    const en = language === 'en'
+    const verified = { relayOrigin: 'verified', binding: 'launch' } as const
+    const snap = { ...snapshot, settings: { ...snapshot.settings, language, maxRelaysPerChain: 12 },
+      recent: [relay('prior', { relayLimit: 24, stage: 2, stageTotal: 5 }), relay('legacy'),
+        relay('uncertain', { outcome: 'needs_review', chainCount: 4, relayLimit: 12 })] }
+    const { status, alerts, relays } = mobilePages(snap, [
+      card('first', { relayOrigin: 'first' }), card('ordinary', { ...verified, chainCount: 10 }),
+      card('plan', { ...verified, chainCount: 3, chain: { id: 'private', step: 2, total: 4, count: 3, max: 5, until: now } }),
+      card('paused', { ...verified, chain: { id: 'private', step: 1, total: 2, count: 0, max: 24, issue: 'private', until: now } }),
+      card('uncertain', { relayOrigin: 'pending', chainCount: 9 })], false)
+    const ordinary = en ? 'Relay 10/12 · 2 left' : '接力 10/12 · 余2'
+    assert.ok(status.split('## ')[1].includes(ordinary) && alerts.includes(ordinary))
+    assert.ok(status.includes(en ? 'Stage 2/4 · Relay 3/5 · 2 left' : '阶段 2/4 · 接力 3/5 · 余2'))
+    assert.ok(alerts.includes(en ? 'Relay 0/12 · Paused' : '接力 0/12 · 已暂停'))
+    assert.ok(alerts.includes(en ? 'Review relay' : '接力待核对'))
+    assert.ok(relays.includes(en ? 'Stage 2/5 · Relay 3/24' : '阶段 2/5 · 接力 3/24'))
+    assert.ok(!/private|9\/12|4\/12/.test(status + alerts + relays))
+    assert.ok(!/3\/12/.test(relays))
+  })
+}
+
 test('a stalled window is not labeled as running in either language', () => {
   for (const language of ['zh-CN', 'en'] as const) {
     const { status, alerts } = mobilePages({ ...snapshot, settings: { ...snapshot.settings, language } },

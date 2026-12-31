@@ -1,4 +1,5 @@
 import { translator } from './messages'
+import { historyProgress, relayProgress } from './relay-progress'
 // Static Files previews must also be readable as plain text. Only allowlisted
 // labels, counts and fixed copy cross this boundary, never messages or links.
 import { closingLabel } from './closing'
@@ -71,7 +72,10 @@ function row(s: MonitoredSession, cfg: GuardSettings, now: number) {
   const info = new Set([health[s.health], ...review.issues])
   if (s.agentState === 'working' && s.brakeUnavailable && !s.warned && s.health === 'normal') info.add(t('仅监控'))
   if (intervention && !review.hard) info.add(level >= 2 ? t('需人工收尾，请核对原窗口') : t('请提前核对原窗口'))
-  if (s.chain) info.add((s.chain.issue ? t('连续任务暂停') : t('连续任务')) + t(' · 阶段 ') + number(s.chain.step) + '/' + number(s.chain.total) + t(' · 接力 ') + number(s.chain.count) + '/' + number(s.chain.max))
+  const relay = relayProgress(s, cfg)
+  const progress = relay ? [relay.stage, relay.label].filter(Boolean).join(' · ') : ''
+  if (progress) info.add(progress)
+  if (relay?.attention && !relay.full && !relay.pending && !s.chain?.issue) info.add(t('接近链上限'))
   if (s.closing) info.add(closingLabel(s.closing.phase, s.closing.since, now, cfg.language))
   else if (s.warned) info.add(t('已刹车'))
   if (s.brakeTurns && s.userTurns - s.brakeTurns < 2 && (s.userRoles ?? 0) < 2) info.add(t('含刹车输入 ') + number(s.brakeTurns))
@@ -84,7 +88,7 @@ function row(s: MonitoredSession, cfg: GuardSettings, now: number) {
   const changes = runtimeIssues(s.runtime)
   const problem = changes.length > 0 || (intervention && level >= 2) || review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||
     s.agentState === 'blocked' || s.incomplete || s.priorAbnormal
-  const watch = s.health === 'braked' || (!done && (pressure || s.warned || s.defense))
+  const watch = relay?.attention || s.health === 'braked' || (!done && (pressure || s.warned || s.defense))
   const priority = urgent ? 0 : problem ? 1 : watch ? 2 : 3
   const stalled = !done && s.health === 'stalled'
   const status = stalled ? health.stalled : state[s.agentState] + (done ? ' ' + clock(s.stateStartedAt) : '')
@@ -116,23 +120,23 @@ function row(s: MonitoredSession, cfg: GuardSettings, now: number) {
   const alert = lines('**' + flag + '** · ' + short(project) + (branch ? ' / ' + short(branch, 10) : ''), identity,
     runtime, raw, notes.filter(n => n !== flag).join(' · '), activity)
   const glance = lines(['**' + short(project, 11) + '**', flag, quality].filter(Boolean).join(' · '),
-    tag + '　' + (pct || t('待读数')))
+    tag + '　' + (pct || t('待读数')), progress)
   return { detail, glance, alert, priority, peak, done, current, at: s.stateStartedAt }
 }
 
-function relayRow(t: ReturnType<typeof translator>, r: RelayRecord) {
+function relayRow(t: ReturnType<typeof translator>, r: RelayRecord, cfg: GuardSettings) {
   const { outcome } = labels(t)
   const project = short(label(r.project) || t('本机项目'))
   const branch = short(label(r.branch))
   const route = r.fallback ? t('降级 CLI') : r.surface === 'chat' ? 'Chat' : r.surface === 'terminal' ? 'CLI' : ''
   const result = [route, outcome[r.outcome]].filter(Boolean).join(' · ')
   const time = clock(r.completedAt)
-  const chain = r.chainCount ? t(' · 链内 ') + number(r.chainCount) + t(' 次') : ''
+  const chain = historyProgress(r, cfg.language)
   const attention = r.outcome !== 'relayed' && r.outcome !== 'done'
   return {
     attention, pending: r.outcome === 'needs_review', fallback: r.fallback,
-    brief: lines(time + ' · ' + project, result),
-    detail: lines('**' + project + '**' + (branch ? ' / ' + branch : ''), time + chain, result, usage(t, r))
+    brief: lines(time + ' · ' + project, [result, historyProgress(r, cfg.language, true)].filter(Boolean).join(' · ')),
+    detail: lines('**' + project + '**' + (branch ? ' / ' + branch : ''), [time, chain].filter(Boolean).join(' · '), result, usage(t, r))
   }
 }
 
@@ -152,7 +156,7 @@ export function mobilePages(snap: GuardSnapshot, cards: MonitoredSession[], part
   const urgent = focus.filter(r => r.priority === 0)
   const others = focus.filter(r => r.priority !== 0)
   const records = snap.recent.filter(r => r.completedAt >= snap.updatedAt - 600_000 && r.completedAt <= snap.updatedAt)
-    .sort((a, b) => b.completedAt - a.completedAt).map(r => relayRow(t, r))
+    .sort((a, b) => b.completedAt - a.completedAt).map(r => relayRow(t, r, cfg))
   const review = records.filter(r => r.attention).sort((a, b) => Number(b.pending) - Number(a.pending))
   const pending = review.filter(r => r.pending).length
   const unread = live.filter(r => !r.current).length

@@ -1,6 +1,6 @@
-# Quick start · Essentials
+# Quick start
 
-[简体中文](../zh-CN/QUICKSTART.md) · [Home](../../README.en.md) · [Full guide](README.md)
+[Manual](README.md) · [简体中文](../zh-CN/QUICKSTART.md) · [Home](../../README.en.md) · v0.12.0
 
 Codex Relay Guard monitors local Codex Chat and CLI sessions in Orca on Windows. As a task approaches a limit, Guard can ask it to wrap up and open a successor after verifying the handoff.
 
@@ -16,7 +16,11 @@ Codex Relay Guard monitors local Codex Chat and CLI sessions in Orca on Windows.
 | Request a handoff and let me resume manually | On | Off |
 | Continue automatically after verification | On | On |
 
-## Regular automatic relay and Authorize stages here
+## Choose a relay mode
+
+**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+
+[Choose a relay mode](RELAY.md) · [Stage verification](CHECKS.md)
 
 **Regular automatic relay** does not pre-approve a stage list. After the current window receives a stop request, Guard opens one successor only when it can verify the handoff, completion state, tool receipts, workspace and delivery evidence. `DONE`, `BLOCKED` or incomplete evidence leaves the task for your review.
 
@@ -40,3 +44,7 @@ The best time to authorize is after discussing the plan and acceptance checks in
 | No successor or unclear delivery | Check recent relays and the original window. Resume manually from the handoff only after confirming the earlier operation ended and no successor took over. |
 
 Local log estimates cannot guarantee platform acceptance. Under strict protection, avoid switching models, compacting the conversation or padding turn counts. See the [full guide](README.md) for eligibility, limits and troubleshooting.
+
+---
+
+[How it works and permissions](INTERNALS.md) ← [Contents](README.md) → [Install, update and roll back](INSTALL.md)

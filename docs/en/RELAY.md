@@ -1,0 +1,70 @@
+# Choose a relay mode
+
+[Manual](README.md) · [简体中文](../zh-CN/RELAY.md) · [Home](../../README.en.md) · v0.12.0
+
+## Three relay modes
+
+**Regular automatic relay** opens a successor only after a verified stop and handoff. Strict successors review the plan first. Choose a separate grant for direct execution.
+
+**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+
+**Authorize stages here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
+
+## A grant for one task
+
+For example, enter “Fix truncated Unicode export filenames and preserve the API” and “Add a regression case, run export tests and compare the legacy format”. Use one line per field, up to 900 characters each. Omit sensitive information. Only the explicit panel action grants permission. Log text, a window number or a writable handoff cannot grant it.
+
+- **Availability** requires a unique deliverable working task, verified model and effort, no competing work or grant for that directory, and headroom under the warning and hard limits. Read-only audits and settled or uncertain windows are excluded. Recheck the task if the form closes.
+- **Scope** stays on the same workspace, directory, branch, model and effort. The source is bound to its thread, log identity, task, input counts and Chat or terminal instance. Each child needs the local launch receipt, first input marker, thread and file. Its prompt requires a review of the handoff, local changes and background results, and a pause for new risks, destructive actions or approvals. Guard cannot assess the risk of every command.
+- **Continuation** requires a manual or automatic Guard stop, host completion, matching task completion, paired tools and a fresh handoff. Use `# project-name 1/1 CONTINUE`, the unique marker, all four sections and an actionable next step. Repeated progress and next steps, extra input, conflicting evidence or exhausted limits halt the chain. A natural finish, `DONE` or `BLOCKED` opens no window. This mode has no stages. A reported `DONE` is a statement from the source.
+- **Lifetime** is at most 12 hours. Existing relays count against the lower of the original and current limits. Each stop threshold is capped independently at 65 responses and 150K. Select **Stop chain**, ignore the window or disable either switch. In-flight tools and submitted requests may finish. Only a verified grant can resume after a restart. Uncertain deliveries pause without retry.
+
+## Authorized stages
+
+Enable automatic protection and relay. On an eligible native Chat, verify the workspace, branch, model and effort, then choose the authorization action. Submit one approved stage per line, up to 2,000 characters, with distinct outcomes. An active turn receives steering. A verified settled Chat may receive a new submission while still listed, for up to one hour. Alternatively, select the one-time continuous execution option in the new task form. Read-only audits cannot start a chain.
+
+```text
+Implement the configuration parser and run valid and invalid input tests.
+Connect the parser to the command line and verify exit codes with integration tests.
+```
+
+The first window takes the first stage. The stop threshold is the lower of the configured limits and 65 responses or 150K tokens, applied independently. The chain lasts up to 12 hours, with at most five windows per stage. The initial window is free of the relay count. The default is 24 relays and the maximum is 48. Keep the desktop awake and the workspace available for overnight work.
+
+A stage may finish naturally or after a stop request. The worker checks the local task, source file, authorization, model, work evidence and current workspace. It rejects duplicate stages, conflicting work, unexpected input, ambiguous delivery and stale handoffs. Stopping the chain, ignoring the window or disabling protection or relay ends the authorization. In-flight tools may finish normally. Re-enabling a switch does not revive the old plan.
+
+- **DONE** requires paired coding work after authorization, a recognized successful check after the last recognized edit, all four handoff sections and the exact standalone line `<!-- guard-check: passed -->`. This advances to the next approved stage or ends the chain.
+- **CONTINUE** keeps the same stage and needs an actionable next step. Two consecutive windows without verifiable progress pause the chain.
+- **BLOCKED** pauses for review. The plugin cannot resolve approvals or widen the plan. It does not run your acceptance tests itself. Unknown wrappers and missing exits require manual verification.
+
+See [Stage verification](CHECKS.md) for stage evidence.
+
+## Stop requests and handoffs
+
+A regular stop asks the agent to finish existing tool calls and write a fresh root `HANDOFF.md`. Read-only work reports in chat. Use the exact project and stage supplied by Guard. Preserve the supplied unique marker line immediately below the first line. The illustration uses a placeholder that does not pass verification.
+
+```markdown
+# demo-app 1/1 CONTINUE
+[unique line supplied by the current request]
+
+## Current Progress
+Parser implemented. Command-line integration remains.
+
+## Changed Files
+- src/parser.ts
+
+## Validation Results
+Parser tests passed.
+
+## Next Steps
+Connect the parser to the CLI and run exit-code tests.
+```
+
+Use exactly four nonempty level-two sections in one language, in order. The compatible Chinese set is 当前进度, 已改文件, 验证结果, 下一步清单. Mixed, reordered, duplicated or extra level-two headings cannot authorize continuation. Valid regular DONE or BLOCKED results end the relay. A marker alone cannot authorize a launch. Staged handoffs additionally check the approved stage and file digest. Symlinks and handoffs over 256 KiB are rejected.
+
+During closing, the panel distinguishes the model finishing, tool returns, a new handoff, reply completion, host confirmation, an unverified background exit and final verification. The timer follows the current phase. A qualifying host wait produces one reminder after about a minute. A command session handle acknowledges a tool call but does not prove the exit code. Record unknown checks as pending. If background writes make continuation unsafe, use BLOCKED. Avoid repeated polling or rerunning an uncertain command.
+
+After host completion, an eligible CONTINUE can wait about two minutes for late tool, usage or Chat completion evidence. The worker checks the same request again without resending it. Changes to the file digest, task, input, run, workspace or authorization can cancel continuation. A restart preserves the original deadline. A pending or ambiguous outcome is a reason to inspect the original window.
+
+---
+
+[Sidebar and settings](PANEL.md) ← [Contents](README.md) → [Stage verification](CHECKS.md)
