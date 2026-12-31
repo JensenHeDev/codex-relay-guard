@@ -65,7 +65,7 @@ export function provenCli(rows: Row[], proof: CliLaunch, run: Run): Row | null {
   const { meta } = row.meter
   const c = row.cursor.counting
   const start = Date.parse(meta?.timestamp ?? '')
-  if (!completeRollout(row) || meta?.source !== 'cli' || meta.subagent || meta.otherProvider ||
+  if (!completeRollout(row) || meta?.source !== 'cli' || meta.subagent ||
       !uuid(meta.id) || (meta.sessionId && meta.sessionId !== meta.id) ||
       !row.name.endsWith('-' + meta.id + '.jsonl') || !c.lastTaskId ||
       !(start >= proof.at - 2000 && start <= proof.at + 120_000) ||
@@ -90,7 +90,7 @@ export function boundCli(rows: Row[], thread: string, run: Run, proof?: CliBindi
   const matches = rows.filter(r => r.meter.meta?.id === thread || r.meter.meta?.sessionId === thread)
   if (matches.length !== 1) return null
   const row = matches[0], meta = row.meter.meta, c = row.cursor.counting
-  if (!completeRollout(row) || meta?.source !== 'cli' || meta.subagent || meta.otherProvider ||
+  if (!completeRollout(row) || meta?.source !== 'cli' || meta.subagent ||
       meta.id !== thread || (meta.sessionId && meta.sessionId !== thread) ||
       !row.name.endsWith('-' + thread + '.jsonl') || !c.lastTaskId || !c.taskAt || !nearTurn(row, run) ||
       row.meter.lastEventAt < c.taskAt || (proof && (proof.thread !== thread ||

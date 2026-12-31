@@ -32,11 +32,17 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
+import { isStrictModel, modelName, runtimeIssues, runtimeLabel, runtimeUsage } from './runtime'
+import { LAUNCH_EFFORTS, TASK_PRESETS, launchEffort, type EffortChoice, type TaskPreset } from './launch'
 import {
   DEFAULT_SETTINGS,
+  CLI_BACKGROUND_NOTICE,
   PIRTEN_LIMITS,
   FINAL_LIMITS,
   windowReview,
+  windowRef,
+  compareWindows,
+  windowPriority,
   waterline,
   needsFollowUp,
   type GuardSettings,
@@ -59,30 +65,71 @@ const actionErrorAtom = atom<string | null>(null)
 const snapshotErrorAtom = atom<string | null>(null)
 const actionNoticeAtom = atom<{ message: string; warning?: boolean } | null>(null)
 const busyKeyAtom = atom<string | null>(null)
-const bindingAtom = atom<{ key: string; started: number; ticket: string; thread: string } | null>(null)
+const bindingAtom = atom<{ identity: string; ticket: string; thread: string } | null>(null)
 
 const showNewTaskAtom = atom('showNewTask', false, { persist: 'plugin' })
-const selectedWorkspaceAtom = atom('selectedWorkspace', '')
-const taskPromptAtom = atom('taskPrompt', '')
+const selectedWorkspaceAtom = atom<string | null>('launchWorkspace', null)
+// Keep drafts in memory only. Switching presets or receiving a new snapshot
+// should never destroy edits or change the destination of an open form.
+const presetAtom = atom<TaskPreset>('feature')
+const draftsAtom = atom<Partial<Record<TaskPreset, string>>>({})
+const taskModelAtom = atom<string | null>(null)
+const taskEffortAtom = atom<EffortChoice | null>(null)
 const launchingAtom = atom<boolean>(false)
+
+function taskForm(settings: GuardSettings) {
+  const preset = read(presetAtom)
+  const template = TASK_PRESETS.find(p => p.value === preset)!
+  const taskPrompt = read(draftsAtom)[preset] ?? template.text
+  const model = read(taskModelAtom) ?? settings.defaultModel
+  const strict = isStrictModel(model, settings.strictModelAliases)
+  const effort = strict ? 'xhigh' : read(taskEffortAtom) ??
+    (model.trim() === settings.defaultModel ? settings.defaultEffort : 'auto')
+  const needsGoal = !taskPrompt.trim() || (preset === 'feature' && taskPrompt.trim() === template.text)
+  return { preset, taskPrompt, model, strict, effort, needsGoal }
+}
 
 const complianceOpenAtom = atom('complianceOpen', false, { persist: 'plugin' })
 const complianceSinceAtom = atom('complianceSince', 0, { persist: 'plugin' })
 const strictOpenAtom = atom(false)
 const showAllReviews = atom(false)
+const helpOpen = atom(false)
+const windowFilter = atom('all')
+const windowQuery = atom('')
+const expandedWindow = atom<string | null>(null)
+const COMPACT_AT = 5
+const PAGE_SIZE = 40
+const windowPage = atom(0)
+
+function resetFilters() {
+  set(windowQuery, '')
+  set(windowFilter, 'all')
+  set(windowPage, 0)
+}
+
+function windowIdentity(s: MonitoredSession) {
+  return JSON.stringify([s.workspaceId, s.key, s.stateStartedAt, s.terminalId, s.sessionId, s.rolloutId])
+}
 const recentOpenAtom = atom('recentOpen', false, { persist: 'plugin' })
 const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
 function applySnapshot(snap: GuardSnapshot): void {
   set(snapshotErrorAtom, null)
   const form = read(bindingAtom)
-  if (form && !snap.active.some(s => s.key === form.key && s.canBind && s.stateStartedAt === form.started))
+  if (form && !snap.active.some(s => s.canBind && windowIdentity(s) === form.identity))
     set(bindingAtom, null)
+  const expanded = read(expandedWindow)
+  const compact = snap.active.length + snap.finished.length >= COMPACT_AT
+  if (expanded && (!compact || ![...snap.active, ...snap.finished].some(s => windowIdentity(s) === expanded)))
+    set(expandedWindow, null)
+  if (!compact) resetFilters()
   set(snapshotAtom, snap)
   set(loadingAtom, false)
   const currentWs = read(selectedWorkspaceAtom)
-  if (snap.workspaces.length > 0 && !snap.workspaces.some((w) => w.id === currentWs)) {
-    set(selectedWorkspaceAtom, snap.workspaces[0].id)
+  if (currentWs === null) {
+    if (snap.workspaces.length) set(selectedWorkspaceAtom, snap.workspaces[0].id)
+  } else if (currentWs && !snap.workspaces.some(w => w.id === currentWs)) {
+    set(selectedWorkspaceAtom, '')
   }
 }
 
@@ -91,7 +138,8 @@ async function fetchSnapshot(refresh = false): Promise<void> {
   const previous = read(snapshotAtom)
   try {
     const snap = await plugin.request(refresh ? 'guard.refresh' : 'guard.snapshot')
-    applySnapshot(snap)
+    const current = read(snapshotAtom)
+    if (!current || current === previous || snap.updatedAt > current.updatedAt) applySnapshot(snap)
   } catch (err) {
     // A newer push can win the race with a failed request during hot reload.
     if (read(snapshotAtom) === previous) {
@@ -126,18 +174,20 @@ async function changeOption(key: 'autoRelay' | 'launchSurface' | 'mobileReport',
 
 async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' | 'locate' | 'dismiss') {
   if (read(busyKeyAtom)) return
-  const { key, stateStartedAt, lastEventAt } = item
-  const ref = { key, stateStartedAt, lastEventAt, rolloutId: item.rolloutId ?? null }
+  const { key, stateStartedAt } = item
+  const ref = windowRef(item)
   set(busyKeyAtom, key)
   set(actionErrorAtom, null)
   set(actionNoticeAtom, null)
   try {
     if (action === 'prepare') {
       const { ticket } = await plugin.request('guard.prepareCli', { key, stateStartedAt })
-      set(bindingAtom, { key, started: stateStartedAt, ticket, thread: '' })
+      const identity = windowIdentity(item)
+      if (read(snapshotAtom)?.active.some(s => s.canBind && windowIdentity(s) === identity))
+        set(bindingAtom, { identity, ticket, thread: '' })
     } else if (action === 'bind') {
       const form = read(bindingAtom)
-      if (!form || form.key !== key || form.started !== stateStartedAt) return
+      if (!form || form.identity !== windowIdentity(item)) return
       set(bindingAtom, null)
       const snap = await plugin.request('guard.bindCli', { ticket: form.ticket, thread: form.thread.trim() })
       applySnapshot(snap)
@@ -197,16 +247,6 @@ async function toggleIgnoreWindow(key: string, ignored: boolean): Promise<void> 
   }
 }
 
-async function focusWindow(terminalId: string): Promise<void> {
-  set(actionErrorAtom, null)
-  try {
-    const { focused } = await plugin.request('guard.focusTerminal', { terminalId })
-    if (!focused) set(actionErrorAtom, '未找到该终端，请刷新窗口列表')
-  } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
-  }
-}
-
 async function openHandoffFile(workspaceId: string): Promise<void> {
   set(actionErrorAtom, null)
   try {
@@ -220,8 +260,14 @@ async function openHandoffFile(workspaceId: string): Promise<void> {
 async function submitQuickTask(): Promise<void> {
   if (read(launchingAtom)) return
   const workspaceId = read(selectedWorkspaceAtom)
-  const taskPrompt = read(taskPromptAtom).trim()
-  if (!workspaceId || !taskPrompt) {
+  const snapshot = read(snapshotAtom)
+  if (!snapshot) return
+  const { preset, taskPrompt, model, effort, needsGoal } = taskForm(snapshot.settings)
+  if (!modelName(model)) {
+    set(actionErrorAtom, '请输入有效的模型 ID')
+    return
+  }
+  if (!workspaceId || !snapshot.workspaces.some(w => w.id === workspaceId) || needsGoal) {
     set(actionErrorAtom, '请先选择工作区并填写任务目标')
     return
   }
@@ -229,9 +275,20 @@ async function submitQuickTask(): Promise<void> {
   set(actionErrorAtom, null)
   set(actionNoticeAtom, null)
   try {
-    const res = await plugin.request('guard.launchTask', { workspaceId, taskPrompt })
+    const res = await plugin.request('guard.launchTask', {
+      workspaceId, taskPrompt: taskPrompt.trim(), preset, model: model.trim(), effort
+    })
     applySnapshot(res.snapshot)
-    if (res.promptDelivered) set(taskPromptAtom, '')
+    if (res.promptDelivered) {
+      update(draftsAtom, drafts => {
+        const next = { ...drafts }
+        delete next[preset]
+        return next
+      })
+      set(taskModelAtom, null)
+      set(taskEffortAtom, null)
+      set(presetAtom, 'feature')
+    }
     set(showNewTaskAtom, false)
     set(actionNoticeAtom, { message: res.message, warning: !res.ok })
   } catch (err) {
@@ -322,6 +379,9 @@ function shortfall(item: MonitoredSession): string {
 }
 
 const reasonLabels: Record<ComplianceReason, string> = {
+  modelSwitch: '会话中切换模型',
+  modelMismatch: '偏离启动模型',
+  effortMismatch: '偏离 xhigh 档位',
   compacted: '上下文已压缩',
   missingTool: '工具结果缺失',
   overLimit: `助手超过 ${PIRTEN_LIMITS.maxRounds} 轮`,
@@ -376,7 +436,7 @@ function complianceDetails(metrics: GuardSnapshot['metrics'], stats: ReturnType<
           {reasonRows(stats.uncertain)}
         </Stack>
       ) : null}
-      <Text size="xs" muted>每场归入一类。收录、豁免和判卷以 Pirten 官网为准。</Text>
+      <Text size="xs" muted>只统计有模型证据的严格会话，每场归入一类。收录、豁免和判卷以 Pirten 官网为准。</Text>
       <Separator />
       {since ? (
         <Stack gap="xs">
@@ -449,20 +509,149 @@ function windowTag(item: MonitoredSession) {
   return (item.terminalId ? 'CLI' : 'Chat') + (short ? ' · ' + short : '')
 }
 
-function reviewList(windows: MonitoredSession[], settings: GuardSettings) {
-  const poll = settings.pollIntervalSec
+// Assign disambiguators before filtering, independent of risk and arrival order.
+function windowTags(items: MonitoredSession[]) {
+  const groups = new Map<string, MonitoredSession[]>()
+  const tags = new Map<MonitoredSession, string>()
+  for (const item of items) {
+    const tag = windowTag(item)
+    const peers = groups.get(tag) ?? []
+    peers.push(item)
+    groups.set(tag, peers)
+  }
+  for (const [tag, peers] of groups) {
+    if (peers.length > 1) peers.sort((a, b) => windowIdentity(a).localeCompare(windowIdentity(b)))
+    peers.forEach((item, i) => tags.set(item, peers.length === 1 ? tag : `${tag} #${i + 1}`))
+  }
+  return tags
+}
+
+function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings, busyKey: string | null) {
+  const identity = windowIdentity(item)
+  const open = read(expandedWindow) === identity
+  const review = windowReview(item)
+  const risk = waterline(item, settings, review)
+  const done = item.agentState === 'done'
+  const meta = healthMeta(item.health)
+  const state = needsFollowUp(item) ? '待跟进' : stateShortLabel(item.agentState)
+  const status = review.hard ? '已达上限' : risk.intervention && risk.level >= 2 ? '需人工收尾'
+    : item.health !== 'normal' ? meta.label : item.runtime?.redline ? '严格告警'
+    : risk.label || (item.brakeUnavailable && item.agentState === 'working' ? '仅监控' : state)
+  const tone: Tone = review.urgent || item.health === 'interrupted' || (risk.intervention && risk.level >= 2)
+    ? 'danger' : risk.level || item.agentState === 'blocked' || review.issues.length ? 'warning'
+    : item.health !== 'normal' ? meta.tone : 'neutral'
+  const progress = review.unknown ? '进度待核对' :
+    `${item.binding === 'observed' ? '估算 ' : ''}${item.rounds} 轮 · ${Math.floor(item.contextTokens / 1000)}K`
+  return (
+    <Box key={item.key} minWidth={0} gap="none" paddingY="xs">
+      <Row gap="xs" align="center">
+        <Box minWidth={0} grow shrink>
+          <Text size="sm" weight="semibold" truncate>{item.project}{item.branch ? ' / ' + item.branch : ''}</Text>
+        </Box>
+        <Text size="xs" muted>{tag}</Text>
+        {!open && !item.detached && (item.terminalId || item.sessionId) ? (
+          <IconButton label={`定位 ${item.project} ${tag}`} icon={item.terminalId ? 'terminal' : 'search'}
+            tooltip="核对并定位原窗口，不发送消息" variant="ghost" size="xs"
+            disabled={!!busyKey} onPress={() => windowAction(item, 'locate')} />
+        ) : null}
+        <IconButton label={`${open ? '收起' : '展开'}窗口 ${item.project} ${tag}`}
+          icon={open ? 'collapse' : 'expand'} variant="ghost" size="xs"
+          onPress={() => set(expandedWindow, open ? null : identity)} />
+      </Row>
+      {open ? (
+        <Stack gap="xs">
+          {review.issues.length && (item.missingTools || item.compacted || item.incomplete || item.priorAbnormal) ? (
+            <Text size="xs" tone={tone}>{review.issues.join(' · ')}</Text>
+          ) : null}
+          {renderSessionCard(item, settings, busyKey, tag)}
+        </Stack>
+      ) : (
+        <Stack gap="none">
+          <Row align="center" gap="xs" wrap>
+            <Text size="xs" tone={tone} weight="medium">{status}</Text>
+            {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
+            <Text size="xs" muted>{progress}</Text>
+          </Row>
+          {review.issues.length ? <Text size="xs" tone={tone}>{review.issues.join(' · ')}</Text> : null}
+        </Stack>
+      )}
+    </Box>
+  )
+}
+
+function compactWindows(items: MonitoredSession[], settings: GuardSettings, busyKey: string | null,
+  tags: Map<MonitoredSession, string>) {
+  const filter = read(windowFilter)
+  const query = read(windowQuery)
+  const needle = query.trim().toLowerCase()
+  const rows = items.sort((a, b) => compareWindows(a, b, settings)).map(item => {
+    const tag = tags.get(item)!
+    const review = windowReview(item)
+    const priority = windowPriority(item, settings, review)
+    const high = priority <= 2
+    return { item, tag, high, attention: high || priority <= 4 || !!review.issues.length }
+  })
+  const matches = rows.filter(({ item, tag, attention }) => {
+    if (filter === 'attention' && !attention || filter === 'active' && item.agentState === 'done' ||
+        filter === 'finished' && item.agentState !== 'done' || filter === 'follow' && !needsFollowUp(item) ||
+        filter === 'chat' && item.terminalId || filter === 'cli' && !item.terminalId) return false
+    return !needle || [item.project, item.branch, tag, item.terminalId, item.sessionId, item.rolloutId,
+      item.runtime?.model, item.runtime?.effort].some(field => field?.toLowerCase().includes(needle))
+  })
+  const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE))
+  const page = Math.min(read(windowPage), pages - 1)
+  const shown = matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+  const hidden = rows.filter(r => r.high).length - shown.filter(r => r.high).length
+  const follow = rows.filter(r => needsFollowUp(r.item)).length
+  return (
+    <Box gap="xs" minWidth={0}>
+      <Grid minItemWidth="xs" gap="xs">
+        <Select label="窗口筛选" labelHidden value={filter}
+          options={[
+            { value: 'all', label: `全部窗口 (${rows.length})` },
+            { value: 'attention', label: `待核对 (${rows.filter(r => r.attention).length})` },
+            { value: 'active', label: '未结束' }, { value: 'finished', label: '已结束' },
+            { value: 'follow', label: `待跟进 (${follow})` },
+            { value: 'chat', label: '原生 Chat' }, { value: 'cli', label: 'CLI 终端' }
+          ]} onChange={value => { set(windowFilter, value); set(windowPage, 0) }} />
+        <Input label="搜索窗口" labelHidden type="search" maxLength={80} placeholder="项目、标识或模型"
+          value={query} onChange={value => { set(windowQuery, value); set(windowPage, 0) }} />
+      </Grid>
+      {filter !== 'all' || query || hidden || pages > 1 ? (
+        <Row align="center" justify="between" gap="xs" wrap>
+          <Text size="xs" tone={hidden ? 'danger' : 'neutral'}>
+            {hidden ? `未显示 ${hidden} 个高风险窗口` : `匹配 ${matches.length} / ${rows.length}`}
+          </Text>
+          {filter !== 'all' || query ? <Button size="xs" variant="outline" onPress={resetFilters}>清除筛选</Button> : null}
+        </Row>
+      ) : null}
+      {pages > 1 ? (
+        <Row align="center" justify="between" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={!page} onPress={() => set(windowPage, page - 1)}>上一页</Button>
+          <Text size="xs">{`${page + 1} / ${pages}`}</Text>
+          <Button size="xs" variant="ghost" disabled={page + 1 >= pages} onPress={() => set(windowPage, page + 1)}>下一页</Button>
+        </Row>
+      ) : null}
+      {!shown.length ? <Text size="sm" muted>没有匹配的窗口</Text> : null}
+      {shown.map(({ item, tag }) => compactRow(item, tag, settings, busyKey))}
+    </Box>
+  )
+}
+
+function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: Map<MonitoredSession, string>) {
+  const cadence = windows.some(s => s.agentState !== 'done') ? `每 ${settings.pollIntervalSec} 秒` : '空闲时降频'
   const rows = windows.map(item => {
     const review = windowReview(item)
     const risk = waterline(item, settings)
     if (risk.intervention && risk.level < 4 && !item.defense) {
       review.issues.unshift(risk.level >= 2 ? '需人工收尾' : '接近警戒线，请核对原窗口')
-      review.urgent = risk.level >= 2
+      review.urgent ||= risk.level >= 2
       review.priority = -risk.level
     }
     return { item, ...review }
   })
     .filter((r) => r.issues.length)
-    .sort((a, b) => a.priority - b.priority || b.item.lastEventAt - a.item.lastEventAt)
+    .sort((a, b) => a.priority - b.priority || compareWindows(a.item, b.item, settings))
   if (!rows.length) return null
   const all = read(showAllReviews)
   const finished = rows.filter((r) => r.item.agentState === 'done').length
@@ -470,7 +659,7 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings) {
     <Box padding="sm" gap="xs" border radius="md" background="card" minWidth={0}>
       <Row justify="between" align="center" wrap>
         <Text size="sm" weight="semibold">{`待核对窗口 · ${rows.length}`}</Text>
-        <Text size="xs" muted>{`已结束 ${finished} · 每 ${poll} 秒`}</Text>
+        <Text size="xs" muted>{`已结束 ${finished} · ${cadence}`}</Text>
       </Row>
       {(all ? rows : rows.slice(0, 3)).map(({ item, urgent, issues }) => (
         <Box key={item.key} gap="none" minWidth={0}>
@@ -478,11 +667,11 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings) {
             <Box grow shrink minWidth={0}>
               <Text size="sm" weight="medium" truncate>{item.project}{item.branch ? ' / ' + item.branch : ''}</Text>
             </Box>
-            <Text size="xs" muted>{windowTag(item)}</Text>
-            {item.terminalId && !item.detached ? (
-              <IconButton icon="terminal" variant="ghost" size="xs"
-                label={`定位待核对窗口 ${item.project} ${windowTag(item)}`} tooltip="定位终端"
-                onPress={() => item.agentState === 'done' ? windowAction(item, 'locate') : focusWindow(item.terminalId!)} />
+            <Text size="xs" muted>{tags.get(item)}</Text>
+            {(item.terminalId || item.sessionId) && !item.detached ? (
+              <IconButton icon={item.terminalId ? 'terminal' : 'search'} variant="ghost" size="xs"
+                label={`定位待核对窗口 ${item.project} ${tags.get(item)}`} tooltip="核对并定位原窗口，不发送消息"
+                onPress={() => windowAction(item, 'locate')} />
             ) : null}
           </Row>
           <Text size="xs" tone={urgent ? 'danger' : 'warning'}>
@@ -504,18 +693,23 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings) {
 function renderSessionCard(
   item: MonitoredSession,
   settings: GuardSettings,
-  busyKey: string | null
+  busyKey: string | null,
+  tag = windowTag(item)
 ) {
   const { warningRounds, warningTokensK } = settings
   const meta = healthMeta(item.health)
   const known = item.roundStatus !== 'unknown'
-  const below = item.roundStatus === 'below_minimum'
+  const runtime = item.runtime
+  const changes = runtimeIssues(runtime)
+  const below = runtime?.rule !== 'general' && item.roundStatus === 'below_minimum'
   const atLimit = !!windowReview(item).hard
   const done = item.agentState === 'done'
   const risk = waterline(item, settings)
   const tone: Tone = risk.level >= 2 ? 'danger' : 'warning'
   const badge = atLimit ? { tone: 'danger' as const, label: '已达上限' }
     : item.health !== 'normal' ? meta
+    : runtime?.redline ? { tone: 'danger' as const, label: '严格规则告警' }
+    : changes.length && !risk.level ? { tone: 'warning' as const, label: '配置变更' }
     : done ? { tone: 'neutral' as const, label: below ? '未达标' : '已结束' }
     : risk.level ? { tone, label: risk.label }
     : item.brakeUnavailable || !item.sessionId || !settings.enabled ? { tone: 'neutral' as const, label: '仅监控' }
@@ -545,7 +739,7 @@ function renderSessionCard(
       key={item.key}
       padding="sm"
       gap="xs"
-      border={risk.level && item.health === 'normal' || atLimit ? tone : meta.border}
+      border={runtime?.redline ? 'danger' : risk.level && item.health === 'normal' || atLimit ? tone : meta.border}
       minWidth={0}
       radius="md"
       background="card"
@@ -565,6 +759,16 @@ function renderSessionCard(
         <Badge tone={badge.tone}>{badge.label}</Badge>
       </Row>
 
+      {runtime ? (
+        <Stack gap="none">
+          <Text size="xs" weight="medium">{runtimeLabel(runtime)}</Text>
+          <Text size="xs" muted>{runtimeUsage(runtime)}</Text>
+          {runtime.expectedModel && (!runtime.model || runtime.modelMismatch || runtime.effortMismatch) ? (
+            <Text size="xs" muted>{['启动要求', runtime.expectedModel, runtime.expectedEffort].filter(Boolean).join(' · ')}</Text>
+          ) : null}
+          {changes.length ? <Text size="xs" tone={runtime.redline ? 'danger' : 'warning'}>{changes.join(' · ')}</Text> : null}
+        </Stack>
+      ) : null}
       {done && item.title && item.title !== 'Codex' ? (
         <Text size="sm" truncate>{item.title.replace(/【Codex Relay Guard 启动标记[^】]*(】|$)/g, '接力任务')}</Text>
       ) : null}
@@ -609,7 +813,7 @@ function renderSessionCard(
         </Stack>
       ) : null}
 
-      {item.brakeTurns ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
+      {item.brakeTurns && runtime?.rule !== 'general' ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
       {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? '已核验接力终端与启动标记' : '已核验 Chat 回执与线程'}</Text> : null}
       {item.binding === 'manual' || item.binding === 'event' ? (
         <Text size="xs" muted>{item.binding === 'manual' ? '已人工核验本轮终端' : '已核验本轮终端事件'}</Text>
@@ -633,7 +837,7 @@ function renderSessionCard(
         </Text>
       ) : null}
       {reason ? <Text size="xs" tone={risk.level ? tone : 'neutral'}>{'刹车不可用 · ' + reason}</Text> : null}
-      {canBind && form?.key === item.key && form.started === item.stateStartedAt ? (
+      {canBind && form?.identity === windowIdentity(item) ? (
         <Box gap="xs" padding="xs" border radius="sm">
           <Text size="xs">请在刚定位的终端用 /status 查看 Session，2 分钟内贴入完整 ID。仅绑定本轮，达到警戒线时可能立即自动刹车。</Text>
           <Input label="本轮会话 ID" maxLength={38} value={form.thread} placeholder="完整 UUID，不能只填末六位"
@@ -650,26 +854,26 @@ function renderSessionCard(
       ) : null}
       {!done && item.terminalId && !item.sessionId && !item.warned && !atLimit && !item.ignored &&
         !item.managedByProjectRelay && item.agentState === 'working' ? (
-        <Text size="xs" muted>无法绑定时，核对原终端后手动要求“等工具返回，更新 HANDOFF.md 并收尾”。请勿强停或重复发送。</Text>
+        <Text size="xs" muted>无法绑定时，请核对原终端，等工具返回后手动收尾。只读任务仅在对话中汇报。请勿强停或重复发送。</Text>
       ) : null}
       {/* Let the action group wrap as a unit on narrow sidebars. */}
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center">
           <Text size="xs" muted>
-            {windowTag(item)} · {stateShortLabel(item.agentState)}
+            {tag} · {stateShortLabel(item.agentState)}
             {item.chainCount > 0 ? ` · #${item.chainCount + 1}` : ''}
           </Text>
           {item.showActivityTime ? <RelativeTime at={item.lastEventAt} format="short" muted /> : null}
         </Row>
-        <Row gap="xs" align="center">
-          {item.terminalId && !done && !item.detached ? (
+        <Row gap="xs" align="center" wrap>
+          {!done && !item.detached && (item.terminalId || item.sessionId) ? (
             <IconButton
-              icon="terminal"
-              label={`定位 ${item.project} 终端`}
-              tooltip="定位到该 Codex 终端"
+              icon={item.terminalId ? 'terminal' : 'search'}
+              label={`定位 ${item.project} ${tag}`}
+              tooltip="核对并定位原窗口，不发送消息"
               size="xs"
               variant="ghost"
-              onPress={() => focusWindow(item.terminalId!)}
+              onPress={() => windowAction(item, 'locate')}
             />
           ) : null}
           {item.hasHandoff ? (
@@ -706,7 +910,7 @@ function renderSessionCard(
             variant="outline"
             tone={item.warned ? 'neutral' : 'warning'}
             icon="stop"
-            tooltip={reason || '提前发送硬刹车写入 HANDOFF.md'}
+            tooltip={reason || '提前提醒当前窗口收尾'}
             disabled={!canBrake}
             onPress={() => brakeWindow(item)}
           >
@@ -792,15 +996,17 @@ export default function Panel() {
   const actionNotice = read(actionNoticeAtom)
   const busyKey = read(busyKeyAtom)
   const showNewTask = read(showNewTaskAtom)
-  const selectedWorkspace = read(selectedWorkspaceAtom)
-  const taskPrompt = read(taskPromptAtom)
+  const selectedWorkspace = read(selectedWorkspaceAtom) ?? ''
   const launching = read(launchingAtom)
   const recentOpen = read(recentOpenAtom)
   const logsOpen = read(logsOpenAtom)
 
   const settings = snapshot?.settings ?? DEFAULT_SETTINGS
+  const form = taskForm(settings)
   const active = snapshot?.active ?? []
   const finished = snapshot?.finished ?? []
+  const compact = active.length + finished.length >= COMPACT_AT
+  const tags = windowTags([...active, ...finished])
   const pending = finished.filter(needsFollowUp)
   const notices = finished.filter(s => !needsFollowUp(s))
   const recent = snapshot?.recent ?? []
@@ -845,8 +1051,8 @@ export default function Panel() {
   return (
     <Stack gap="sm">
       {/* Top master control bar */}
-      <Box padding="sm" gap="xs" border radius="md" background="card">
-        <Row justify="between" align="center" gap="xs">
+      <Box padding="sm" gap="xs" border radius="md" background="card" minWidth={0}>
+        <Row justify="between" align="center" gap="xs" wrap>
           <Row gap="xs" align="center" wrap>
             <Heading level={3}>Codex 守护</Heading>
             <Badge tone={guardTone}>{guardLabel}</Badge>
@@ -872,57 +1078,48 @@ export default function Panel() {
           </Row>
         </Row>
 
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Switch
-            label="自动守护"
-            checked={settings.enabled}
-            onChange={(checked) => void toggleEnabled(checked)}
-          />
-          <Text size="xs" muted>
-            {settings.warningRounds}轮 / {settings.warningTokensK}K
-          </Text>
-        </Row>
-
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Switch
-            label="自动开窗接力"
-            checked={settings.autoRelay}
-            disabled={!settings.enabled}
-            onChange={(checked) => void changeOption('autoRelay', checked)}
-          />
-          <Text size="xs" muted>
-            {settings.defaultModel}
-          </Text>
-        </Row>
-        <Row justify="between" align="center" gap="xs" wrap>
+        <Box columns={1} width="100%" minWidth={0} align="stretch" gap="xs">
+          <Switch label="自动守护" checked={settings.enabled}
+            onChange={v => void toggleEnabled(v)} />
+          <Switch label="自动开窗接力" checked={settings.autoRelay} disabled={!settings.enabled}
+            onChange={v => void changeOption('autoRelay', v)} />
           <Switch label="优先原生 Chat" checked={settings.launchSurface === 'chat'}
             onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
-          <Text size="xs" muted>{settings.launchSurface === 'chat' ? '手机可对话' : '新窗口用 CLI'}</Text>
-        </Row>
-        <Switch label="手机端窗口摘要" checked={settings.mobileReport}
-          onChange={v => void changeOption('mobileReport', v)} />
-        {snapshot?.mobile === 'ready' ? (
-          <Box gap="xs">
-            <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text>
-            <Text size="xs" muted>提醒 Alerts.md · 接力 Relays.md</Text>
-          </Box>
-        ) : snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">Status.md 可用，请检查提醒或接力文件</Text> :
+          <Switch label="手机端窗口摘要" checked={settings.mobileReport}
+            onChange={v => void changeOption('mobileReport', v)} />
+        </Box>
+        {!settings.defaultModel ? <Text size="xs" tone="warning">默认模型 ID 无效</Text> : null}
+        {snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">Status.md 可用，请检查提醒或接力文件</Text> :
           snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">手机摘要更新失败，请核对目录和文件</Text> :
           snapshot?.mobile === 'missing' ? <Text size="xs" muted>手机摘要 · 尚未添加专用文件夹</Text> : null}
-        <Text size="xs" muted>合格线 · 用户 ≥2 轮，助手 15–100 轮</Text>
-        <Text size="xs" muted>刹车后续发 · 85 轮或 225K 仅再提醒一次</Text>
+        <Collapsible title="规则与路径" open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
+          <Stack gap="xs">
+            <Text size="xs">{`警戒线 · ${settings.warningRounds} 轮或 ${settings.warningTokensK}K · 每链最多 ${settings.maxRelaysPerChain} 次`}</Text>
+            <Text size="xs" muted>接力优先沿用原模型和档位。严格模型固定 xhigh。</Text>
+            <Text size="xs" muted>{settings.launchSurface === 'chat' ? '优先原生 Chat，手机可对话' : '新窗口用 CLI'}</Text>
+            <Text size="xs" muted>严格合格线 · 用户 ≥2 轮，助手 15–100 轮</Text>
+            <Text size="xs" muted>严格会话续发 · 85 轮或 225K 仅再提醒一次</Text>
+            <Text size="xs" muted>通用模型无轮数限制。所有模型达到 250K 后停止投递。</Text>
+            {snapshot?.mobile === 'ready' ? (
+              <Stack gap="none">
+                <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text>
+                <Text size="xs" muted>提醒 Alerts.md · 接力 Relays.md</Text>
+              </Stack>
+            ) : null}
+          </Stack>
+        </Collapsible>
       </Box>
 
       {overview(snapshot?.metrics)}
-      {reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings)}
+      {!compact ? reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings, tags) : null}
 
       {/* Quick launch new relay-aware Codex task */}
       {showNewTask ? (
-        <Card
-          title="新建接力规范任务"
-          description={`自动注入 HANDOFF.md 规范与 ${settings.defaultModel} (${settings.defaultEffort})`}
-        >
+        <Card title="新建接力任务" description="本次选择仅用于新窗口，实际模型和档位以运行日志为准。">
           <Stack gap="xs">
+            {settings.launchSurface === 'terminal' ? (
+              <Text size="xs" tone="warning">{CLI_BACKGROUND_NOTICE}</Text>
+            ) : null}
             <Select
               label="目标工作区"
               placeholder={workspaceOptions.length > 0 ? '选择工作区' : '暂无可用本地工作区'}
@@ -931,16 +1128,30 @@ export default function Panel() {
               disabled={workspaceOptions.length === 0 || launching}
               onChange={(value) => set(selectedWorkspaceAtom, value)}
             />
-            <Textarea
-              label="任务目标"
-              placeholder="输入开发/重构/测试目标，达到阈值将自动刹车写 HANDOFF.md 并接力..."
-              rows={3}
-              maxLength={2000}
-              value={taskPrompt}
-              disabled={launching}
-              onChange={(value) => set(taskPromptAtom, value)}
-              onSubmit={() => void submitQuickTask()}
-            />
+            <Select label="任务预设" value={form.preset} disabled={launching}
+              options={TASK_PRESETS.map(({ value, label }) => ({ value, label }))}
+              onChange={value => set(presetAtom, value as TaskPreset)} />
+            <Textarea label="任务目标" placeholder="写下要完成的任务和验收要求"
+              rows={4} maxLength={2000} value={form.taskPrompt} disabled={launching}
+              onChange={value => update(draftsAtom, drafts => ({ ...drafts, [form.preset]: value }))} />
+            {form.needsGoal ? <Text size="xs" muted>请补充具体任务目标。</Text> : null}
+            {form.preset === 'audit' ? (
+              <Text size="xs" tone="warning">只读审计仅在对话中汇报，不写文件，不自动续窗。此限制由提示词约定。</Text>
+            ) : null}
+            <Input label="启动模型 ID" maxLength={64} value={form.model} invalid={!modelName(form.model)}
+              disabled={launching} onChange={value => {
+                set(taskModelAtom, value)
+                set(taskEffortAtom, null)
+              }} />
+            {!modelName(form.model) ? (
+              <Text size="xs" tone="danger">请填写有效的模型 ID，例如 lab/model。不要填写密钥。</Text>
+            ) : null}
+            <Select label="推理档位" value={form.effort} disabled={launching || form.strict}
+              options={[{ value: 'auto', label: '模型默认' }, ...LAUNCH_EFFORTS.map(value => ({ value, label: value }))]}
+              onChange={value => set(taskEffortAtom, launchEffort(value) ?? 'auto')} />
+            <Text size="xs" muted>{form.strict
+              ? '严格保护固定 xhigh。首轮先对齐方案与验收范围，等你确认后继续。'
+              : '通用任务可直接推进。选「模型默认」时不传档位，请核对模型支持情况。'}</Text>
             <Row justify="end" gap="xs">
               <Button
                 size="xs"
@@ -955,7 +1166,7 @@ export default function Panel() {
                 variant="solid"
                 tone="accent"
                 icon="rocket"
-                disabled={launching || !selectedWorkspace || taskPrompt.trim().length === 0}
+                disabled={launching || !selectedWorkspace || form.needsGoal || !modelName(form.model)}
                 onPress={() => void submitQuickTask()}
               >
                 {launching ? '启动中...' : '启动 Codex'}
@@ -988,12 +1199,13 @@ export default function Panel() {
       ) : null}
 
       {/* Active Codex windows stream */}
-      <Row justify="between" align="center">
+      <Row justify="between" align="center" wrap>
         <Text size="xs" weight="semibold" muted>
           活跃窗口 ({summary.activeCount})
         </Text>
         <Text size="xs" muted>
-          {ignoredCount > 0 ? `已忽略 ${ignoredCount} 个` : `每链最多 ${settings.maxRelaysPerChain} 次`}
+          {[ignoredCount ? `已忽略 ${ignoredCount}` : '', finished.length ? `已结束 ${finished.length}` : '',
+            `${settings.warningRounds} 轮 / ${settings.warningTokensK}K`].filter(Boolean).join(' · ')}
         </Text>
       </Row>
 
@@ -1016,27 +1228,27 @@ export default function Panel() {
             新建接力任务
           </Button>
         </EmptyState>
-      ) : (
+      ) : compact ? compactWindows([...active, ...finished], settings, busyKey, tags) : (
         <Stack gap="xs">
-          {active.map((item) =>
-            renderSessionCard(item, settings, busyKey)
+          {active.slice().sort((a, b) => compareWindows(a, b, settings)).map((item) =>
+            renderSessionCard(item, settings, busyKey, tags.get(item))
           )}
         </Stack>
       )}
 
-      {pending.length > 0 ? (
+      {!compact && pending.length > 0 ? (
         <Stack gap="xs">
           <Text size="sm" weight="semibold">{'待跟进 · 轮数未达标 (' + pending.length + ')'}</Text>
           <Text size="xs" muted>有实际需求时再回原会话。达标后自动移出，清除只影响此列表。</Text>
-          {pending.map(item => renderSessionCard(item, settings, busyKey))}
+          {pending.map(item => renderSessionCard(item, settings, busyKey, tags.get(item)))}
         </Stack>
       ) : null}
-      {notices.length > 0 ? (
+      {!compact && notices.length > 0 ? (
         <Stack gap="xs">
           <Text size="sm" weight="semibold">近期结束 · 状态记录</Text>
           <Text size="xs" muted>曾中断或报错仅供核对，无需为此补轮数。</Text>
           {notices.map((item) =>
-            renderSessionCard(item, settings, busyKey)
+            renderSessionCard(item, settings, busyKey, tags.get(item))
           )}
         </Stack>
       ) : null}

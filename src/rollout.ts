@@ -4,18 +4,22 @@ import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { GuardSettings, HandoffStatus } from './protocol'
+import { isStrictModel, observeRuntime, type ModelRule, type RuntimeFacts } from './runtime'
+import { targetLabel, taskTarget, type LaunchTarget, type TaskPreset } from './launch'
+
+const AUDIT_HEADER = '【Codex Relay Guard 只读审计】'
 
 export interface RolloutMeta {
   id?: string
   sessionId?: string
   source?: 'cli' | 'other'
   subagent?: boolean
-  otherProvider?: boolean
   cwd?: string
   timestamp?: string
 }
 
 export interface RolloutMeter {
+  runtime?: RuntimeFacts
   rounds: number
   userTurns: number
   brakeTurns: number
@@ -99,6 +103,7 @@ export interface RolloutCursor extends RolloutMeter {
     taskAt?: number
     completedAt?: number
     launchId?: string
+    readOnlyAudit?: boolean
     firstInputSeen?: boolean
     brakeCounted?: boolean
     guardMarker?: string
@@ -182,6 +187,8 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
       // identify a launch. Never search assistant text, tool output or quotes.
       if (!c.firstInputSeen && meter.userTurns === 1) {
         c.launchId = /^【Codex Relay Guard 启动标记｜([\da-f-]{36})】\r?\n【[^\r\n]+(?:自动接力窗口|接力规范任务)｜Codex Relay Guard】\r?\n/.exec(text)?.[1]
+        // This header can only restrict writing. It never grants delivery authority.
+        if (c.launchId && text.split(/\r?\n/, 3)[2] === AUDIT_HEADER) c.readOnlyAudit = true
       }
       if (/^【Codex Relay Guard (?:自动|手动|终极)刹车｜[^\r\n]+】/.test(text.trimStart())) {
         if (!c.brakeCounted) meter.brakeTurns++
@@ -298,17 +305,18 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       ? (event.payload as Record<string, unknown>)
       : {}
 
+  if (type === 'turn_context' || type === 'token_usage_record' || (type === 'session_meta' && !meter.meta)) {
+    meter.runtime = observeRuntime(meter.runtime, type, payload, ts)
+  }
   if (type === 'session_meta' && !meter.meta) {
     // A fork can replay the parent's session_meta after its own header.
     const source = payload.source
-    const provider = typeof payload.model_provider === 'string' ? payload.model_provider.trim().toLowerCase() : ''
     meter.meta = {
       id: typeof payload.id === 'string' ? payload.id : undefined,
       sessionId: typeof payload.session_id === 'string' ? payload.session_id : undefined,
       source: source === 'cli' ? 'cli' : source == null ? undefined : 'other',
       subagent: source === 'subagent' || payload.thread_source === 'subagent' ||
         !!(source && typeof source === 'object' && 'subagent' in source) || !!payload.parent_thread_id,
-      otherProvider: !!provider && provider !== 'pirten',
       cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
       timestamp: typeof payload.timestamp === 'string' ? payload.timestamp : undefined
     }
@@ -374,6 +382,9 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
 
   if (type === 'event_msg') {
     const msgType = payload.type
+    if (msgType === 'task_started' || msgType === 'task_complete' || msgType === 'turn_aborted') {
+      meter.runtime = observeRuntime(meter.runtime, msgType, payload, ts)
+    }
     if (msgType === 'token_count') {
       observeUsage(meter, payload.info, ts)
     }
@@ -390,7 +401,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       meter.counting.lastTaskId = id
       meter.ended = false
       meter.interrupted = false
-      meter.failed = meter.compacted
+      meter.failed = false
       meter.turnFailure = null
     }
     if (msgType === 'task_complete' || msgType === 'turn_aborted') {
@@ -425,7 +436,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       }
     }
     if (msgType === 'context_compacted' || msgType === 'compacted') {
-      meter.compacted = meter.failed = true
+      meter.compacted = true
     }
     if (msgType === 'error') {
       meter.abnormal = meter.failed = true
@@ -435,7 +446,6 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
 
   if (type === 'compacted' || type === 'context_compacted') {
     meter.compacted = true
-    meter.failed = true
   }
 }
 
@@ -512,7 +522,9 @@ export function buildBrakePrompt(
   contextTokens: number,
   project: string,
   reason: 'auto' | 'manual' | 'final',
-  marker?: string
+  marker?: string,
+  rule: ModelRule = 'unknown',
+  readOnlyAudit = false
 ): string {
   const contextK = Math.round(contextTokens / 1000)
   const header =
@@ -521,10 +533,18 @@ export function buildBrakePrompt(
       : reason === 'manual'
       ? `【Codex Relay Guard 手动刹车｜${project}】用户要求提前收尾并交接（当前 ${rounds} 轮 / ${contextK}K 上下文）。`
       : `【Codex Relay Guard 自动刹车｜${project}】当前窗口已达到安全阈值（${rounds} 轮 / ${contextK}K 上下文）。`
-  return [
+  const stop = [
     header,
     '先等待已发出的工具全部返回，不要打断执行。本提醒只用于安全收尾，不代表用户追加需求。',
-    '请立即停止新功能开发、新增测试或重复编译，在 1～2 次调用内完成交接（请勿执行 /compact 或切换模型）：',
+    '立即停止开发、新增测试或重复编译。' + (rule === 'general' ? '' : '请勿执行 /compact 或切换模型。')
+  ]
+  if (readOnlyAudit) return [...stop,
+    '只读审计到此结束。仅在对话中汇报发现、证据和未覆盖范围，禁止写入任何文件或自行开窗。',
+    ...(marker ? [`<!-- codex-relay-guard: ${marker} -->`] : [])
+  ].join('\n')
+  return [
+    ...stop,
+    '只读任务仅在对话中汇报后结束，禁止写文件。其他任务请在 1～2 次调用内完成以下交接。',
     `1. 将当前进度、已改文件、验证结果与下一步清单写入根目录 HANDOFF.md（首行严格写为 # ${project} 1/1 CONTINUE；若已全部完成写 DONE，遇阻塞写 BLOCKED）。`,
     ...(marker ? [`首行下方单独一行原样写入交接标记 <!-- codex-relay-guard: ${marker} -->，替换旧标记。`] : []),
     '四节分别使用 ## 当前进度、## 已改文件、## 验证结果、## 下一步清单 作为标题，每节填写实质内容。',
@@ -534,32 +554,44 @@ export function buildBrakePrompt(
   ].join('\n')
 }
 
-export function buildRelayLaunchPrompt(project: string, settings: GuardSettings): string {
+function launchGuidance(settings: GuardSettings, target: LaunchTarget, audit: boolean): string[] {
+  const strict = isStrictModel(target.model, settings.strictModelAliases)
+  const request = `启动请求为 ${targetLabel(target)}。`
+  if (!strict) return [request + '可直接推进任务，遇到影响结果的歧义或风险再请用户确认。']
+  return [
+    request + '严格保护固定 xhigh，禁止 /compact 或中途切换模型。',
+    '首轮只做必要的只读了解，结合已有交接与当前目标，给出可执行方案、关键取舍、推荐理由及验收范围。',
+    '先汇报并结束首轮，等待用户确认或修订方案后再' + (audit ? '开展只读审计并汇报。' : '实施与验收。确认前不改文件，不运行构建或测试。'),
+    '沿用已确认的决定，不重复索要授权。只讨论真实取舍，不虚构问题，不代答，不为轮数提问。刹车收尾不等待确认。'
+  ]
+}
+
+function closeGuidance(project: string, settings: GuardSettings, audit = false): string {
+  const threshold = `刹车优先。收到刹车指令或接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文时，停止新工作，等工具返回，`
+  return threshold + (audit ? '仅在对话中汇报后结束，不写交接文件，不自行开窗。' :
+    `更新根目录 HANDOFF.md 后简短汇报并结束。首行写 # ${project} 1/1 CONTINUE、DONE 或 BLOCKED，包含「当前进度 / 已改文件 / 验证结果 / 下一步清单」四节，记录已确认决定和待确认事项。`)
+}
+
+export function buildRelayLaunchPrompt(project: string, settings: GuardSettings, target = taskTarget(settings)): string {
   return [
     `【${project} 自动接力窗口｜Codex Relay Guard】`,
-    `模型要求：${settings.defaultModel}（推理等级：${settings.defaultEffort}），请勿压缩上下文（禁止 /compact）、不换模型、不对短问答凑轮数。`,
-    '',
-    '仅在确有需求歧义、风险决策或验收问题时，尽早请用户确认。不要为了轮数提问或自动代答。',
-    '1. 先读取根目录 HANDOFF.md 和当前工作区未提交改动，核对状态后继续完成「下一步清单」中的任务。',
-    `2. 接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文或收到刹车提醒时，立即停手更新根目录 HANDOFF.md（首行写 # ${project} 1/1 CONTINUE、DONE 或 BLOCKED，含「当前进度 / 已改文件 / 验证结果 / 下一步清单」四节），随后结束本轮等待自动接力。`
+    '先读取根目录 HANDOFF.md 和当前工作区未提交改动，核对状态，接续「下一步清单」。',
+    ...launchGuidance(settings, target, false),
+    closeGuidance(project, settings)
   ].join('\n')
 }
 
 export function buildQuickTaskPrompt(
-  project: string,
-  taskPrompt: string,
-  settings: GuardSettings
+  project: string, taskPrompt: string, settings: GuardSettings, target = taskTarget(settings), preset: TaskPreset = 'feature'
 ): string {
+  const audit = preset === 'audit'
   return [
     `【${project} 接力规范任务｜Codex Relay Guard】`,
-    `模型要求：${settings.defaultModel}（推理等级：${settings.defaultEffort}），严禁 /compact 或中途切换模型。`,
-    '',
-    '任务目标：',
-    taskPrompt.trim(),
-    '',
-    '交接底线：',
-    '- 如有影响结果的需求歧义或风险决策，尽早请用户确认。不要为了轮数提问或自动代答。',
-    `- 如根目录已存在 HANDOFF.md，先读取并衔接未完成进度。`,
-    `- 接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文或收到刹车指令时，立刻停手更新根目录 HANDOFF.md（首行 # ${project} 1/1 CONTINUE / DONE / BLOCKED，含四节），简短汇报后结束本轮，等待自动接力。`
+    ...(audit ? [AUDIT_HEADER, '全程禁止写入文件、运行会产生改动的命令或执行交接中的开发任务。'] : []),
+    ...launchGuidance(settings, target, audit),
+    preset === 'handoff' ? '先核对根目录 HANDOFF.md 和工作区现状。缺少有效交接时请说明，不猜测任务。' :
+      '如有 HANDOFF.md，仅参考与本次任务有关的内容。',
+    '', '任务目标', taskPrompt.trim(), '',
+    closeGuidance(project, settings, audit)
   ].join('\n')
 }

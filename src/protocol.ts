@@ -1,5 +1,8 @@
 // Shared panel <-> worker contract and domain models for Codex Relay Guard.
 
+import { runtimeIssues, type ModelRule, type RuntimeSummary } from './runtime'
+import type { EffortChoice, TaskOptions } from './launch'
+
 export type HealthStatus =
   | 'normal'
   | 'stalled'
@@ -8,19 +11,31 @@ export type HealthStatus =
   | 'managed'
   | 'ignored'
 
+export const CLI_BACKGROUND_NOTICE = '单模型站点可能把 CLI 后台请求转给主模型。请先核对辅助功能，未落盘的请求无法跟进。'
+
 export const PIRTEN_LIMITS = { minUsers: 2, minRounds: 15, maxRounds: 100 } as const
 export const FINAL_LIMITS = { rounds: 85, tokens: 225_000, hardTokens: 250_000 } as const
 
-export type RoundStatus = 'unknown' | 'below_minimum' | 'in_range' | 'over_limit'
+// Unknown legacy logs retain the safety fences. Only verified model evidence
+// can place a closed session in the strict historical denominator.
+export function protection(rule: ModelRule | undefined, rounds: number, tokens: number, pending = 0) {
+  const guarded = rule !== 'general'
+  const roundLimit = guarded && rounds + pending >= PIRTEN_LIMITS.maxRounds
+  const hard = roundLimit || tokens >= FINAL_LIMITS.hardTokens
+  const high = guarded && (rounds >= FINAL_LIMITS.rounds || tokens >= FINAL_LIMITS.tokens)
+  return { guarded, roundLimit, hard, high, canDefend: high && !hard && rounds + pending < PIRTEN_LIMITS.maxRounds - 1 }
+}
 
-export function roundStatus(userTurns: number, rounds: number): RoundStatus {
+export type RoundStatus = 'general' | 'unknown' | 'below_minimum' | 'in_range' | 'over_limit'
+
+export function roundStatus(userTurns: number, rounds: number, rule?: ModelRule): RoundStatus {
+  if (rule === 'general') return 'general'
   if (rounds > PIRTEN_LIMITS.maxRounds) return 'over_limit'
   if (userTurns < PIRTEN_LIMITS.minUsers || rounds < PIRTEN_LIMITS.minRounds) return 'below_minimum'
   return 'in_range'
 }
 
 export type AgentRunState = 'working' | 'blocked' | 'waiting' | 'done'
-export type EffortLevel = 'medium' | 'high' | 'xhigh'
 export type HandoffStatus = 'CONTINUE' | 'DONE' | 'BLOCKED' | 'NONE'
 export type RelayOutcome = 'relayed' | 'needs_review' | 'done' | 'blocked' | 'chain_limit' | 'manual_stop'
 export type LogLevel = 'info' | 'warning' | 'danger' | 'success'
@@ -36,8 +51,9 @@ export interface GuardSettings {
   maxRelaysPerChain: number
   pollIntervalSec: number
   notifyOnEvents: boolean
+  strictModelAliases: string
   defaultModel: string
-  defaultEffort: EffortLevel
+  defaultEffort: EffortChoice
 }
 
 export interface MonitoredSession {
@@ -63,6 +79,7 @@ export interface MonitoredSession {
   rounds: number
   toolCalls: number
   roundStatus: RoundStatus
+  runtime?: RuntimeSummary
   contextTokens: number
   lastEventAt: number
   stateStartedAt: number
@@ -90,35 +107,36 @@ export interface MonitoredSession {
 export function windowReview(s: MonitoredSession) {
   const issues: string[] = []
   const unknown = s.roundStatus === 'unknown' || s.binding === 'previous' || s.incomplete
-  const hard = s.rounds >= PIRTEN_LIMITS.maxRounds || s.pendingLimit || s.contextTokens >= FINAL_LIMITS.hardTokens
-  const high = s.rounds >= FINAL_LIMITS.rounds || s.contextTokens >= FINAL_LIMITS.tokens
+  const limits = protection(s.runtime?.rule, s.rounds, s.contextTokens)
+  const { guarded, high } = limits
+  const hard = limits.hard || (guarded && !!s.pendingLimit)
   if (hard) issues.push(s.contextTokens >= FINAL_LIMITS.hardTokens ? '已达 250K，勿续发' :
     s.rounds > PIRTEN_LIMITS.maxRounds ? '超过 100 轮，勿续发' : '已到 100 轮边界，勿续发')
   else if (high && s.agentState !== 'done') issues.push(s.defense === 'sent' ? '终极刹车已发' : '高水位，请自然收尾')
-  if (s.compacted) issues.push('已压缩')
+  issues.push(...runtimeIssues(s.runtime))
+  if (guarded && s.compacted) issues.push('已压缩')
   if (s.missingTools) issues.push(`缺 ${s.missingTools} 个工具返回`)
   if (s.health === 'interrupted') issues.push('异常待核对')
   else if (s.priorAbnormal) issues.push('曾中断或报错')
   if (unknown) issues.push(s.incomplete ? '日志不完整' : s.binding === 'previous' ? '等待本轮日志' : '尚未匹配')
-  else {
+  else if (guarded) {
     if (s.userTurns < PIRTEN_LIMITS.minUsers) issues.push(`用户差 ${PIRTEN_LIMITS.minUsers - s.userTurns} 轮`)
     else if (s.brakeTurns && s.userTurns - s.brakeTurns < PIRTEN_LIMITS.minUsers) issues.push('含刹车，需核对用户轮')
     if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(`助手差 ${PIRTEN_LIMITS.minRounds - s.rounds} 轮`)
   }
-  const urgent = !!(hard || s.compacted || s.missingTools || (high && s.agentState !== 'done'))
-  return { issues, urgent, hard, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+  const urgent = !!(hard || s.runtime?.redline || (guarded && s.compacted) || s.missingTools || (high && s.agentState !== 'done'))
+  return { issues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
 }
 
 // Use raw counts for decisions. Rounding 179,999 up to 180K would
 // contradict the delivery threshold and the phone's percentages.
-export function waterline(s: MonitoredSession, cfg: GuardSettings) {
+export function waterline(s: MonitoredSession, cfg: GuardSettings, review = windowReview(s)) {
   const rounds = Math.floor(s.rounds * 100 / Math.max(1, cfg.warningRounds))
   const tokens = Math.floor(s.contextTokens * 100 / Math.max(1000, cfg.warningTokensK * 1000))
   const peak = Math.max(rounds, tokens)
-  const { hard, unknown } = windowReview(s)
+  const { hard, high, unknown } = review
   const current = !unknown && s.binding !== 'unknown' && s.agentState !== 'done'
-  const final = s.rounds >= FINAL_LIMITS.rounds || s.contextTokens >= FINAL_LIMITS.tokens
-  const level = hard ? 4 : !current ? 0 : final ? 3 : peak >= 100 ? 2 : peak >= 80 ? 1 : 0
+  const level = hard ? 4 : !current ? 0 : high ? 3 : peak >= 100 ? 2 : peak >= 80 ? 1 : 0
   const intervention = level > 0 && !s.ignored && !s.managedByProjectRelay &&
     !s.warned && s.health !== 'braked' && (s.brakeUnavailable || !cfg.enabled || !!s.brakeReason)
   const label = hard ? '已达上限' : level === 3 ? '高水位' : level === 2 ? '已到警戒线' :
@@ -126,16 +144,37 @@ export function waterline(s: MonitoredSession, cfg: GuardSettings) {
   return { rounds, tokens, peak, current, level, intervention, label }
 }
 
+// Keep peers in a deterministic order while usage and timers change.
+export function windowPriority(s: MonitoredSession, cfg: GuardSettings, review = windowReview(s)): number {
+  const risk = waterline(s, cfg, review)
+  if (review.hard) return 0
+  if (review.urgent || (risk.intervention && risk.level >= 2) || s.health === 'interrupted') return 1
+  if (s.ignored || s.managedByProjectRelay) return 7
+  if (s.health === 'stalled' || s.agentState === 'blocked' || s.incomplete) return 2
+  if (s.warned || s.health === 'braked') return 3
+  if (risk.level || runtimeIssues(s.runtime).length || s.priorAbnormal) return 4
+  if (s.agentState === 'waiting' || review.unknown) return 5
+  return 6
+}
+
+export function compareWindows(a: MonitoredSession, b: MonitoredSession, cfg: GuardSettings) {
+  return windowPriority(a, cfg) - windowPriority(b, cfg) ||
+    Number(a.agentState === 'done') - Number(b.agentState === 'done') ||
+    a.project.localeCompare(b.project) || a.workspaceId.localeCompare(b.workspaceId) || a.key.localeCompare(b.key)
+}
+
 export function needsFollowUp(s: MonitoredSession) {
-  return s.agentState === 'done' && s.roundStatus === 'below_minimum' && !s.ignored &&
+  return s.runtime?.rule !== 'general' && s.agentState === 'done' && s.roundStatus === 'below_minimum' && !s.ignored &&
     !s.incomplete && s.binding !== 'previous' && s.binding !== 'unknown' && !windowReview(s).hard
 }
 
-export interface WindowRef {
-  key: string
-  stateStartedAt: number
-  lastEventAt: number
-  rolloutId: string | null
+export type WindowRef = Pick<MonitoredSession,
+  'key' | 'workspaceId' | 'terminalId' | 'sessionId' | 'agentState' | 'stateStartedAt' | 'lastEventAt'> &
+  { rolloutId: string | null }
+
+export function windowRef(item: MonitoredSession): WindowRef {
+  const { key, workspaceId, terminalId, sessionId, agentState, stateStartedAt, lastEventAt } = item
+  return { key, workspaceId, terminalId, sessionId, agentState, stateStartedAt, lastEventAt, rolloutId: item.rolloutId ?? null }
 }
 
 export interface LaunchReceipt {
@@ -192,7 +231,7 @@ export interface GuardSummary {
   maxUsagePct: number
 }
 
-export type ComplianceReason = 'compacted' | 'missingTool' | 'overLimit' | 'error' |
+export type ComplianceReason = 'modelSwitch' | 'modelMismatch' | 'effortMismatch' | 'compacted' | 'missingTool' | 'overLimit' | 'error' |
   'interrupted' | 'priorAbnormal' | 'fewUsers' | 'fewRounds' | 'fewBoth'
 
 export const RECENT_LIMIT = 20
@@ -261,6 +300,7 @@ export const DEFAULT_SETTINGS: GuardSettings = {
   maxRelaysPerChain: 6,
   pollIntervalSec: 5,
   notifyOnEvents: true,
+  strictModelAliases: '',
   defaultModel: 'gpt-6.3-astra',
   defaultEffort: 'xhigh'
 }
@@ -301,16 +341,12 @@ declare module 'orca' {
       input: { key: string; ignored: boolean }
       output: GuardSnapshot
     }
-    'guard.focusTerminal': {
-      input: { terminalId: string }
-      output: { focused: boolean }
-    }
     'guard.openHandoff': {
       input: { workspaceId: string }
       output: { opened: boolean }
     }
     'guard.launchTask': {
-      input: { workspaceId: string; taskPrompt: string }
+      input: { workspaceId: string; taskPrompt: string } & TaskOptions
       output: LaunchTaskResult
     }
     'guard.clearHistory': {

@@ -1,5 +1,6 @@
 import { open, readdir, stat, type FileStat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { assessRuntime, isStrictModel, modelName, runtimeEffort, type LaunchExpectation } from './runtime'
 import { HISTORY_LIMIT, PIRTEN_LIMITS, RECENT_LIMIT, type ComplianceReason, type LocalMetrics } from './protocol'
 import { createEmptyMeter, normalizePath, observeLine, type RolloutCursor, type RolloutMeter } from './rollout'
 
@@ -18,12 +19,11 @@ export interface RolloutCacheEntry extends RolloutFileEntry {
   meter: RolloutMeter
   head: number
   tail: number
-  failure: ComplianceReason | null
 }
 
 type Cache = Map<string, RolloutCacheEntry>
-type SavedEntry = Omit<RolloutCacheEntry, 'meter' | 'cursor' | 'failure'> & {
-  schema: 4
+type SavedEntry = Omit<RolloutCacheEntry, 'meter' | 'cursor'> & {
+  schema: 6
   data: RolloutMeter
   state: Omit<RolloutCursor['counting'], 'userSources' | 'pending'>
   pending: [string, number][]
@@ -33,9 +33,40 @@ function entryOf(file: string, name: string, st: FileStat): RolloutFileEntry {
   return { file, name, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, identity: st.ino + ':' + st.birthtimeMs }
 }
 
+export type LaunchExpectations = Record<string, LaunchExpectation>
+
+// The launch marker is not a model identifier. Consult only a receipt pinned
+// to this exact thread and file by the worker's independent binding checks.
+export function expectedFor(row: RolloutCacheEntry, launches: LaunchExpectations) {
+  const id = row.cursor.counting.launchId
+  const expected = id && launches[id]
+  return expected && expected.thread && expected.thread === row.meter.meta?.id && expected.identity === row.identity
+    ? expected : undefined
+}
+
+export function assessRow(row: RolloutCacheEntry, aliases: string, launches: LaunchExpectations) {
+  const expected = expectedFor(row, launches)
+  return assessRuntime(row.meter.runtime, aliases, expected?.model, expected?.effort)
+}
+
+function strictEvidence(row: RolloutCacheEntry, aliases: string, launches: LaunchExpectations) {
+  const facts = row.meter.runtime
+  if (!facts?.models.length) return
+  // An overflowing trail invokes conservative live safeguards, but by
+  // itself is not positive evidence that a strict model ran.
+  if (facts.overflow && !facts.models.some(m => isStrictModel(m, aliases)) &&
+      !isStrictModel(facts.model ?? '', aliases) &&
+      !isStrictModel(expectedFor(row, launches)?.model ?? '', aliases)) return
+  const assessment = assessRow(row, aliases, launches)
+  if (assessment.rule === 'strict') return assessment
+}
+
 // Only closed, eligible rows enter history. Assign one primary reason so
 // the breakdown and headline always have the same denominator.
-function primaryFailure(m: RolloutMeter): ComplianceReason | null {
+function primaryFailure(m: RolloutMeter, assessment: ReturnType<typeof assessRuntime>): ComplianceReason | null {
+  if (assessment.switched) return 'modelSwitch'
+  if (assessment.modelMismatch) return 'modelMismatch'
+  if (assessment.effortMismatch) return 'effortMismatch'
   if (m.compacted) return 'compacted'
   if (m.unmatchedTools > 0) return 'missingTool'
   if (m.rounds > PIRTEN_LIMITS.maxRounds) return 'overLimit'
@@ -50,7 +81,7 @@ function primaryFailure(m: RolloutMeter): ComplianceReason | null {
 function snapshot(entry: RolloutFileEntry, cursor: RolloutCursor, offset: number, head: number, tail: number): RolloutCacheEntry {
   const { counting: _, ...meter } = cursor
   if (!meter.lastEventAt) meter.lastEventAt = entry.mtimeMs
-  return { ...entry, cursor, meter, offset, head, tail, failure: primaryFailure(meter) }
+  return { ...entry, cursor, meter, offset, head, tail }
 }
 
 function sameFile(a: RolloutFileEntry, b: RolloutFileEntry): boolean {
@@ -198,8 +229,13 @@ export async function matchRolloutForWorkspaceAgent(
   return match
 }
 
-export function aggregate(active: RolloutMeter[], history: RolloutCacheEntry[]): LocalMetrics {
-  const recent = history.map((e) => e.meter)
+export function aggregate(active: RolloutMeter[], rows: RolloutCacheEntry[],
+  aliases = '', launches: LaunchExpectations = {}): LocalMetrics {
+  const recent = rows.slice(0, HISTORY_LIMIT).map((e) => e.meter)
+  const history = rows.flatMap(row => {
+    const assessment = strictEvidence(row, aliases, launches)
+    return assessment ? [{ meter: row.meter, failure: primaryFailure(row.meter, assessment) }] : []
+  }).slice(0, HISTORY_LIMIT)
   function ratio(n: 'cached' | 'output', d: 'input' | 'responseMs', scale: number) {
     const samples = active.some((m) => m[d] > 0) ? active : recent
     const sum = (key: keyof Pick<RolloutMeter, typeof n | typeof d>) => samples.reduce((v, m) => v + m[key], 0)
@@ -239,6 +275,10 @@ export class RolloutIndex {
   private readonly origins = new Map<string, { identity: string; cwd: string; cli: boolean }>()
   private historyDirty = true
   private previousLive = ''
+  private previousAliases = ''
+  // When strict samples are sparse, do not reparse every archived general
+  // log on each live-set change. File replacement drops its WeakMap key.
+  private nonStrict = new WeakMap<RolloutFileEntry, { thread: string; id: string }>()
   private changed = new Set<string>()
   private tracked = new Set<string>()
   private readonly retryDirs = new Set<string>()
@@ -250,11 +290,19 @@ export class RolloutIndex {
 
   restore(records: unknown): void {
     if (!Array.isArray(records)) return
-    for (const row of records.slice(0, HISTORY_LIMIT) as SavedEntry[]) {
-      // v4 also tracks CLI origin, task boundaries and Guard-generated input.
-      if (row?.schema !== 4 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
+    for (const row of records.slice(0, 2 * HISTORY_LIMIT) as SavedEntry[]) {
+      // v6 tracks audit-only prompts and the last verified model/effort pair.
+      // Older caches must be reparsed before use.
+      if (row?.schema !== 6 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
           !Number.isFinite(row.ctimeMs) || !(row.data?.meta?.id || row.data?.meta?.sessionId) ||
           !row.state?.closed || !Number.isSafeInteger(row.offset) || row.offset <= 0 || row.offset !== row.size) continue
+      const facts = row.data.runtime
+      if (facts !== undefined && (!facts || !Array.isArray(facts.models) || facts.models.length > 32 ||
+          facts.models.some(m => !modelName(m)) || (facts.model !== undefined && !modelName(facts.model)) ||
+          (facts.effort !== undefined && !runtimeEffort(facts.effort)))) continue
+      const prior = facts?.previousSelection
+      if (prior !== undefined && (!modelName(prior?.model) ||
+          (prior.effort !== undefined && !runtimeEffort(prior.effort)))) continue
       if (!Array.isArray(row.pending)) continue
       const { data, state, pending, ...entry } = row
       const cursor = { ...data, counting: { ...state, pending: new Map(pending), userSources: new Set<never>() } }
@@ -425,25 +473,34 @@ export class RolloutIndex {
     const fresh = await readMeter(target, new Map())
     if (!fresh || !sameFile(fresh, target) || !await unchanged(fresh)) return false
     const evidence = ({ meter: m, cursor: { counting: c } }: RolloutCacheEntry) => [
-      m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId, m.meta?.timestamp, m.meta?.otherProvider,
-      c.launchId, c.taskAt, c.completedAt, m.userTurns, m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
+      m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId, m.meta?.timestamp,
+      c.launchId, c.readOnlyAudit, c.taskAt, c.completedAt, m.userTurns, m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
       m.ended, m.compacted, m.failed, m.turnFailure, m.interrupted, m.abnormal,
+      m.runtime?.model, m.runtime?.effort, m.runtime?.previousSelection, m.runtime?.models, m.runtime?.overflow,
+      m.runtime?.nonXhigh, m.runtime?.effortChanged, m.runtime?.lastEffort, m.runtime?.turnId,
       c.closedGuard, c.followupTo, c.followupAt, c.lastTaskId, c.awaitingSnapshot, c.pendingTokens, c.closed, c.invalidLine
     ]
     if (completeRollout(fresh) && JSON.stringify(evidence(fresh)) === JSON.stringify(evidence(target))) return true
     if (this.cache.get(target.file) === target) {
       this.cache.set(target.file, fresh)
+      const indexed = this.files.get(target.file)
+      if (indexed) this.nonStrict.delete(indexed)
       this.historyDirty = true
     }
     return false
   }
 
-  async metrics(liveIds: Set<string>, active: RolloutMeter[]): Promise<LocalMetrics> {
+  async metrics(liveIds: Set<string>, active: RolloutMeter[], aliases = '',
+    launches: LaunchExpectations = {}): Promise<LocalMetrics> {
     const seen = new Set(liveIds)
     for (const { meta } of active) {
       if (meta?.sessionId && !meta.subagent) seen.add(meta.sessionId)
     }
-    const live = JSON.stringify([...seen].sort())
+    if (aliases !== this.previousAliases) {
+      this.nonStrict = new WeakMap()
+      this.previousAliases = aliases
+    }
+    const live = JSON.stringify([[...seen].sort(), aliases, launches])
     if (this.previousLive !== live) this.historyDirty = true
     this.previousLive = live
     // A growing live thread cannot change the last 50 completed sessions.
@@ -453,13 +510,20 @@ export class RolloutIndex {
       if (!id || !liveIds.has(id)) this.historyDirty = true
     }
     this.changed.clear()
-    if (!this.historyDirty) return this.summarize(liveIds, active)
+    if (!this.historyDirty) return this.summarize(liveIds, active, aliases, launches)
     this.historyDirty = false
     this.tracked.clear()
     const history: RolloutCacheEntry[] = []
+    let strictCount = 0
     const ordered = [...this.files.values()].sort((a, b) => b.mtimeMs - a.mtimeMs)
     for (const file of ordered) {
-      if (history.length === HISTORY_LIMIT) break
+      if (strictCount === HISTORY_LIMIT) break
+      const skip = history.length >= HISTORY_LIMIT && this.nonStrict.get(file)
+      if (skip) {
+        seen.add(skip.thread)
+        seen.add(skip.id)
+        continue
+      }
       const row = await readMeter(file, this.cache)
       if (!row) {
         if (this.tracked.size < MAX_INCOMPLETE) this.tracked.add(file.file)
@@ -470,7 +534,7 @@ export class RolloutIndex {
       const meta = m.meta
       // A child may share session_id with its parent. Never let it claim the
       // parent slot, even if its file was modified more recently.
-      if (meta?.subagent || meta?.otherProvider) {
+      if (meta?.subagent) {
         this.tracked.delete(file.file)
         continue
       }
@@ -485,20 +549,30 @@ export class RolloutIndex {
       // The newest copy wins even if still open or only partially written.
       seen.add(thread)
       seen.add(id)
-      if (finished && !duplicate) history.push(row)
+      if (finished && !duplicate) {
+        // Retain the newest performance window plus any additional strict
+        // history needed to fill its independent quota. Persist the union.
+        const strict = strictEvidence(row, aliases, launches)
+        if (!strict && !row.cursor.counting.launchId && sameFile(file, row)) {
+          this.nonStrict.set(file, { thread, id })
+        }
+        if (strict) strictCount++
+        if (strict || history.length < HISTORY_LIMIT) history.push(row)
+      }
     }
     this.history = history
-    return this.summarize(liveIds, active)
+    return this.summarize(liveIds, active, aliases, launches)
   }
 
-  private summarize(liveIds: Set<string>, active: RolloutMeter[]): LocalMetrics {
+  private summarize(liveIds: Set<string>, active: RolloutMeter[], aliases: string,
+    launches: LaunchExpectations): LocalMetrics {
     const retain = new Set(this.history.map((e) => e.file))
     for (const [file, row] of this.cache) {
       if (!retain.has(file) && !this.tracked.has(file) && !liveIds.has(row.meter.meta?.id ?? '')) {
         this.cache.delete(file)
       }
     }
-    return aggregate(active, this.history)
+    return aggregate(active, this.history, aliases, launches)
   }
 
   async persist(write: (rows: SavedEntry[]) => Promise<void>): Promise<void> {
@@ -506,7 +580,7 @@ export class RolloutIndex {
     if (signature === this.saved) return
     const rows = this.history.map((r) => {
       const { userSources: _, pending, ...state } = r.cursor.counting
-      return { schema: 4 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
+      return { schema: 6 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
         ctimeMs: r.ctimeMs, offset: r.offset, head: r.head, tail: r.tail, data: r.meter, state, pending: [...pending.entries()] }
     })
     await write(rows)

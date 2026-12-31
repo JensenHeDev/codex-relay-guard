@@ -29,7 +29,7 @@ const usage = (total: number, timestamp = now + 2000, input = 100, cached = 80, 
   } }, timestamp)
 const activity = (rounds = 15) => event('task_started') + usage(140) +
   event('task_started') + Array.from({ length: rounds - 1 }, (_, i) => usage(280 + i * 140)).join('')
-const session = (id: string, rounds = 15) => line('session_meta', { id, cwd: '/demo' }) + activity(rounds)
+const session = (id: string, rounds = 15) => line('session_meta', { id, cwd: '/demo', model: 'gpt-6.3' }) + activity(rounds)
 
 test('weight cache by input, speed by timed output, ignoring duplicated snapshots and tool wait', () => {
   const m = createEmptyMeter()
@@ -214,7 +214,7 @@ test('recent window uses event order, never backfills, and preserves the origina
   const { home, dir } = fixture()
   for (let i = 0; i < 50; i++) {
     const stamp = now - i * 60_000
-    const head = line('session_meta', { id: 'private-' + i, timestamp: new Date(stamp - 500).toISOString() })
+    const head = line('session_meta', { id: 'private-' + i, model: 'gpt-6.3', timestamp: new Date(stamp - 500).toISOString() })
     const body = i < 3 || (i >= 20 && i < 32)
       ? activity(i < 2 ? 10 : 15).replace(event('task_started'), '') : activity(i === 3 ? 14 : 15)
     const errorEnd = line('event_msg', { type: 'task_complete', error: { message: 'example' } })
@@ -261,7 +261,7 @@ test('a cutoff uses the original start, never a later resume, missing date or fi
   for (const [i, date] of dates.entries()) {
     const timestamp = typeof date === 'number' ? new Date(date).toISOString() : date
     writeFileSync(join(dir, 'rollout-' + i + '.jsonl'),
-      line('session_meta', { id: 'x' + i, timestamp }) + activity() + event('task_complete', now + 2500))
+      line('session_meta', { id: 'x' + i, model: 'gpt-6.3', timestamp }) + activity() + event('task_complete', now + 2500))
   }
   const index = new RolloutIndex()
   await index.scan(home, 2, now, new Set())
@@ -281,14 +281,14 @@ test('only independent sessions with real work count, retaining short submission
     const d = new Date(now - age * 1000)
     utimesSync(path, d, d)
   }
-  const header = (id: string, extra: object = {}) => line('session_meta', { id, model_provider: 'Pirten', ...extra })
+  const header = (id: string, extra: object = {}) => line('session_meta', { id, model: 'gpt-6.3', model_provider: 'Pirten', ...extra })
   const end = event('task_complete')
   const failure = line('event_msg', { type: 'task_complete', error: { message: 'Rejected' } })
   const body = activity()
   save('child', header('child', { session_id: 'main', source: { subagent: { thread_spawn: {} } } }) +
     header('main') + body + event('turn_aborted'), 1)
   save('other-child', header('child-2', { parent_thread_id: 'parent' }) + body + end, 2)
-  save('other-provider', header('unrelated', { model_provider: 'other' }) + body + end, 3)
+  save('other-provider', header('unrelated', { model_provider: 'other', model: 'general' }) + body + end, 3)
   save('rejected', header('rejected') + event('task_started') + failure, 4)
   save('empty', header('empty') + end, 5)
   save('main', header('main') + body + end, 6)
@@ -311,7 +311,7 @@ test('only independent sessions with real work count, retaining short submission
 test('a partial header and a rejected first request can become a real session on append', async () => {
   const { home, dir } = fixture()
   const file = join(dir, 'rollout-partial-00000000-0000-4000-8000-000000000002.jsonl')
-  const header = line('session_meta', { session_id: 'logical' })
+  const header = line('session_meta', { session_id: 'logical', model: 'gpt-6.3' })
   const index = new RolloutIndex()
   async function scan() {
     await index.scan(home, 2, now, new Set())
@@ -333,7 +333,7 @@ test('newest logical session wins, including live, open and partially written co
   const { home, dir } = fixture()
   const copy = (suffix: string, id: string, text: string, age: number) => {
     const path = join(dir, 'rollout-' + suffix + '.jsonl')
-    writeFileSync(path, line('session_meta', { id: suffix, session_id: id }) +
+    writeFileSync(path, line('session_meta', { id: suffix, session_id: id, model: 'gpt-6.3' }) +
       activity() + text)
     const d = new Date(now - age * 1000)
     utimesSync(path, d, d)
@@ -418,6 +418,22 @@ test('hanging tool calls fail compliance until the exact return arrives, even af
   assert.equal(restored.cache.get(file)?.meter.unmatchedTools, 0)
 })
 
+test('preflight rereads the audit restriction and the previous model pair before an external action', async () => {
+  const { home, dir } = fixture()
+  const file = join(dir, 'rollout-preflight.jsonl')
+  writeFileSync(file, line('session_meta', { id: 'demo', cwd: '/demo' }) +
+    event('task_started') + line('turn_context', { model: 'lab/general', effort: 'medium' }, now + 10) +
+    usage(140) + event('task_started', now + 3000) + event('task_complete', now + 4000))
+  const index = new RolloutIndex()
+  const row = (await readMeter((await listRecentRollouts(home, 2, now))[0], index.cache))!
+  assert.ok(await index.confirmForAction(row))
+  assert.deepEqual(row.meter.runtime?.previousSelection, { model: 'lab/general', effort: 'medium' })
+  assert.equal(await index.confirmForAction({ ...row, meter: { ...row.meter,
+    runtime: { ...row.meter.runtime!, previousSelection: { model: 'lab/other', effort: 'medium' } } } }), false)
+  assert.equal(await index.confirmForAction({ ...row, cursor: { ...row.cursor,
+    counting: { ...row.cursor.counting, readOnlyAudit: true } } }), false)
+})
+
 test('truncate and regrow with the same old tail must discard the previous thread and cursor', async () => {
   const { home, dir } = fixture()
   const file = join(dir, 'rollout-rewrite.jsonl')
@@ -459,7 +475,7 @@ test('indexed live thread crosses dates and a 128 KiB UTF-8 boundary, then disap
   const index = new RolloutIndex()
   const ids = new Set([id])
   const nextWeek = now + 7 * 86400000
-  const header = line('session_meta', { id, cwd: '中文' })
+  const header = line('session_meta', { id, cwd: '中文', model: 'gpt-6.3' })
   const padding = ' '.repeat(128 * 1024 - header.indexOf('中') - 1)
   writeFileSync(file, padding + header + activity())
   await index.scan(home, 1, now, ids)
@@ -499,6 +515,102 @@ test('a previously unselected UUID can re-enter the last 50 by append even after
   assert.equal((await scan()).passed, 50)
   appendFileSync(oldest, event('task_started') + event('turn_aborted'))
   assert.equal((await scan(now + 7 * 86400000)).passed, 49)
+})
+
+test('strict history and cross-provider performance have independent quotas, including after restart', async () => {
+  const { dir, home } = fixture()
+  for (let i = 0; i < 103; i++) {
+    const id = 'mixed-' + i
+    const path = join(dir, 'rollout-' + id + '.jsonl')
+    const model = i < 50 ? 'general' : i === 50 ? undefined : i <= 52 ? 'local/alias' : 'gpt-6.3'
+    const sample = activity().replace(/"cached_input_tokens":80/g, '"cached_input_tokens":' + (i < 50 ? 17 : 90))
+    writeFileSync(path, line('session_meta', { id, model, model_provider: i < 51 ? 'pirten' : 'other' }) +
+      sample + (i === 51 ? event('turn_aborted') : event('task_complete')))
+    const stamp = new Date(now - i * 1000)
+    utimesSync(path, stamp, stamp)
+  }
+  const index = new RolloutIndex()
+  await index.scan(home, 2, now, new Set())
+  const first = await index.metrics(new Set(), [])
+  assert.equal(first.cachePct, 17)
+  assert.equal(first.passed, 50)
+  assert.equal(first.total, 50)
+  const alias = await index.metrics(new Set(), [], 'local/alias')
+  assert.equal(alias.passed, 49)
+  assert.equal(alias.failures.interrupted, 1)
+  const fresh = new RolloutIndex()
+  await index.persist(async rows => fresh.restore(JSON.parse(JSON.stringify(rows))))
+  assert.equal(fresh.cache.size, 100)
+  await fresh.scan(home, 2, now, new Set())
+  assert.deepEqual(await fresh.metrics(new Set(), [], 'local/alias'), alias)
+  assert.deepEqual(await fresh.metrics(new Set(), []), first)
+})
+
+test('sparse strict history reuses unchanged general classifications and revisits a growing archive', async () => {
+  const { home, dir } = fixture()
+  const index = new RolloutIndex()
+  let oldest = ''
+  for (let i = 0; i < 51; i++) {
+    oldest = join(dir, 'rollout-sparse-' + i + '.jsonl')
+    writeFileSync(oldest, line('session_meta', { id: 'general-' + i, model: 'small' }) + activity() + event('task_complete'))
+    const stamp = new Date(now - i * 1000)
+    utimesSync(oldest, stamp, stamp)
+  }
+  await index.scan(home, 2, now, new Set())
+  assert.equal((await index.metrics(new Set(), [])).total, 0)
+  assert.equal(index.cache.has(oldest), false)
+  let probes = 0
+  const lookup = index.cache.get.bind(index.cache)
+  index.cache.get = key => {
+    if (key === oldest) probes++
+    return lookup(key)
+  }
+  const live = new Set(['unrelated-live'])
+  assert.equal((await index.metrics(live, [])).total, 0)
+  assert.equal(probes, 0)
+  appendFileSync(oldest, line('turn_context', { model: 'gpt-6.3' }, now + 4000))
+  await index.scan(home, 2, now, live)
+  const result = await index.metrics(live, [])
+  assert.ok(probes > 0)
+  assert.equal(result.total, 1)
+  assert.equal(result.failures.modelSwitch, 1)
+})
+
+test('an overflowing trail of general models alone cannot create a strict compliance failure', async () => {
+  const { dir, home } = fixture()
+  const models = Array.from({ length: 35 }, (_, i) => line('turn_context', { model: 'other-' + i })).join('')
+  writeFileSync(join(dir, 'rollout-overflow.jsonl'), line('session_meta', { id: 'overflow' }) + models +
+    activity() + event('task_complete'))
+  const index = new RolloutIndex()
+  await index.scan(home, 2, now, new Set())
+  assert.equal((await index.metrics(new Set(), [])).total, 0)
+  assert.equal((await index.metrics(new Set(), [], 'other-1')).failures.modelSwitch, 1)
+})
+
+test('only verified strict history counts and appended redlines survive cache restoration', async () => {
+  const { dir, home } = fixture()
+  const index = new RolloutIndex()
+  const path = join(dir, 'rollout-legacy.jsonl')
+  writeFileSync(path, line('session_meta', { id: 'legacy', model_provider: 'pirten' }) + activity() + event('task_complete'))
+  const scan = async (target = index) => {
+    await target.scan(home, 2, now, new Set())
+    return target.metrics(new Set(), [])
+  }
+  const legacy = await scan()
+  assert.equal(legacy.total, 0)
+  assert.equal(legacy.cachePct, 80)
+  const context = (model: string, effort = 'xhigh') => line('turn_context', { model, effort }, now + 3000)
+  appendFileSync(path, context('gpt-6.3', 'medium'))
+  const drift = await scan()
+  assert.deepEqual(drift.failures, { effortMismatch: 1 })
+  const restored = new RolloutIndex()
+  await index.persist(async rows => restored.restore(JSON.parse(JSON.stringify(rows))))
+  appendFileSync(path, context('other') + context('gpt-6.3'))
+  const changed = await scan(restored)
+  assert.equal(changed.passed, 0)
+  assert.deepEqual(changed.failures, { modelSwitch: 1 })
+  assert.equal(changed.samples[0].reason, 'modelSwitch')
+  assert.equal(recentCompliance(changed.samples).missed, 1)
 })
 
 test('abandoned incomplete sessions do not grow the cursor cache without limit', async () => {

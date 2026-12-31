@@ -278,7 +278,72 @@ const pausedSnapshot: GuardSnapshot = {
   lastError: null
 }
 
+// Long and repeated names, both surfaces, and a common suffix on two different terminals.
+export function manyWindows(count: number): GuardSnapshot {
+  const active = Array.from({ length: count }, (_, index): GuardSnapshot['active'][number] => {
+    const n = index + 1
+    const id = String(n).padStart(6, '0')
+    const sessionId = 'thread-' + id
+    const terminalId = n % 2 ? null : n === 14 ? 'aux-000002' : 'term-' + id
+    const strict = n % 3 !== 0
+    const project = n % 4 === 0 ? 'demo-narrow-sidebar-project-with-a-long-name' : 'demo-api'
+    const item: GuardSnapshot['active'][number] = {
+      ...activeSnapshot.active[3], key: terminalId ? 'term:' + terminalId : 'sess:' + sessionId,
+      workspaceId: 'ws-' + n, workspacePath: '/workspace/demo-' + n, project, branch: 'topic/' + id,
+      sessionId, terminalId, rolloutId: sessionId, binding: 'host', userTurns: 2,
+      rounds: 15 + n % 14, roundStatus: strict ? 'in_range' : 'general', contextTokens: 31_000 + n * 1000,
+      runtime: { rule: strict ? 'strict' : 'general', model: strict ? 'gpt-6.3-astra' : 'local/sample',
+        effort: strict ? 'xhigh' : 'medium', elapsedMs: n * 60_000, cachePct: 76 + n % 20,
+        switched: n === 7, modelMismatch: false, effortMismatch: n === 7, redline: n === 7 }
+    }
+    if (n === 3) item.agentState = 'blocked'
+    if (n === 4) Object.assign(item, { health: 'ignored', ignored: true })
+    if (n === 5) item.health = 'stalled'
+    if (n === 6) item.agentState = 'waiting'
+    if (n === 8) Object.assign(item, { sessionId: null, binding: 'observed', brakeUnavailable: true,
+      canBind: true, rounds: 75, healthReason: '缺少当前线程绑定' })
+    if (n === 9) item.missingTools = 2
+    if (n === 10) Object.assign(item, { warned: true, health: 'braked', rounds: 52 })
+    if (n === 11) Object.assign(item, { health: 'interrupted', healthReason: '检测到异常中断' })
+    if (n === 12) item.contextTokens = 250_000
+    if (n === 13) Object.assign(item, { userTurns: 1, roundStatus: 'below_minimum' })
+    if (n === 15) {
+      item.binding = 'unknown'
+      item.roundStatus = 'unknown'
+      delete item.runtime
+    }
+    if (n === 16) item.rounds = 100
+    return item
+  })
+  return { ...emptySnapshot, active, mobile: 'ready',
+    summary: { activeCount: count - 1, warningCount: 3, alertCount: 5, maxUsagePct: 100 } }
+}
+
 export default defineCheck({
+  windows_16: { theme: 'light', requests: { 'guard.snapshot': () => manyWindows(16) } },
+  windows_32_narrow: { theme: 'dark', requests: { 'guard.snapshot': () => manyWindows(32) } },
+  runtime_rules: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot, mobile: 'ready',
+        metrics: { passed: 17, total: 20, cachePct: 86, tokensPerSecond: 51.2,
+          failures: { modelSwitch: 1, modelMismatch: 1, effortMismatch: 1 },
+          samples: samples(17, 'modelSwitch', 'modelMismatch', 'effortMismatch') },
+        active: [
+          { ...activeSnapshot.active[3], key: 'sess:strict', project: 'demo-service', terminalId: null,
+            userTurns: 2, rounds: 41, roundStatus: 'in_range', binding: 'launch', contextTokens: 97_000,
+            runtime: { rule: 'strict', model: 'local/other', effort: 'high', expectedModel: 'gpt-6.3-astra',
+              expectedEffort: 'xhigh', switched: true, modelMismatch: true, effortMismatch: true,
+              redline: true, elapsedMs: 746000, cachePct: 93 } },
+          { ...activeSnapshot.active[3], key: 'term:general', project: 'demo-web', rounds: 7,
+            userTurns: 1, roundStatus: 'general', contextTokens: 36_000, binding: 'host',
+            runtime: { rule: 'general', model: 'local/sample', effort: 'medium', switched: false,
+              modelMismatch: false, effortMismatch: false, redline: false, elapsedMs: 81000, cachePct: 58 } }
+        ],
+        summary: { activeCount: 2, warningCount: 0, alertCount: 1, maxUsagePct: 64 }
+      })
+    }
+  },
   cli_attention: {
     requests: {
       'guard.snapshot': (): GuardSnapshot => ({
@@ -445,6 +510,22 @@ export default defineCheck({
           id: 'log-review', at: NOW, level: 'warning', project: 'demo-cli',
           message: '检测到新终端，任务投递未确认。请核对已创建的窗口，勿重复启动'
         }]
+      })
+    }
+  },
+  cli_background_notice: {
+    persisted: { plugin: { showNewTask: true } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot, settings: { ...DEFAULT_SETTINGS, launchSurface: 'terminal' }
+      })
+    }
+  },
+  general_new_task: {
+    persisted: { plugin: { showNewTask: true } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot, settings: { ...DEFAULT_SETTINGS, defaultModel: 'lab/general', defaultEffort: 'auto' }
       })
     }
   },

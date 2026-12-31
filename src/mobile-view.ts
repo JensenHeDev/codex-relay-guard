@@ -1,5 +1,6 @@
 // Static Files previews must also be readable as plain text. Only allowlisted
 // labels, counts and fixed copy cross this boundary, never messages or links.
+import { runtimeIssues, runtimeLabel, runtimeUsage } from './runtime'
 import { waterline, windowReview, type GuardSettings, type GuardSnapshot, type MonitoredSession, type RelayRecord } from './protocol'
 
 const state = { working: '运行中', done: '已结束', blocked: '待确认', waiting: '等待输入' }
@@ -69,7 +70,8 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
   if (s.defense === 'armed') info.add('刹车后续发')
   if (s.defense === 'alert') info.add('终极保护仅提醒')
   const urgent = review.hard || s.defense === 'unconfirmed'
-  const problem = (intervention && level >= 2) || review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||
+  const changes = runtimeIssues(s.runtime)
+  const problem = changes.length > 0 || (intervention && level >= 2) || review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||
     s.agentState === 'blocked' || s.incomplete || s.priorAbnormal
   const watch = s.health === 'braked' || (!done && (pressure || s.warned || s.defense))
   const priority = urgent ? 0 : problem ? 1 : watch ? 2 : 3
@@ -78,7 +80,9 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
     if (urgent) return '勿续发'
     if (s.health === 'interrupted' || s.health === 'stalled') return health[s.health]
     if (s.agentState === 'blocked') return '待确认'
+    if (s.runtime?.redline) return '严格规则告警'
     if (review.urgent) return '请核对'
+    if (changes.length) return '配置变更'
     if (s.incomplete) return '日志不全'
     if (s.priorAbnormal) return '曾有异常'
     if (done && s.health === 'braked') return '等待交接'
@@ -86,13 +90,15 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
     return pressure || state[s.agentState]
   }
   const flag = headline()
+  if (pressure && !done && !review.hard && pressure !== flag) info.add(pressure)
   const title = '**' + short(project) + '**' + (branch ? ' / ' + short(branch, 12) : '')
   const identity = [tag, status, quality].filter(Boolean).join(' · ')
   const raw = usage(s, known)
   const notes = [...info].filter(Boolean)
-  const detail = lines(title, identity, raw, [pct, pressure].filter(Boolean).join(' · '), notes.join(' · '), activity)
+  const runtime = s.runtime ? runtimeLabel(s.runtime) : ''
+  const detail = lines(title, identity, runtime, s.runtime ? runtimeUsage(s.runtime) : '', raw, [pct, info.has(pressure) ? '' : pressure].filter(Boolean).join(' · '), notes.join(' · '), activity)
   const alert = lines('**' + flag + '** · ' + short(project) + (branch ? ' / ' + short(branch, 10) : ''), identity,
-    raw, notes.filter(n => n !== flag).join(' · '), activity)
+    runtime, raw, notes.filter(n => n !== flag).join(' · '), activity)
   const glance = lines(['**' + short(project, 11) + '**', flag, quality].filter(Boolean).join(' · '),
     tag + '　' + (pct || '待读数'))
   return { detail, glance, alert, priority, peak, done, current, at: s.stateStartedAt }

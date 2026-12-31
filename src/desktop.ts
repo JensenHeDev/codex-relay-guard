@@ -6,13 +6,13 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { EffortLevel, LaunchReceipt } from './protocol'
+import type { AgentRunState, LaunchReceipt } from './protocol'
+import { launchEffort, type LaunchTarget } from './launch'
+import { modelName } from './runtime'
 
-export interface LaunchSpec {
+export interface LaunchSpec extends LaunchTarget {
   workspaceId: string
   path: string
-  model: string
-  effort: EffortLevel
   prompt: string
   surface?: 'chat' | 'terminal'
   canLaunch?: () => Promise<boolean>
@@ -23,7 +23,7 @@ export type DesktopLaunch = LaunchReceipt & { reviewableChat?: boolean }
 export interface DesktopActions {
   launch(spec: LaunchSpec): Promise<DesktopLaunch>
   openPanel(): Promise<void>
-  focusChat?(path: string, threadId: string, workspaceId: string, current: () => boolean): Promise<boolean>
+  focusChat?(path: string, threadId: string, workspaceId: string, current: () => boolean, state: AgentRunState): Promise<boolean>
   linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
   resolveChat?(path: string, threadId: string): Promise<ChatLink | null>
@@ -137,7 +137,7 @@ export function desktopActions(
   }
   return {
     terminalInstance,
-    async focusChat(path, threadId, workspaceId, current) {
+    async focusChat(path, threadId, workspaceId, current, expectedState) {
       if (!current() || !workspaceId || !isAbsolute(path) || !uuid(threadId) ||
           !['workspace:read', 'workspace:write', 'agent:read'].every(c => orca.grantedCapabilities.some(g => g === c)))
         return false
@@ -146,21 +146,21 @@ export function desktopActions(
       const chats = list.agents.filter(a => a.kind === 'chat' && a.agent === 'codex' &&
         a.hostId === 'local' && uuid(a.orcaSessionId))
       const ids = chats.map(a => a.orcaSessionId!)
-      const lookup = () => links(ids, true).filter(l => l.threadId === threadId)
+      const lookup = () => links(ids, expectedState === 'done').filter(l => l.threadId === threadId)
       const addresses = lookup()
       if (addresses.length !== 1) return false
       const { chatId, worktreeId, fence, turnAt } = addresses[0]
       if (!worktreeId || !Number.isSafeInteger(fence) || !Number.isSafeInteger(turnAt) || turnAt <= 0) return false
       const places = chats.filter(a => a.orcaSessionId === chatId && a.worktreeId === worktreeId)
       const title = places[0]?.title
-      if (places.length !== 1 || places[0].state !== 'done' || !title?.trim() ||
+      if (places.length !== 1 || places[0].state !== expectedState || !title?.trim() ||
           /[\r\n]/.test(title) || list.agents.filter(a => a.title === title).length !== 1) return false
       const show = await run(['agent', 'show', 'orca_session_id:' + chatId])
       const place = show.places?.[0]
       if (show.kind !== 'chat' || show.orcaSessionId !== chatId || show.places?.length !== 1 ||
           place?.kind !== 'chat' || place.agent !== 'codex' || place.hostId !== 'local' || place.worktreeId !== worktreeId ||
           place.orcaSessionId !== chatId || !place.paneKey || place.paneKey !== places[0].paneKey ||
-          place.title !== title || place.state !== 'done') return false
+          place.title !== title || place.state !== expectedState) return false
       const here = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId
       if (!await here() || !current()) return false
       const app = ['--app', 'Orca', '--no-screenshot']
@@ -210,8 +210,8 @@ export function desktopActions(
       if (!orca.grantedCapabilities.includes('agent:launch') || !orca.host.has('terminal.list')) {
         throw new Error('缺少启动代理或查看工作区终端的权限')
       }
-      if (!isAbsolute(path) || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,63}$/.test(model)) {
-        throw new Error('工作区路径或接力模型无效')
+      if (!isAbsolute(path) || !model || modelName(model) !== model || (effort !== undefined && !launchEffort(effort))) {
+        throw new Error('工作区路径、模型或推理档位无效')
       }
       const list = () => orca.host.call('terminal.list', { workspaceId })
       const before = await list()
@@ -224,7 +224,7 @@ export function desktopActions(
       try {
         reply = await run([
           'agent', 'launch', '--agent', 'codex', '--worktree', 'path:' + path,
-          '--surface', surface, '--model', model, '--effort', effort, '--prompt', prompt
+          '--surface', surface, '--model', model, ...(effort ? ['--effort', effort] : []), '--prompt', prompt
         ])
       } catch (err) {
         if (err instanceof CliUnavailable) throw err

@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "icon": "assets/icon.png",
-  "description": "监控本机 Codex 窗口与用量，提供 Pirten 轮数护栏、分级水位提醒和未达标会话跟进。支持原生 Chat 优先接力、CLI 本轮绑定与刹车，手机端可查看窗口摘要。",
+  "description": "按模型守护本机 Codex 会话，显示轮数、上下文、累计用时与缓存命中。支持多窗风险筛选、原生 Chat 和 CLI 交接、快捷任务与手机摘要。",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -71,14 +71,14 @@
       {
         "key": "autoRelay",
         "title": "自动开新窗接力",
-        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新窗口。短问答仅手动接力。",
+        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新窗口。续窗须有工具调用。严格模型另有轮数和模型一致性要求。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "warningRounds",
         "title": "自动刹车轮数阈值",
-        "description": "活跃 Codex 窗口达到该轮数时自动发送硬刹车提醒写入 HANDOFF.md。",
+        "description": "已核验的活动窗口达到该轮数时提醒收尾。只读审计仅在对话中汇报。",
         "type": "integer",
         "default": 75,
         "minimum": 10,
@@ -114,7 +114,7 @@
       {
         "key": "pollIntervalSec",
         "title": "监控轮询间隔 (秒)",
-        "description": "后台读取本地会话记录与检查交接文件的周期。",
+        "description": "活动时的基础扫描间隔。连续空闲时逐步延长至最多 60 秒，任务事件和手动操作可唤醒。",
         "type": "integer",
         "default": 5,
         "minimum": 3,
@@ -128,9 +128,17 @@
         "default": true
       },
       {
+        "key": "strictModelAliases",
+        "title": "附加严格模型",
+        "description": "GPT-6.3 系列始终严格保护。可填写其他完整模型 ID，用逗号或空格分隔，忽略大小写。严格模型固定使用 xhigh。",
+        "type": "string",
+        "default": "",
+        "maxLength": 512
+      },
+      {
         "key": "defaultModel",
         "title": "新窗口模型",
-        "description": "通过本机 Orca CLI 的 --model 参数指定新窗口模型，不更改当前窗口。",
+        "description": "新建任务默认使用此模型。自动接力优先沿用已核实的模型，不更改当前窗口。",
         "type": "string",
         "default": "gpt-6.3-astra",
         "maxLength": 64
@@ -138,19 +146,11 @@
       {
         "key": "defaultEffort",
         "title": "接力推理档位",
-        "description": "通过本机 Orca CLI 的 --effort 参数指定新窗口推理等级。",
+        "description": "严格模型固定为 xhigh。通用模型可跟随模型默认值，自动接力优先沿用已核实且可用的档位。",
         "type": "string",
-        "default": "xhigh",
-        "enum": [
-          "medium",
-          "high",
-          "xhigh"
-        ],
-        "enumLabels": [
-          "medium",
-          "high",
-          "xhigh (推荐)"
-        ]
+        "default": "auto",
+        "enum": ["auto", "low", "medium", "high", "xhigh", "max"],
+        "enumLabels": ["模型默认", "low", "medium", "high", "xhigh", "max"]
       }
     ]
   },

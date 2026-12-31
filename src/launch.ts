@@ -1,0 +1,60 @@
+// Shared by the native form, worker and prompt builders. A request is never
+// runtime evidence. Only the worker passes independently verified rollout data.
+import type { GuardSettings } from './protocol'
+import { isStrictModel, modelName, type LaunchExpectation, type RuntimeFacts } from './runtime'
+
+export const LAUNCH_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type EffortLevel = typeof LAUNCH_EFFORTS[number]
+export type EffortChoice = EffortLevel | 'auto'
+
+export const TASK_PRESETS = [
+  { value: 'handoff', label: '已有交接', text: '核对根目录 HANDOFF.md 和未提交改动，接续下一步清单中的未完成事项，验证后汇报。' },
+  { value: 'feature', label: '新需求', text: '请实现以下需求，补充相关回归测试并汇报验证结果。\n需求：' },
+  { value: 'audit', label: '只读审计', text: '只读审计当前未提交改动。按风险排序，列出文件位置、证据、影响和建议，说明未覆盖的范围。' },
+  { value: 'verify', label: '收尾验收', text: '对照已确认的目标和验收条件复查现有改动，运行相关检查，列出通过项、失败项与遗留风险。不要扩展范围或发布。' }
+] as const
+export type TaskPreset = typeof TASK_PRESETS[number]['value']
+export interface TaskOptions {
+  model?: string
+  effort?: EffortChoice
+  preset?: TaskPreset
+}
+
+export interface LaunchTarget {
+  model: string
+  effort?: EffortLevel
+}
+
+export function launchEffort(value: unknown): EffortLevel | undefined {
+  return LAUNCH_EFFORTS.find(level => level === value)
+}
+
+export function taskTarget(settings: GuardSettings, options: TaskOptions = {}): LaunchTarget {
+  const model = modelName(options.model === undefined ? settings.defaultModel : options.model)
+  if (!model) throw new Error('请输入有效的模型 ID')
+  if (options.preset !== undefined && !TASK_PRESETS.some(p => p.value === options.preset))
+    throw new Error('任务预设无效')
+  const choice = options.effort === undefined
+    ? model === settings.defaultModel ? settings.defaultEffort : 'auto'
+    : options.effort
+  if (choice !== 'auto' && !launchEffort(choice)) throw new Error('推理档位无效')
+  if (isStrictModel(model, settings.strictModelAliases)) return { model, effort: 'xhigh' }
+  return choice === 'auto' ? { model } : { model, effort: choice }
+}
+
+export function relayTarget(settings: GuardSettings, facts?: RuntimeFacts, expected?: LaunchExpectation): LaunchTarget {
+  // Keep the model and effort from a single verified turn. Never graft an
+  // older effort or a configured default onto a different observed model.
+  const observed = facts?.model ? facts : facts?.previousSelection
+  const model = modelName(observed?.model)
+  if (model) return taskTarget(settings, { model, effort: launchEffort(observed?.effort) ?? 'auto' })
+  if (facts?.models.length === 1) return taskTarget(settings, { model: facts.models[0], effort: 'auto' })
+  if (!facts?.models.length && expected && modelName(expected.model)) {
+    return taskTarget(settings, { model: expected.model, effort: launchEffort(expected.effort) ?? 'auto' })
+  }
+  return taskTarget(settings)
+}
+
+export function targetLabel(target: LaunchTarget): string {
+  return target.model + ' / ' + (target.effort ?? '模型默认')
+}

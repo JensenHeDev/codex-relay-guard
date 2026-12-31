@@ -95,7 +95,8 @@ test('parses rollout rounds, peak tokens, timestamps, abort and compaction flags
   assert.equal(JSON.stringify(meter).includes('Working on step 1'), false)
   assert.equal(meter.interrupted, true)
   assert.equal(meter.compacted, true)
-  assert.equal(meter.failed, true)
+  // Compaction is a separate signal. The active rule determines whether it stops delivery.
+  assert.equal(meter.failed, false)
   assert.equal(meter.lastEventAt, Date.parse('2026-01-01T10:05:00.000Z'))
 })
 
@@ -277,6 +278,38 @@ test('evaluates HANDOFF.md status and required sections', () => {
     assert.equal(evaluateHandoffText(text).status, 'NONE')
   }
   assert.equal(evaluateHandoffText('# DONE 1/1 BLOCKED').status, 'BLOCKED')
+})
+
+test('strict starts align on real decisions before work, general starts can continue directly', () => {
+  const alias = { ...DEFAULT_SETTINGS, defaultModel: 'local/review', strictModelAliases: 'Local/Review' }
+  const general = { ...alias, strictModelAliases: '', defaultEffort: 'auto' as const }
+  for (const settings of [DEFAULT_SETTINGS, alias, general]) {
+    for (const prompt of [buildQuickTaskPrompt('demo', 'Check changes', settings), buildRelayLaunchPrompt('demo', settings)]) {
+      assert.ok(prompt.includes('HANDOFF.md'))
+      assert.ok(prompt.includes('刹车优先'))
+      assert.ok(!prompt.includes('undefined'))
+      if (settings === general) {
+        assert.ok(prompt.includes('可直接推进'))
+        assert.ok(prompt.includes('模型默认'))
+        assert.ok(!/xhigh|首轮|禁止压缩|\/compact|凑轮数/.test(prompt))
+      } else {
+        for (const text of ['首轮只做必要的只读了解', '可执行方案', '关键取舍', '推荐理由', '验收范围',
+          '等待用户确认或修订', '沿用已确认', '不代答', '不为轮数', 'xhigh']) assert.ok(prompt.includes(text), text)
+      }
+    }
+  }
+})
+
+test('brakes never add a confirmation gate and general brakes omit strict restrictions', () => {
+  for (const reason of ['auto', 'manual', 'final'] as const) {
+    const strict = buildBrakePrompt(72, 180000, 'demo', reason, 'marker', 'strict')
+    assert.ok(strict.includes('<!-- codex-relay-guard: marker -->'))
+    assert.ok(strict.includes('/compact'))
+    assert.ok(!/等待用户确认|关键取舍|首轮/.test(strict))
+  }
+  const general = buildBrakePrompt(102, 150000, 'demo', 'auto', 'marker', 'general')
+  assert.ok(general.includes('HANDOFF.md'))
+  assert.ok(!/切换模型|\/compact|等待用户确认/.test(general))
 })
 
 test('builds Pirten-compliant brake, relay, and quick-task prompts', () => {

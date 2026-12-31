@@ -4,82 +4,73 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { GuardEngine } from './monitor'
 import { desktopActions, type DesktopActions } from './desktop'
+import { GuardPoller, type Schedule } from './polling'
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
 let disposables: Disposable[] = []
 let activeEngine: GuardEngine | null = null
-
-function clearPollTimer(): void {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-function schedulePolling(engine: GuardEngine): void {
-  if (activeEngine !== engine) return
-  clearPollTimer()
-  const intervalMs = Math.max(3, engine.getSettings().pollIntervalSec) * 1000
-  pollTimer = setInterval(() => {
-    void engine.refresh()
-  }, intervalMs)
-  const maybeTimer = pollTimer as unknown as { unref?: () => void }
-  maybeTimer.unref?.()
-}
+let activePoller: GuardPoller | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
   startWorker(orca, desktopActions(orca))
 }
 
-export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions): void {
+export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedule?: Schedule): void {
   deactivate()
   const engine = new GuardEngine(orca, { desktop })
   activeEngine = engine
+  const poller = new GuardPoller(async () => {
+    await engine.refresh()
+    return engine.canPollSlowly()
+  }, () => engine.getSettings().pollIntervalSec, () => orca.log('监控扫描失败，将按正常间隔重试'), schedule)
+  activePoller = poller
+
+  function wake() {
+    poller.wake()
+    return engine
+  }
+  async function changed() {
+    await wake().refresh(true)
+  }
 
   const subs: Disposable[] = [
-    orca.panels.handle('guard.snapshot', async () => {
-      await engine.ensureLoaded()
-      return engine.refresh()
-    }),
-    orca.panels.handle('guard.refresh', async () => engine.refresh()),
+    orca.panels.handle('guard.snapshot', () => wake().refresh()),
+    orca.panels.handle('guard.refresh', () => wake().refresh(true)),
     orca.panels.handle('guard.setSetting', async ({ key, value }) => {
-      const snap = await engine.setSetting(key, value)
-      if (key === 'pollIntervalSec') schedulePolling(engine)
+      const snap = await wake().setSetting(key, value)
+      if (key === 'pollIntervalSec') poller.wake()
       return snap
     }),
     orca.panels.handle('guard.brake', async ({ key, sessionId, stateStartedAt }) =>
-      engine.manualBrake(key, sessionId, stateStartedAt)),
-    orca.panels.handle('guard.prepareCli', ({ key, stateStartedAt }) => engine.prepareCli(key, stateStartedAt)),
-    orca.panels.handle('guard.bindCli', ({ ticket, thread }) => engine.bindCli(ticket, thread)),
-    orca.panels.handle('guard.locate', (ref) => engine.locate(ref)),
-    orca.panels.handle('guard.dismissFollowUp', (ref) => engine.dismissFollowUp(ref)),
+      wake().manualBrake(key, sessionId, stateStartedAt)),
+    orca.panels.handle('guard.prepareCli', ({ key, stateStartedAt }) => wake().prepareCli(key, stateStartedAt)),
+    orca.panels.handle('guard.bindCli', ({ ticket, thread }) => wake().bindCli(ticket, thread)),
+    orca.panels.handle('guard.locate', (ref) => wake().locate(ref)),
+    orca.panels.handle('guard.dismissFollowUp', (ref) => wake().dismissFollowUp(ref)),
     orca.panels.handle('guard.dismissInterrupted', async ({ key, lastEventAt }) =>
-      engine.dismissInterrupted(key, lastEventAt)
+      wake().dismissInterrupted(key, lastEventAt)
     ),
     orca.panels.handle('guard.toggleIgnore', async ({ key, ignored }) =>
-      engine.toggleIgnore(key, ignored)
-    ),
-    orca.panels.handle('guard.focusTerminal', async ({ terminalId }) =>
-      engine.focusTerminal(terminalId)
+      wake().toggleIgnore(key, ignored)
     ),
     orca.panels.handle('guard.openHandoff', async ({ workspaceId }) =>
-      engine.openHandoff(workspaceId)
+      wake().openHandoff(workspaceId)
     ),
-    orca.panels.handle('guard.launchTask', async ({ workspaceId, taskPrompt }) =>
-      engine.launchTask(workspaceId, taskPrompt)
+    orca.panels.handle('guard.launchTask', async ({ workspaceId, taskPrompt, ...options }) =>
+      wake().launchTask(workspaceId, taskPrompt, options)
     ),
-    orca.panels.handle('guard.clearHistory', async () => engine.clearHistory()),
+    orca.panels.handle('guard.clearHistory', async () => wake().clearHistory()),
 
     orca.commands.register('codex-relay-guard.openPanel', async () => {
+      poller.wake()
       await desktop.openPanel()
       return '已打开 Codex 监控面板'
     }),
     orca.commands.register('codex-relay-guard.refresh', async () => {
-      const snap = await engine.refresh()
+      const snap = await wake().refresh(true)
       return `已刷新：${snap.summary.activeCount} 个活跃 Codex 窗口`
     }),
     orca.commands.register('codex-relay-guard.toggleGuard', async () => {
-      await engine.ensureLoaded()
+      await wake().ensureLoaded()
       const next = !engine.getSettings().enabled
       await engine.setSetting('enabled', next)
       return next ? '已恢复 Codex 全局自动守护' : '已暂停 Codex 全局自动守护'
@@ -87,41 +78,25 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions): void 
 
     orca.events.on('agent.status.changed', async (payload) => {
       engine.recordAgentStatusEvent(payload)
-      await engine.refresh()
+      await changed()
     }),
-    orca.events.on('workspace.changed', async () => {
-      await engine.refresh()
-    }),
-    orca.events.on('workspace.created', async () => {
-      await engine.refresh()
-    }),
-    orca.events.on('workspace.removed', async () => {
-      await engine.refresh()
-    }),
-    orca.settings.onDidChange(async ({ key }) => {
+    orca.events.on('workspace.changed', changed),
+    orca.events.on('workspace.created', changed),
+    orca.events.on('workspace.removed', changed),
+    orca.settings.onDidChange(async () => {
       await engine.reloadSettings()
-      if (key === 'pollIntervalSec') schedulePolling(engine)
-      await engine.refresh()
+      await changed()
     })
   ]
 
   disposables = subs
-
-  void engine
-    .refresh()
-    .then(() => {
-      if (activeEngine === engine) {
-        schedulePolling(engine)
-      }
-    })
-    .catch((err) => {
-      orca.log(`initial refresh failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
+  void poller.tick()
 }
 
 export function deactivate(): void {
   activeEngine?.stop()
-  clearPollTimer()
+  activePoller?.stop()
+  activePoller = null
   for (const d of disposables) {
     try {
       d.dispose()

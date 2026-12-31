@@ -1,9 +1,14 @@
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { uuid } from './chat'
+import { launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
 import { MobileReport } from './mobile'
 import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliBinding, type CliLaunch } from './cli'
 import type { ChatLink } from './chat'
-import { RolloutIndex, completeRollout, matchRolloutForWorkspaceAgent, unchanged, type RolloutCacheEntry } from './scanner'
+import { isStrictModel, modelName, runtimeEffort, runtimeIssues, runtimeLabel, runtimeSummary } from './runtime'
+import {
+  RolloutIndex, assessRow, expectedFor, completeRollout, matchRolloutForWorkspaceAgent, unchanged,
+  type LaunchExpectations, type RolloutCacheEntry
+} from './scanner'
 import { basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { type DesktopActions, type DesktopLaunch, desktopActions } from './desktop'
@@ -11,14 +16,15 @@ import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
   DEFAULT_SETTINGS,
   FINAL_LIMITS,
-  PIRTEN_LIMITS,
+  protection,
   roundStatus,
   windowReview,
+  compareWindows,
+  CLI_BACKGROUND_NOTICE,
   waterline,
   needsFollowUp,
   type WindowRef,
   type AgentRunState,
-  type EffortLevel,
   type GuardLogEntry,
   type GuardSettings,
   type GuardSnapshot,
@@ -78,6 +84,7 @@ interface PersistedSessionState {
   chatId?: string
   requestId?: string
   canRelay?: boolean
+  generalRelay?: boolean
   handoffIssue?: string
   manualBrake: boolean
   handoffMtimeBeforeWarn: number
@@ -103,8 +110,14 @@ interface Defense {
   status: 'armed' | 'pending' | 'sent' | 'unknown'
 }
 
-function highWater(rounds: number, context: number) {
-  return rounds >= FINAL_LIMITS.rounds || context >= FINAL_LIMITS.tokens
+function pendingResponse(row: RolloutCacheEntry | null) {
+  const c = row?.cursor.counting
+  return c?.usageSeen && c.awaitingSnapshot ? 1 : 0
+}
+
+function contextPressure(row: RolloutCacheEntry) {
+  const c = row.cursor.counting
+  return Math.max(row.meter.context, c.awaitingSnapshot ? c.pendingTokens ?? 0 : 0)
 }
 
 function resumedAfterBrake(d: Defense | undefined, row: RolloutCacheEntry | null) {
@@ -130,6 +143,8 @@ type StoredRelay = RelayRecord & {
 }
 
 interface PersistedStore {
+  expectations: LaunchExpectations
+  runtimeNotices: Record<string, string[]>
   chatLaunches: Record<string, ChatLaunch>
   defenses: Record<string, Defense>
   deliveries: Record<string, true>
@@ -170,6 +185,8 @@ function stallClock(
 
 function emptyStore(): PersistedStore {
   return {
+    expectations: {},
+    runtimeNotices: {},
     chatLaunches: {},
     defenses: {},
     deliveries: {},
@@ -220,13 +237,12 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.min(max, Math.max(min, num))
 }
 
-function normalizeEffort(value: unknown): EffortLevel {
-  if (value === 'medium' || value === 'high' || value === 'xhigh') return value
-  return DEFAULT_SETTINGS.defaultEffort
-}
-
 export function normalizeSettings(raw: Record<string, unknown> | null | undefined): GuardSettings {
   const src = raw ?? {}
+  const defaultModel = typeof src.defaultModel === 'string' && src.defaultModel.trim()
+    ? modelName(src.defaultModel) ?? '' : DEFAULT_SETTINGS.defaultModel
+  const strictModelAliases = typeof src.strictModelAliases === 'string'
+    ? src.strictModelAliases.slice(0, 512).split(/[,，\s]+/).map(modelName).filter(Boolean).join(',') : ''
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_SETTINGS.enabled,
     launchSurface: src.launchSurface === 'terminal' ? 'terminal' : 'chat',
@@ -239,11 +255,9 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
     pollIntervalSec: clampInt(src.pollIntervalSec, DEFAULT_SETTINGS.pollIntervalSec, 3, 60),
     notifyOnEvents:
       typeof src.notifyOnEvents === 'boolean' ? src.notifyOnEvents : DEFAULT_SETTINGS.notifyOnEvents,
-    defaultModel:
-      typeof src.defaultModel === 'string' && src.defaultModel.trim().length > 0
-        ? src.defaultModel.trim().slice(0, 64)
-        : DEFAULT_SETTINGS.defaultModel,
-    defaultEffort: normalizeEffort(src.defaultEffort)
+    strictModelAliases,
+    defaultModel,
+    defaultEffort: isStrictModel(defaultModel, strictModelAliases) ? 'xhigh' : launchEffort(src.defaultEffort) ?? 'auto'
   }
 }
 
@@ -285,7 +299,7 @@ export function computeUsagePct(rounds: number, contextTokens: number, settings:
 function chatStartThread(rec: PersistedSessionState, row: RolloutCacheEntry, path: string, at: number): string | null {
   const meta = row.meter.meta
   const start = Date.parse(meta?.timestamp ?? '')
-  if (rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' || meta.otherProvider ||
+  if (rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' ||
       (meta.sessionId && meta.sessionId !== meta.id) || !row.name.endsWith('-' + meta.id + '.jsonl') ||
       !Number.isSafeInteger(at) || at < 1 || !(start >= at - 2000 && start <= at + 120_000) ||
       typeof path !== 'string' || normalizePath(path) !== normalizePath(rec.workspacePath)) return null
@@ -304,7 +318,7 @@ function launchWarning(receipt: LaunchReceipt): string | null {
 
 function launchLabel(receipt: LaunchReceipt) {
   return receipt.surface === 'chat' ? '原生 Chat 已入账，等待线程核验' :
-    receipt.fallback ? '宿主已降级到 CLI，请在手机切换至终端' : 'CLI 终端'
+    receipt.fallback ? `宿主已降级到 CLI，请在手机切换至终端。${CLI_BACKGROUND_NOTICE}` : 'CLI 终端'
 }
 
 export class GuardEngine {
@@ -419,7 +433,15 @@ export class GuardEngine {
             Array.isArray(obj.defenses) || Object.entries(obj.defenses).some(([k, d]) =>
               !obj.deliveries?.[k] || !uuid(d?.marker) || !Number.isFinite(d.at) || d.at <= 0 ||
               !['armed', 'pending', 'sent', 'unknown'].includes(d.status)))) throw Error()
+        if (obj.expectations !== undefined && (!obj.expectations || typeof obj.expectations !== 'object' ||
+            Array.isArray(obj.expectations) || Object.entries(obj.expectations).some(([id, e]) =>
+              !uuid(id) || !modelName(e?.model) || (e.effort !== undefined && !runtimeEffort(e.effort)) ||
+              ((e.thread !== undefined || e.identity !== undefined) &&
+                (!uuid(e.thread) || typeof e.identity !== 'string' || !e.identity))))) throw Error()
         this.store = {
+          expectations: obj.expectations ?? {},
+          runtimeNotices: Object.fromEntries(Object.entries(obj.runtimeNotices ?? {}).filter(([k, codes]) =>
+            k.startsWith('thread:') && Array.isArray(codes) && codes.every(v => typeof v === 'string'))),
           chatLaunches: obj.chatLaunches ?? {},
           defenses: obj.defenses ?? {},
           deliveries: obj.deliveries ?? {},
@@ -516,9 +538,9 @@ export class GuardEngine {
       const risk = waterline(s, this.settings)
       const maxPct = risk.current ? Math.min(100, risk.peak) : 0
       if (maxPct > maxUsagePct) maxUsagePct = maxPct
-      if (s.health === 'interrupted' || risk.level === 4 || (risk.level >= 2 && risk.intervention)) {
+      if (s.runtime?.redline || s.health === 'interrupted' || risk.level === 4 || (risk.level >= 2 && risk.intervention)) {
         alertCount += 1
-      } else if (s.roundStatus === 'below_minimum' || s.health === 'stalled' || s.health === 'braked' || maxPct >= 80) {
+      } else if (runtimeIssues(s.runtime).length || s.roundStatus === 'below_minimum' || s.health === 'stalled' || s.health === 'braked' || maxPct >= 80) {
         warningCount += 1
       }
     }
@@ -558,6 +580,11 @@ export class GuardEngine {
       tone = 'danger'
       icon = 'warning'
       tooltip = '已到警戒线，无法自动刹车。请立即定位原窗口，核对进度并自然收尾。'
+    } else if (active.some(s => !s.ignored && s.runtime?.redline)) {
+      text = 'Codex · 模型或档位异常'
+      tone = 'danger'
+      icon = 'warning'
+      tooltip = '严格会话发生模型切换或偏离启动要求，请打开侧栏核对'
     } else if (hasInterrupted) {
       text = `Codex ${summary.activeCount} · 异常`
       tone = 'danger'
@@ -572,7 +599,7 @@ export class GuardEngine {
       text = `Codex ${summary.activeCount} · 已刹车`
       tone = 'warning'
       icon = 'flag'
-      tooltip = `已有窗口触发硬刹车，等待写出 HANDOFF.md 后接力`
+      tooltip = `已有窗口触发硬刹车，等待当前轮收尾`
     } else if (summary.activeCount > 0) {
       text = `Codex ${summary.activeCount} · ${summary.maxUsagePct}%`
       tone = summary.maxUsagePct >= 80 ? 'warning' : 'accent'
@@ -599,7 +626,13 @@ export class GuardEngine {
 
   private broadcast(snapshot: GuardSnapshot): void {
     try {
-      const signature = JSON.stringify({ ...snapshot, updatedAt: 0 })
+      // Publish changes to the displayed timer, not differences of a few
+      // milliseconds between two otherwise identical scans.
+      const signature = JSON.stringify({ ...snapshot, updatedAt: 0 }, (key, value) => {
+        if (key !== 'elapsedMs' || typeof value !== 'number') return value
+        const unit = value < 60_000 ? 1000 : 60_000
+        return Math.floor(value / unit) * unit
+      })
       if (signature === this.panelSignature) return
       this.orca.panels.post('guard.updated', snapshot)
       this.panelSignature = signature
@@ -649,7 +682,25 @@ export class GuardEngine {
     return null
   }
 
-  async refresh(): Promise<GuardSnapshot> {
+  canPollSlowly(): boolean {
+    if (this.lastError || this.activeSessions.length || this.reservations.size ||
+        this.mobileStatus === 'error' || this.mobileStatus === 'partial') return false
+    const now = this.now()
+    if (this.finishedSessions.some(s => !s.detached && (s.health === 'interrupted' || s.incomplete) &&
+        now - s.lastEventAt <= INTERRUPTED_CARD_MS)) return false
+    const cutoff = now - 120_000
+    // A newly launched child or a temporarily missing braked pane may have
+    // no visible card yet. Do not make a pending handoff wait for idle polling.
+    return !Object.values(this.store.sessions).some(s => !s.relayed &&
+      (s.warned || s.brakePending || s.brakeError || (!s.sessionId && (s.cliLaunch?.at ?? s.stateStartedAt) >= cutoff))) &&
+      !Object.values(this.store.chatLaunches).some(p => !p.thread && p.at >= cutoff) &&
+      !this.store.recent.some(r => r.pendingChat && r.pendingChat.at >= cutoff)
+  }
+
+  async refresh(afterCurrent = false): Promise<GuardSnapshot> {
+    // A status event can arrive after the host list was read. All callers
+    // waiting on that same cycle then join one fresh scan.
+    if (afterCurrent && this.inFlightCycle) await this.inFlightCycle
     if (this.stopped) return this.buildSnapshot()
     if (this.inFlightCycle) return this.inFlightCycle
     this.inFlightCycle = this.runCycle().finally(() => {
@@ -665,10 +716,11 @@ export class GuardEngine {
     } catch {
       this.lastError = '无法载入记录，已暂停自动操作。请检查插件存储。'
       const snapshot = this.buildSnapshot()
-      this.broadcast(snapshot)
+      if (!this.stopped) this.broadcast(snapshot)
       return snapshot
     }
 
+    if (this.stopped) return this.buildSnapshot()
     const nowMs = this.now()
     const settings = this.settings
     const warningTokens = settings.warningTokensK * 1000
@@ -708,6 +760,7 @@ export class GuardEngine {
           return { ws, agents: [] }
         }
       }))
+      if (this.stopped) return this.buildSnapshot()
       partial = !complete
       const counts = new Map<string, number>()
       const sessions = new Set<string>()
@@ -731,8 +784,14 @@ export class GuardEngine {
       const cliPaths = new Set<string>()
       const unbound = new Map<string, number>()
       for (const { ws, agents } of groups) for (const a of agents) {
-        if (!a.terminalId || a.sessionId) continue
+        if (!a.terminalId) continue
         const path = normalizePath(ws.path)
+        if (a.sessionId) {
+          const proof = this.store.sessions['term:' + a.terminalId]?.cliLaunch
+          const expected = proof && this.store.expectations[proof.marker]
+          if (expected && !expected.thread) cliPaths.add(path)
+          continue
+        }
         if (a.state !== 'done') unbound.set(path, (unbound.get(path) ?? 0) + 1)
         const key = 'term:' + a.terminalId
         const old = this.store.sessions[key]
@@ -1002,6 +1061,32 @@ export class GuardEngine {
             rec.viaLaunch = launchBound
             dirty = true
           }
+          const meter = matched?.meter
+          const expected = launchMarker && this.store.expectations[launchMarker]
+          if (matched && exact && expected && !expected.thread && uuid(meter?.meta?.id)) {
+            // Some hosts supply the CLI thread immediately. Verify its launch
+            // separately without granting any extra delivery authority.
+            const proof = rec.cliLaunch
+            const verified = launchBound || rec.chatLaunchMarker === launchMarker ||
+              (agent.sessionId && agent.terminalId && proof && proof.marker === launchMarker &&
+                provenCli(sameDirectory(cliRows, path), proof, agent)?.file === matched.file &&
+                await this.desktop.terminalInstance?.(agent.terminalId, ws.path).catch(() => null) === proof.instance)
+            if (verified) {
+              expected.thread = meter.meta.id
+              expected.identity = matched.identity
+              dirty = true
+            }
+          }
+          // Only interpolate a verified running task. Waiting or provisional
+          // cards must not accumulate idle time or force periodic UI writes.
+          const runtimeAt = exact && agent.state === 'working' && !matched?.cursor.counting.closed
+            ? nowMs : meter?.lastEventAt ?? 0
+          const runtime = matched && meter ? runtimeSummary(meter, runtimeAt,
+            settings.strictModelAliases, expectedFor(matched, this.store.expectations)) : undefined
+          const pendingRound = pendingResponse(matched)
+          const pressure = matched ? contextPressure(matched) : 0
+          const limits = protection(runtime?.rule, rec.rounds, pressure, pendingRound)
+          if (limits.guarded && compacted) failed = true
           const stallSince = stallClock(rec, exact ? matched : null, firstSeen, resumed, nowMs)
           if (rec.stallSince !== stallSince) {
             rec.stallSince = stallSince
@@ -1014,7 +1099,6 @@ export class GuardEngine {
             : Boolean(this.desktop.resolveChat && this.desktop.steer)
           // The usage record precedes its mirrored token_count, sometimes by
           // an entire tool wait. Do not add a turn in that last-response gap.
-          const pendingRound = matched?.cursor.counting.usageSeen && matched.cursor.counting.awaitingSnapshot ? 1 : 0
           const defense = thread ? this.store.defenses[thread] : undefined
           const finalFence = !!thread && !!this.store.deliveries['final:' + thread]
           const followup = exact && resumedAfterBrake(defense, matched)
@@ -1025,28 +1109,26 @@ export class GuardEngine {
             delete rec.handoffIssue
             dirty = true
           }
-          const pressure = Math.max(rec.contextTokens, matched?.cursor.counting.awaitingSnapshot
-            ? matched.cursor.counting.pendingTokens ?? 0 : 0)
-          const safe = exact && route && pressure < FINAL_LIMITS.hardTokens &&
+          const safe = exact && route && !limits.hard &&
             !rec.brakeError && !rec.brakePending && !managedByProjectRelay && !rec.ignored &&
-            !interrupted && !failed && !matched?.meter.ended && !matched?.cursor.counting.closed && agent.state === 'working' &&
-            rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds
+            !interrupted && !failed && !matched?.meter.ended && !matched?.cursor.counting.closed && agent.state === 'working'
           if (!rec.warned && !rec.brakePending && !rec.brakeError) {
-            rec.canRelay = Boolean(exact && matched && matched.meter.toolCalls > 0 &&
-              rec.rounds >= MIN_ROUNDS_FOR_AUTO_RELAY)
+            const hasWork = !!(exact && meter && meter.toolCalls > 0)
+            rec.canRelay = hasWork && rec.rounds >= MIN_ROUNDS_FOR_AUTO_RELAY
+            rec.generalRelay = hasWork && !limits.guarded
           }
           const otherBrake = this.hasOtherBrake(rec)
           const outcomeInterrupted = !!rec.outcomeHint && rec.outcomeHint !== 'success'
 
           const canSend = safe && !otherBrake && !rec.outcomeHint
           const eligible = canSend && !recorded && !rec.relayed && !rec.warned
-          const high = highWater(rec.rounds, pressure)
-          const canDefend = canSend && recorded && followup && !finalFence && high &&
-            !matched?.meter.abnormal && rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds - 1
+          const high = limits.high
+          const canDefend = canSend && recorded && followup && !finalFence &&
+            limits.canDefend && !matched?.meter.abnormal
           let deliveryIssue: string | null = null
           if ((eligible || canDefend) && matched) {
             if (eligible) this.targets.set(key, matched)
-            if (settings.enabled && (canDefend || rec.rounds >= settings.warningRounds || rec.contextTokens >= warningTokens)) {
+            if (settings.enabled && (canDefend || rec.rounds >= settings.warningRounds || pressure >= warningTokens)) {
               dirty = true
               const result = await this.triggerBrake(rec, canDefend ? 'final' : 'auto', nowMs, matched)
               if (!result.ok) deliveryIssue = result.message
@@ -1096,6 +1178,9 @@ export class GuardEngine {
           } else if (rec.brakeError || rec.brakePending || rec.handoffIssue) {
             health = 'interrupted'
             healthReason = rec.brakeError || rec.handoffIssue || '上次刹车投递结果不明，请人工核对'
+          } else if (rec.warned && matched?.cursor.counting.readOnlyAudit && agent.state === 'working') {
+            health = 'braked'
+            healthReason = '只读审计已刹车，等待对话汇报'
           } else if (rec.warned && !rec.relayed) {
             health = 'braked'
             healthReason =
@@ -1120,11 +1205,12 @@ export class GuardEngine {
             else if (previous) healthReason = '上次进度 · 等待本轮日志同步，仅监控'
             else if (!exact && matched && agent.terminalId && !agent.sessionId) healthReason = 'CLI 进度估算 · 缺少当前线程绑定，仅监控'
             else if (!exact) healthReason = '会话或日志无法唯一匹配，仅监控'
+            else if (followup && !limits.guarded) healthReason = '已在刹车后续发，常规刹车不会重复发送'
             else if (followup && !high) healthReason = '已在刹车后续发 · 终极保护 85 轮 / 225K'
             else if (recorded) healthReason = '已有刹车记录，未核实新的续发任务，仅监控'
             else if (inactive) healthReason = '终端不在当前工作区，请先定位原终端'
             else if (!route) healthReason = '当前环境不支持安全投递，仅监控'
-            else if (pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds) {
+            else if (pendingRound && limits.roundLimit) {
               healthReason = '已检测到第 100 次响应，等待用量快照同步'
             } else if (matched?.cursor.counting.closed || matched?.meter.ended) healthReason = '日志显示已收尾，等待状态同步'
             else if (otherBrake) healthReason = '同目录已有窗口交接，暂缓刹车'
@@ -1132,9 +1218,9 @@ export class GuardEngine {
 
           // A dismissed/expired interruption only leaves the display. Keep the
           // session's safety state and never touch the terminal or workspace.
+          const status = meter ? roundStatus(meter.userTurns, meter.rounds, runtime?.rule) : 'unknown'
           const short = matched && completeRollout(matched) && !previous && !rec.ignored &&
-            roundStatus(matched.meter.userTurns, matched.meter.rounds) === 'below_minimum' &&
-            rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds && pressure < FINAL_LIMITS.hardTokens
+            status === 'below_minimum' && !limits.hard
           if (!short && agent.state === 'done' && health === 'interrupted' &&
               (nowMs - rec.lastEventAt > INTERRUPTED_CARD_MS ||
                rec.dismissedInterruptionAt === rec.lastEventAt)) continue
@@ -1162,16 +1248,13 @@ export class GuardEngine {
             dirty = true
           }
 
-          const meter = matched?.meter
-          const status = meter ? roundStatus(meter.userTurns, meter.rounds) : 'unknown'
           const finished = agent.state === 'done' &&
             (rec.relayed || (!rec.warned && (health !== 'interrupted' || short)))
           const recent = nowMs - rec.stateStartedAt < FINISHED_NOTICE_MS
           const rolloutId = meter?.meta?.id
           if (rolloutId && !previous && matched && completeRollout(matched)) {
             visibleThreads.add(rolloutId)
-            if (this.store.followUps[rolloutId] && (status !== 'below_minimum' ||
-                rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds || pressure >= FINAL_LIMITS.hardTokens)) {
+            if (this.store.followUps[rolloutId] && (status !== 'below_minimum' || limits.hard)) {
               delete this.store.followUps[rolloutId]
               dirty = true
             }
@@ -1198,6 +1281,7 @@ export class GuardEngine {
             rounds: meter?.rounds ?? 0,
             toolCalls: meter?.toolCalls ?? 0,
             roundStatus: status,
+            runtime,
             contextTokens: meter ? pressure : 0,
             lastEventAt: activityAt ?? rec.lastEventAt,
             showActivityTime: activityAt !== undefined && nowMs - activityAt >= 60_000,
@@ -1223,8 +1307,8 @@ export class GuardEngine {
             priorAbnormal: meter?.abnormal,
             incomplete: !!matched && !completeRollout(matched),
             defense: finalUnknown ? 'unconfirmed' : finalSent ? 'sent' :
-              finalAlert ? 'alert' : followup ? 'armed' : undefined,
-            pendingLimit: Boolean(pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds)
+              finalAlert ? 'alert' : limits.guarded && followup ? 'armed' : undefined,
+            pendingLimit: Boolean(pendingRound && limits.roundLimit)
           }
           const review = windowReview(card)
           if (card.brakeUnavailable && agent.state !== 'done') {
@@ -1238,6 +1322,22 @@ export class GuardEngine {
           }
           const risk = waterline(card, settings)
           const noticeId = rolloutId ?? key
+          if (runtime && exact && rolloutId && !rec.ignored && !managedByProjectRelay &&
+              settings.enabled && settings.notifyOnEvents && (!finished || recent)) {
+            const issues = runtimeIssues(runtime)
+            const noticeKey = threadKey(rolloutId)
+            const seen = this.store.runtimeNotices[noticeKey] ?? []
+            const signature = (issue: string) => runtime.rule + '/' + issue
+            const added = issues.filter(issue => !seen.includes(signature(issue)))
+            if (added.length) {
+              this.store.runtimeNotices[noticeKey] = [...seen, ...added.map(signature)]
+              dirty = true
+              const label = runtime.redline ? '严格规则告警' : '运行配置变更'
+              const detail = added.join(' · ') + '。' + runtimeLabel(runtime)
+              this.addLog(runtime.redline ? 'danger' : 'warning', label + ' · ' + detail, project)
+              await this.notify('Codex ' + label + ' · ' + project + ' · ' + rolloutId.slice(-6), detail)
+            }
+          }
           if (risk.level && risk.current && agent.state === 'working' && settings.enabled && settings.notifyOnEvents &&
               !rec.ignored && !managedByProjectRelay && !finalSent && !finalUnknown &&
               (risk.intervention || finalAlert || review.hard) &&
@@ -1276,7 +1376,7 @@ export class GuardEngine {
             (card.rounds >= 10 || computeUsagePct(card.rounds, card.contextTokens, settings).maxPct >= 70)
           if (settings.enabled && settings.notifyOnEvents && !rec.ignored && !managedByProjectRelay &&
               health === 'normal' && !review.urgent && !review.unknown && !card.brakeTurns &&
-              card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
+              limits.guarded && card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
               !risk.intervention && ((early && !rec.warnedUsers) || (finished && recent && rec.warnedUsers !== 'done'))) {
             rec.warnedUsers = finished ? 'done' : 'early'
             dirty = true
@@ -1293,8 +1393,9 @@ export class GuardEngine {
         const card = entry.card
         const row = await matchRolloutForWorkspaceAgent({ workspacePath: card.workspacePath, sessionId: id,
           stateStartedAt: card.stateStartedAt }, rollouts, this.index.cache)
-        if (row && completeRollout(row) && (roundStatus(row.meter.userTurns, row.meter.rounds) !== 'below_minimum' ||
-            row.meter.rounds >= PIRTEN_LIMITS.maxRounds || row.meter.context >= FINAL_LIMITS.hardTokens)) {
+        const rule = row && this.assessment(row).rule
+        if (row && rule && completeRollout(row) && (roundStatus(row.meter.userTurns, row.meter.rounds, rule) !== 'below_minimum' ||
+            protection(rule, row.meter.rounds, contextPressure(row), pendingResponse(row)).hard)) {
           delete this.store.followUps[id]
           dirty = true
         } else if (!entry.dismissed && !nextFinished.some(s => s.rolloutId === id) &&
@@ -1339,39 +1440,10 @@ export class GuardEngine {
         }
       }
 
-      // Sort active windows: alerts first, then braked, then highest usage, then ignored/managed last
-      const priority = (h: HealthStatus): number => {
-        switch (h) {
-          case 'interrupted':
-            return 0
-          case 'stalled':
-            return 1
-          case 'braked':
-            return 2
-          case 'normal':
-            return 3
-          case 'managed':
-            return 4
-          case 'ignored':
-            return 5
-        }
-      }
-
-      nextActive.sort((a, b) => {
-        const urgent = (s: MonitoredSession) => {
-          const risk = waterline(s, settings)
-          return risk.intervention && risk.level >= 2 ? -risk.level : priority(s.health)
-        }
-        const dp = urgent(a) - urgent(b)
-        if (dp !== 0) return dp
-        const pctA = computeUsagePct(a.rounds, a.contextTokens, settings).maxPct
-        const pctB = computeUsagePct(b.rounds, b.contextTokens, settings).maxPct
-        if (pctA !== pctB) return pctB - pctA
-        return a.project.localeCompare(b.project) || a.key.localeCompare(b.key)
-      })
+      nextActive.sort((a, b) => compareWindows(a, b, settings))
 
       if (localWorkspaces.length) {
-        this.metrics = await this.index.metrics(live, activeMeters)
+        this.metrics = await this.index.metrics(live, activeMeters, settings.strictModelAliases, this.store.expectations)
         await this.index.persist((rows) => this.orca.storage.set('guard.metrics.v1',
           JSON.parse(JSON.stringify(rows)))).catch(() => {})
       }
@@ -1404,9 +1476,18 @@ export class GuardEngine {
     return snapshot
   }
 
-  private rememberChat(receipt: LaunchReceipt, marker: string, at: number,
+  private assessment(row: RolloutCacheEntry) {
+    return assessRow(row, this.settings.strictModelAliases, this.store.expectations)
+  }
+
+  private rememberLaunch(receipt: LaunchReceipt, marker: string, at: number,
+    target: LaunchTarget,
     workspaceId: string, path: string, chainCount: number) {
-    if (receipt.surface !== 'chat' || !uuid(receipt.chatId) || !receipt.promptDelivered) return
+    if (!receipt.promptDelivered) return
+    const chat = receipt.surface === 'chat' && uuid(receipt.chatId)
+    if (!chat && !(receipt.terminalCreated && receipt.terminalId && uuid(receipt.instance))) return
+    this.store.expectations[marker] = { ...target }
+    if (!chat || !receipt.chatId) return
     this.store.chatLaunches[marker] = { chatId: receipt.chatId, workspaceId, path, at, chainCount }
   }
 
@@ -1555,14 +1636,16 @@ export class GuardEngine {
     const final = reason === 'final'
     const fence = final ? 'final:' + thread : thread
     const defense = this.store.defenses[thread]
-    const context = Math.max(rec.contextTokens, target.cursor.counting.awaitingSnapshot
-      ? target.cursor.counting.pendingTokens ?? 0 : 0)
+    const context = contextPressure(target)
+    const eligibleNow = () => {
+      const limits = protection(this.assessment(target).rule, target.meter.rounds, context, pendingResponse(target))
+      return !limits.hard && !(limits.guarded && target.meter.compacted) && (!final || limits.canDefend)
+    }
     const allowed = final
       ? this.store.deliveries[thread] && resumedAfterBrake(defense, target) &&
-        highWater(rec.rounds, context) && !target.meter.abnormal
+        !target.meter.abnormal
       : !rec.warned && !rec.relayed && this.targets.get(rec.key) === target
-    if (this.stopped || !allowed || rec.rounds >= PIRTEN_LIMITS.maxRounds ||
-        context >= FINAL_LIMITS.hardTokens || rec.ignored ||
+    if (this.stopped || !allowed || !eligibleNow() || rec.ignored ||
         rec.lastState !== 'working' || rec.brakePending || rec.brakeError ||
         this.hasOtherBrake(rec) || this.store.deliveries[fence] || this.reservations.has(path) ||
         target.meter.meta?.id !== thread.slice(7)) {
@@ -1624,10 +1707,11 @@ export class GuardEngine {
       if (!await this.index.confirmForAction(target) ||
           !await this.currentBinding(rec, 'working', started, target).catch(() => false) ||
           (final && (!this.settings.enabled || defense.status !== 'pending' ||
-            this.store.defenses[thread] !== defense || !highWater(rec.rounds, context))) ||
+            this.store.defenses[thread] !== defense)) || !eligibleNow() ||
           (reason === 'auto' && (!this.settings.enabled || (rec.rounds < this.settings.warningRounds &&
-            rec.contextTokens < this.settings.warningTokensK * 1000)))) return await cancelUnsent()
-      const prompt = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker)
+            context < this.settings.warningTokensK * 1000)))) return await cancelUnsent()
+      const audit = !!target.cursor.counting.readOnlyAudit
+      const prompt = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker, this.assessment(target).rule, audit)
       try {
         if (terminal) {
           const sent = await this.orca.host.call('terminal.sendText', { terminalId: terminal, text: prompt, enter: true })
@@ -1652,10 +1736,13 @@ export class GuardEngine {
       if (!final) {
         rec.warned = true
         rec.warnedAt = nowMs
+        // An audit ends in chat. Never consume an unrelated file or block a sibling.
+        if (audit) rec.relayed = true
         this.store.defenses[thread] = { marker, at: nowMs, status: 'armed' }
       }
       const label = final ? '终极刹车 · 仅此一次' : reason === 'manual' ? '手动提前刹车' : '触发自动刹车'
-      const detail = `${label}（${rec.rounds} 轮 / ${Math.round(context / 1000)}K），等待写出 HANDOFF.md`
+      const detail = `${label}（${rec.rounds} 轮 / ${Math.round(context / 1000)}K），` +
+        (audit ? '只读审计仅在对话中收尾' : '等待写出 HANDOFF.md')
       this.addLog('warning', detail, rec.project)
       await this.saveStore()
       await this.notify(`Codex ${label} · ${rec.project}`, detail)
@@ -1715,10 +1802,16 @@ export class GuardEngine {
     }
 
     const started = rec.stateStartedAt
+    const relayEligible = () => {
+      if (!target) return false
+      const { rule, redline } = this.assessment(target)
+      return !redline && (rule === 'general' || !target.meter.compacted) &&
+        (rec.canRelay || (rule === 'general' && rec.generalRelay))
+    }
     const stillDone = async () => !!target &&
       await this.currentBinding(rec, 'done', started, target, handoffTime).catch(() => false) &&
-      this.settings.enabled && this.settings.autoRelay
-    const verified = target && rec.canRelay && this.settings.enabled && this.settings.autoRelay &&
+      this.settings.enabled && this.settings.autoRelay && !!relayEligible()
+    const verified = target && relayEligible() && this.settings.enabled && this.settings.autoRelay &&
       await this.index.confirmForAction(target) && await stillDone()
     if (!verified || !this.settings.enabled || !this.settings.autoRelay) {
       this.addRecent({
@@ -1735,7 +1828,9 @@ export class GuardEngine {
       })
       const msg = !this.settings.enabled || !this.settings.autoRelay
         ? '自动守护或自动开窗已关闭，交接文件留待手动处理'
-        : !rec.canRelay ? '刹车前不足 10 轮或无工具调用，跳过自动续窗'
+        : target && this.assessment(target).redline ? '严格会话模型或档位异常，请人工核对后接力'
+        : target && !relayEligible() ? (this.assessment(target).rule === 'general' ? '刹车前无工具调用，跳过自动续窗'
+          : '刹车前不足 10 轮或无工具调用，跳过自动续窗')
         : '会话归属或结束状态未确认，请人工检查交接文件'
       this.addLog('info', msg, rec.project)
       await this.notify(`HANDOFF 就绪 · ${rec.project}`, msg)
@@ -1765,16 +1860,19 @@ export class GuardEngine {
 
     const launchId = randomUUID()
     const launchAt = this.now()
+    const launchSettings = this.settings
     let launched: DesktopLaunch
+    let choice: LaunchTarget
     try {
+      choice = relayTarget(launchSettings, target.meter.runtime, expectedFor(target, this.store.expectations))
       launched = await this.desktop.launch({
         workspaceId: rec.workspaceId,
         path: rec.workspacePath,
-        surface: this.settings.launchSurface,
-        model: this.settings.defaultModel,
-        effort: this.settings.defaultEffort,
-        prompt: markedPrompt(launchId, buildRelayLaunchPrompt(rec.project, this.settings)),
-        canLaunch: async () => await stillDone() && rec.chainCount < this.settings.maxRelaysPerChain
+        surface: launchSettings.launchSurface,
+        ...choice,
+        prompt: markedPrompt(launchId, buildRelayLaunchPrompt(rec.project, launchSettings, choice)),
+        canLaunch: async () => await stillDone() && rec.chainCount < this.settings.maxRelaysPerChain &&
+          this.settings.strictModelAliases === launchSettings.strictModelAliases
       })
     } catch (err) {
       const msg = `自动开新窗接力失败：${err instanceof Error ? err.message : String(err)}`
@@ -1786,7 +1884,7 @@ export class GuardEngine {
 
     const nextTerminalId = launched.terminalId
     const nextChain = rec.chainCount + (launched.terminalCreated || launched.chatId ? 1 : 0)
-    this.rememberChat(launched, launchId, launchAt, rec.workspaceId, rec.workspacePath, nextChain)
+    this.rememberLaunch(launched, launchId, launchAt, choice, rec.workspaceId, rec.workspacePath, nextChain)
     if (nextTerminalId) {
       const nextKey = sessionKeyFor(rec.workspaceId, nextTerminalId, null, 'Codex')
       this.store.sessions[nextKey] = {
@@ -1834,7 +1932,7 @@ export class GuardEngine {
       chainCount: nextChain,
       completedAt: nowMs
     })
-    const msg = warning ?? `已自动开新窗接力 · ${launchLabel(launched)}（第 ${nextChain} 次，${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    const msg = warning ? `${warning}（请求 ${targetLabel(choice)}）` : `已自动开新窗接力 · ${launchLabel(launched)}（第 ${nextChain} 次，请求 ${targetLabel(choice)}）`
     this.addLog(warning ? (launched.terminalCreated || launched.chatId ? 'warning' : 'danger') : 'success', msg, rec.project)
     await this.saveStore()
     await this.notify(`Codex ${warning ? '接力待核对' : '自动接力成功'} · ${rec.project}`, msg)
@@ -1874,28 +1972,51 @@ export class GuardEngine {
   }
 
   private findCard(ref: WindowRef) {
-    return [...this.activeSessions, ...this.finishedSessions].find(s => s.key === ref.key &&
+    const cards = [...this.activeSessions, ...this.finishedSessions].filter(s => s.key === ref.key &&
+      s.workspaceId === ref.workspaceId && s.agentState === ref.agentState &&
+      s.terminalId === ref.terminalId && s.sessionId === ref.sessionId &&
       s.stateStartedAt === ref.stateStartedAt && s.lastEventAt === ref.lastEventAt &&
       (s.rolloutId ?? null) === ref.rolloutId)
+    return cards.length === 1 ? cards[0] : undefined
   }
 
   async locate(ref: WindowRef) {
     const card = this.findCard(ref)
     const missing = { focused: false, message: '原窗口已变化或未打开，请按会话标识在 Orca 历史中查找。' }
-    if (!card || card.agentState !== 'done' || card.detached || this.stopped || this.lastError ||
+    if (!card || card.detached || this.stopped || this.lastError ||
         this.workspacePaths.get(card.workspaceId) !== card.workspacePath) return missing
-    const list = await this.orca.host.call('agents.list', { workspaceId: card.workspaceId })
-    if (incompleteList(list)) return missing
-    const found = list.agents.filter(a => isCodexAgent(a.agent) && a.terminalId === card.terminalId &&
-      a.stateStartedAt === card.stateStartedAt && a.state === card.agentState &&
-      (a.sessionId ? a.sessionId === card.sessionId : !!card.terminalId && card.binding !== 'host'))
+    // Read only the live host inventory. A full guard refresh could send a
+    // brake or start a handoff, neither of which belongs to navigation.
+    const inventory = await this.orca.host.call('workspace.list', { includeStatus: true })
+    if (inventory.truncated !== false || !Array.isArray(inventory.workspaces)) return missing
+    const local = inventory.workspaces.filter(w => isLocalWorkspace(w.hostId, w.path))
+    const groups = await Promise.all(local.map(async ws => {
+      const list = await this.orca.host.call('agents.list', { workspaceId: ws.id }).catch(() => null)
+      if (!list || incompleteList(list)) return null
+      return list.agents.filter(a => (card.terminalId && a.terminalId === card.terminalId) ||
+        (card.sessionId && a.sessionId && threadKey(a.sessionId) === threadKey(card.sessionId)))
+        .map(agent => ({ agent, ws }))
+    }))
+    if (groups.some(group => !group)) return missing
+    const matches = groups.flat()
+    if (matches.length !== 1 || !matches[0]) return missing
+    const { agent, ws } = matches[0]
+    if (ws.id !== card.workspaceId || ws.path !== card.workspacePath || !isCodexAgent(agent.agent) ||
+        agent.terminalId !== card.terminalId || agent.stateStartedAt !== card.stateStartedAt ||
+        agent.state !== card.agentState || (agent.sessionId ? agent.sessionId !== card.sessionId :
+          !card.terminalId || card.binding === 'host')) return missing
     const current = () => {
       const latest = this.findCard(ref)
-      return !this.stopped && !this.lastError && !!latest && !latest.detached && latest.agentState === 'done' &&
+      return !this.stopped && !this.lastError && !!latest && !latest.detached && latest.agentState === card.agentState &&
+        latest.sessionId === card.sessionId && latest.terminalId === card.terminalId &&
         latest.workspaceId === card.workspaceId && this.workspacePaths.get(card.workspaceId) === card.workspacePath
     }
-    if (found.length !== 1 || !current()) return missing
+    if (!current()) return missing
     if (card.terminalId) {
+      const record = this.store.sessions[card.key]
+      const instance = record?.cliBinding?.instance ?? record?.cliLaunch?.instance
+      if (instance && (await this.desktop.terminalInstance?.(card.terminalId, card.workspacePath)
+        .catch(() => null) !== instance || !current())) return missing
       const { focused } = await this.focusTerminal(card.terminalId)
       return focused ? { focused, message: '已定位原终端' } : missing
     }
@@ -1903,7 +2024,7 @@ export class GuardEngine {
     const opened = await this.orca.host.call('workspace.open', { workspaceId: card.workspaceId })
     if (!opened?.opened || !current()) return missing
     const focused = await this.desktop.focusChat?.(card.workspacePath, threadKey(card.sessionId).slice(7),
-      card.workspaceId, current).catch(() => false)
+      card.workspaceId, current, card.agentState).catch(() => false)
     return focused ? { focused, message: '已请求选中原 Chat 标签，请核对标题' } :
       { focused: false, message: '已打开工作区，未确认原 Chat 标签。请按卡片标题和会话标识核对。' }
   }
@@ -2001,12 +2122,12 @@ export class GuardEngine {
     }
     await this.orca.settings.set(key, value)
     await this.reloadSettings()
-    this.addLog('info', `更新设置 ${key} = ${String(value)}`)
+    this.addLog('info', `已更新设置 ${key}`)
     await this.saveStore()
     return this.refresh()
   }
 
-  async focusTerminal(terminalId: string): Promise<{ focused: boolean }> {
+  private async focusTerminal(terminalId: string): Promise<{ focused: boolean }> {
     if (!terminalId || !this.orca.host.has('terminal.focus')) return { focused: false }
     const res = await this.orca.host.call('terminal.focus', { terminalId })
     return { focused: Boolean(res?.focused) }
@@ -2023,10 +2144,11 @@ export class GuardEngine {
 
   async launchTask(
     workspaceId: string,
-    taskPrompt: string
+    taskPrompt: string,
+    options: TaskOptions = {}
   ): Promise<LaunchTaskResult> {
     await this.ensureLoaded()
-    const cleanPrompt = String(taskPrompt || '').trim()
+    const cleanPrompt = typeof taskPrompt === 'string' ? taskPrompt.trim() : ''
     if (!workspaceId || !cleanPrompt) {
       throw Object.assign(new Error('请选择工作区并填写任务目标'), { code: 'invalid_params' })
     }
@@ -2038,13 +2160,16 @@ export class GuardEngine {
     const project = ws.project
     const launchId = randomUUID()
     const launchAt = this.now()
-    const prompt = markedPrompt(launchId, buildQuickTaskPrompt(project, cleanPrompt, this.settings))
+    const launchSettings = this.settings
+    const choice = taskTarget(launchSettings, options)
+    const prompt = markedPrompt(launchId, buildQuickTaskPrompt(project, cleanPrompt, launchSettings, choice, options.preset))
     const launched = await this.desktop.launch({
-      workspaceId, path, prompt, surface: this.settings.launchSurface,
-      canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped && this.workspacePaths.get(workspaceId) === path,
-      model: this.settings.defaultModel, effort: this.settings.defaultEffort
+      workspaceId, path, prompt, surface: launchSettings.launchSurface,
+      ...choice,
+      canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped &&
+        this.workspacePaths.get(workspaceId) === path && this.settings.strictModelAliases === launchSettings.strictModelAliases
     })
-    this.rememberChat(launched, launchId, launchAt, workspaceId, path, 0)
+    this.rememberLaunch(launched, launchId, launchAt, choice, workspaceId, path, 0)
     const { instance, chatId: _privateChatId, reviewableChat: _review, ...receipt } = launched
     if (instance && launched.terminalId && launched.promptDelivered && launched.terminalCreated) {
       const key = 'term:' + launched.terminalId
@@ -2064,10 +2189,10 @@ export class GuardEngine {
       }
     }
     const warning = launchWarning(launched)
-    const message = warning ?? `已快捷启动带接力规范的 Codex 任务 · ${launchLabel(launched)}（${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    const message = warning ? `${warning}（请求 ${targetLabel(choice)}）` : `已快捷启动 Codex 任务 · ${launchLabel(launched)}（请求 ${targetLabel(choice)}）`
     this.addLog(warning ? 'warning' : 'success', message, project)
     await this.saveStore()
-    const snapshot = await this.refresh()
+    const snapshot = await this.refresh(true)
     return { ...JSON.parse(JSON.stringify(receipt)), ok: !warning, message, snapshot }
   }
 

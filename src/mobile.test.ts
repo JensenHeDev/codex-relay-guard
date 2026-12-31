@@ -116,6 +116,26 @@ test('all phone views keep external links, Markdown payloads, raw errors and pri
   assert.ok(pages.status.includes('…test') && pages.alerts.includes('CLI 待绑定'))
 })
 
+test('phone reports model risks without leaking launch data or applying strict shortfalls to general work', () => {
+  const general = card('ordinary', { userTurns: 1, rounds: 2, roundStatus: 'general',
+    runtime: { rule: 'general', model: 'local/sample', effort: 'low', switched: true,
+      redline: false, effortChanged: true, effortMismatch: false, modelMismatch: false, elapsedMs: 126000, cachePct: 0 }
+  })
+  const strict = card('strict', { runtime: { rule: 'strict', model: '/private/task.md', expectedModel: 'private-label',
+    switched: true, redline: true, effortMismatch: true, modelMismatch: true, elapsedMs: null, cachePct: null } })
+  const pages = mobilePages(snapshot, [general, strict], false)
+  for (const page of [pages.status, pages.alerts]) {
+    for (const label of ['通用 · local/sample · low', '推理档位已变更', '严格 · 模型未核实', '曾切换模型',
+      '曾偏离启动模型', '曾偏离 xhigh']) assert.ok(page.includes(label), label)
+    for (const label of ['用户差', '助手差', 'private', '任务目标']) assert.ok(!page.includes(label), label)
+  }
+  assert.ok(pages.status.includes('累计 2 分 · 缓存 0%'))
+  assert.ok(pages.alerts.includes('严格规则告警'))
+  const high = mobilePages(snapshot, [{ ...general, rounds: 104, compacted: true }], false)
+  for (const label of ['勿续发', '高水位', '已压缩', '100 轮']) assert.ok(!high.status.includes(label), label)
+  assert.ok(high.alerts.includes('已到警戒线'))
+})
+
 test('a completed brake waiting for handoff stays in focus, a resolved brake leaves it', () => {
   const done = card('closed', { agentState: 'done', warned: true, rounds: 75 })
   const { alerts } = mobilePages(snapshot, [done, { ...done, project: 'pending', health: 'braked' }], false)

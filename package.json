@@ -1,9 +1,9 @@
 {
   "name": "codex-relay-guard",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "license": "MIT",
-  "description": "Local Codex monitoring, Pirten guardrails and verified handoffs for Orca.",
+  "description": "Multi-window Codex monitoring, model-aware guardrails and verified handoffs for Orca.",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "orca plugin test . --json"

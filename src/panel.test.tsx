@@ -1,6 +1,8 @@
 // Native components panel tests using orca/testing mount + mockHost.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { Box } from 'orca'
 import * as panelModule from './panel'
+import { manyWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -50,7 +52,7 @@ test('renders empty state and launches a new relay-norm Codex task', async () =>
   assert.ok(view.find({ label: '暂无活跃 Codex 窗口' }))
 
   await view.press({ text: '新建接力任务' })
-  await view.type({ label: '任务目标' }, 'Implement schema migration')
+  await view.type({ label: '任务目标' }, 'Implement schema migration', { replace: true })
   await view.press({ text: '启动 Codex' })
 
   assert.equal(launchedPrompt, 'Implement schema migration')
@@ -58,6 +60,71 @@ test('renders empty state and launches a new relay-norm Codex task', async () =>
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('each editable preset keeps its draft across updates and launches only the displayed selection', async () => {
+  const snap = makeSnapshot({ settings: { ...DEFAULT_SETTINGS, strictModelAliases: 'lab/strict' } })
+  const calls: unknown[] = []
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.launchTask': request => {
+      calls.push(request)
+      return { ok: true, terminalCreated: true, promptDelivered: true, terminalId: 'next',
+        message: '已启动', snapshot: snap }
+    }
+  } })
+  view = await mount(panelModule, { host })
+  await view.press({ text: '新建接力任务' })
+  const field = (label: string) => view!.find({ label })!.props
+  assert.ok(field('推理档位').disabled)
+  assert.equal(field('推理档位').value, 'xhigh')
+  assert.ok(view.find({ text: '启动 Codex' })?.props.disabled)
+  for (const [preset, phrase] of [['handoff', 'HANDOFF.md'], ['feature', '需求'], ['audit', '只读'], ['verify', '验收']]) {
+    await view.select({ label: '任务预设' }, preset)
+    assert.ok(String(field('任务目标').value).includes(phrase))
+    await view.type({ label: '任务目标' }, 'draft-' + preset, { replace: true })
+  }
+  await view.select({ label: '任务预设' }, 'audit')
+  await view.type({ label: '启动模型 ID' }, 'lab/STRICT', { replace: true })
+  assert.ok(field('推理档位').disabled)
+  await view.type({ label: '启动模型 ID' }, '../invalid', { replace: true })
+  assert.ok(field('启动模型 ID').invalid)
+  assert.ok(view.find({ text: '启动 Codex' })?.props.disabled)
+  await view.type({ label: '启动模型 ID' }, 'lab/general', { replace: true })
+  assert.equal(field('推理档位').value, 'auto')
+  assert.ok(!field('推理档位').disabled)
+  await view.select({ label: '推理档位' }, 'low')
+  await view.post('guard.updated', { ...snap, updatedAt: NOW + 1000 })
+  assert.equal(field('任务目标').value, 'draft-audit')
+  assert.ok(JSON.stringify(view.tree()).includes('不写文件'))
+  assert.equal(calls.length, 0)
+  await view.press({ text: '启动 Codex' })
+  assert.deepEqual(calls, [{ workspaceId: 'ws-1', taskPrompt: 'draft-audit', model: 'lab/general', effort: 'low', preset: 'audit' }])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('failed launch keeps edits and a vanished destination never switches a draft to another workspace', async () => {
+  const snapshot = makeSnapshot()
+  let calls = 0
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => snapshot,
+    'guard.launchTask': () => { calls++; throw Error('无效的启动请求') }
+  } })
+  view = await mount(panelModule, { host })
+  await view.press({ text: '新建接力任务' })
+  await view.type({ label: '任务目标' }, 'my draft', { replace: true })
+  await view.type({ label: '启动模型 ID' }, 'lab/general', { replace: true })
+  await view.press({ text: '启动 Codex' })
+  const changed = makeSnapshot({ workspaces: [{ ...snapshot.workspaces[0], id: 'ws-2' }] })
+  await view.post('guard.updated', changed)
+  await view.post('guard.updated', changed)
+  assert.ok(view.find({ text: '启动 Codex' })?.props.disabled)
+  assert.equal(view.find({ label: '任务目标' })?.props.value, 'my draft')
+  assert.equal(view.find({ label: '启动模型 ID' })?.props.value, 'lab/general')
+  assert.equal(calls, 1)
+  assert.deepEqual(view.errors, [])
 })
 
 test('fresh snapshots clear a failed hot reload request and preserve actual monitor failures', async () => {
@@ -87,6 +154,23 @@ test('successful push does not hide an unrelated action error', async () => {
   assert.ok(JSON.stringify(view.tree()).includes('设置保存失败'))
 })
 
+test('CLI launch guidance is local to the form and never submits a background task', async () => {
+  let launches = 0
+  const snap = makeSnapshot({ settings: { ...DEFAULT_SETTINGS, launchSurface: 'terminal' } })
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.launchTask': () => { launches++; throw Error('unexpected submission') }
+  } }) })
+  const notice = { type: 'Text', text: /CLI 后台请求.*未落盘/ }
+  assert.equal(view.find(notice), null)
+  await view.press({ label: '新建接力任务' })
+  assert.equal(view.find(notice)?.props.tone, 'warning')
+  await view.post('guard.updated', makeSnapshot())
+  assert.equal(view.find(notice), null)
+  assert.equal(launches, 0)
+  assert.deepEqual(view.errors, [])
+})
+
 test('exposes the phone report location, launch mode and sync errors in the panel', async () => {
   const snapshot = makeSnapshot({ mobile: 'ready' })
   const changes: unknown[] = []
@@ -94,19 +178,32 @@ test('exposes the phone report location, launch mode and sync errors in the pane
     'guard.snapshot': () => snapshot,
     'guard.setSetting': input => { changes.push(input); return snapshot }
   } }) })
-  assert.ok(view.find({ text: '手机可对话' }))
+  const switches = view.findAll({ type: 'Switch' })
+  assert.deepEqual(switches.map(s => s.props.label), ['自动守护', '自动开窗接力', '优先原生 Chat', '手机端窗口摘要'])
+  const group = view.findAll({ type: 'Box' }).find(box => box.props.columns === 1)
+  assert.equal(group?.props.width, '100%')
+  assert.equal(group?.props.align, 'stretch')
+  assert.ok(switches.every(control => control.path.slice(0, control.path.lastIndexOf('/')) === group?.path))
+  assert.equal(view.find({ type: 'Text', text: /手机摘要 · Codex Relay Guard|严格合格线/ }), null)
+  await view.toggle({ label: '规则与路径' })
+  assert.ok(view.find({ text: /手机可对话/ }))
+  assert.ok(view.find({ text: /严格合格线/ }))
+  await view.toggle({ label: '自动开窗接力' })
   await view.toggle({ label: '优先原生 Chat' })
   await view.toggle({ label: '手机端窗口摘要' })
-  assert.deepEqual(changes, [{ key: 'launchSurface', value: 'terminal' }, { key: 'mobileReport', value: false }])
+  assert.deepEqual(changes, [{ key: 'autoRelay', value: false }, { key: 'launchSurface', value: 'terminal' },
+    { key: 'mobileReport', value: false }])
   assert.ok(view.find({ text: '手机摘要 · Codex Relay Guard / Status.md' }))
   assert.ok(view.find({ text: '提醒 Alerts.md · 接力 Relays.md' }))
+  await view.toggle({ label: '规则与路径' })
   await view.post('guard.updated', makeSnapshot({ mobile: 'partial' }))
   assert.ok(view.find({ text: 'Status.md 可用，请检查提醒或接力文件' }))
   assert.equal(view.find({ text: '提醒 Alerts.md · 接力 Relays.md' }), null)
   await view.post('guard.updated', makeSnapshot({ mobile: 'error',
     settings: { ...DEFAULT_SETTINGS, launchSurface: 'terminal' } }))
-  assert.ok(view.find({ text: '新窗口用 CLI' }))
   assert.ok(view.find({ text: '手机摘要更新失败，请核对目录和文件' }))
+  await view.toggle({ label: '规则与路径' })
+  assert.ok(view.find({ text: '新窗口用 CLI' }))
   assert.equal(view.find({ text: '手机摘要 · Codex Relay Guard / Status.md' }), null)
   assert.deepEqual(view.errors, [])
 })
@@ -246,7 +343,7 @@ test('window review groups finished and active risks, expands, locates and clear
   const focused: string[] = []
   const host = mockHost({ requests: {
     'guard.snapshot': () => snapshot,
-    'guard.focusTerminal': ({ terminalId }) => { focused.push(terminalId); return { focused: true } }
+    'guard.locate': ({ key }) => { focused.push(key.slice(5)); return { focused: true, message: '已定位' } }
   } })
   view = await mount(panelModule, { host })
   assert.ok(view.find({ text: '待核对窗口 · 4' }))
@@ -358,6 +455,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
 
   await view.toggle({ label: '自动守护' })
   assert.deepEqual(settingChanged, { key: 'enabled', value: false })
+  assert.ok(view.find({ label: '自动开窗接力' })?.disabled)
 
   // Worker pushes a live update event
   await view.post(
@@ -473,6 +571,129 @@ test('local overview and native manual brake use the exact displayed thread and 
   assert.deepEqual(view.warnings, [])
 })
 
+for (const count of [16, 32]) {
+  test('compact windows stay distinguishable and risk-first at ' + count, async () => {
+    const snap = manyWindows(count)
+    const refs: unknown[] = []
+    const width = count === 16 ? 320 : 280
+    view = await mount({
+      setup: panelModule.setup,
+      default: () => <Box width={width} minWidth={0}>{panelModule.default()}</Box>
+    }, { theme: count === 16 ? 'light' : 'dark', host: mockHost({ requests: {
+      'guard.snapshot': () => snap,
+      'guard.locate': ref => { refs.push(ref); return { focused: true, message: '已定位' } }
+    } }) })
+    const root = view.tree()
+    assert.ok(root && typeof root !== 'string' && root.type === 'Box' && root.props?.width === width)
+    assert.ok(view.findAll({ type: 'Grid' }).some(g => g.props.minItemWidth === 'xs'))
+    const labels = () => view!.findAll({ type: 'IconButton', label: /^展开窗口 / }).map(b => b.label!)
+    const initial = labels()
+    assert.equal(new Set(initial).size, count)
+    assert.ok(initial.slice(0, 2).every(label => /000012|000016/.test(label)))
+    assert.equal(view.find({ text: /待核对窗口 ·/ }), null)
+    assert.equal(view.findAll({ type: 'Progress' }).length, 0)
+    for (const issue of ['已达 250K，勿续发', '曾偏离 xhigh', '缺 2 个工具返回', '需人工收尾', '疑似停滞'])
+      assert.ok(JSON.stringify(view.tree()).includes(issue), issue)
+    const reversed = snap.active.slice().reverse().map(s => ({ ...s, contextTokens: s.contextTokens + 5 }))
+    await view.post('guard.updated', { ...snap, active: reversed })
+    assert.deepEqual(labels(), initial)
+    await view.press({ label: /^展开窗口 .*Chat · 000007$/ })
+    assert.ok(view.find({ text: '严格 · gpt-6.3-astra · xhigh' }))
+    assert.ok(view.find({ text: '累计 7 分 · 缓存 83%' }))
+    await view.press({ label: /^展开窗口 .*CLI · 000006$/ })
+    assert.equal(view.findAll({ type: 'Progress' }).length, 2)
+    assert.ok(view.find({ text: '通用 · local/sample · medium' }))
+    assert.equal(view.find({ text: '累计 7 分 · 缓存 83%' }), null)
+    await view.press({ label: /^定位 .*CLI · 000006$/ })
+    await view.press({ label: /^定位 .*Chat · 000007$/ })
+    assert.deepEqual(refs.map(ref => (ref as { key: string }).key), ['term:term-000006', 'sess:thread-000007'])
+    const tree = JSON.stringify(view.tree())
+    assert.ok((tree.match(/"type":/g) ?? []).length < 5000)
+    assert.ok(encodeURIComponent(tree).replace(/%../g, 'x').length < 512 * 1024)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+  })
+}
+
+test('a live refresh keeps filters and only the original expanded task, with a way back to hidden alerts', async () => {
+  const snap = manyWindows(32)
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  await view.select({ label: '窗口筛选' }, 'chat')
+  await view.type({ label: '搜索窗口' }, 'TOPIC/000007')
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 1)
+  assert.ok(view.find({ text: /未显示.*高风险/ }))
+  await view.press({ label: /^展开窗口 .*000007$/ })
+  const items = snap.active.map(s => ({ ...s, lastEventAt: s.lastEventAt + 1, rounds: 33 }))
+  await view.post('guard.updated', { ...snap, active: items })
+  assert.ok(view.find({ text: '助手 33 轮' }))
+  assert.equal(view.valueOf({ label: '窗口筛选' }), 'chat')
+  await view.post('guard.updated', { ...snap, active: items.map(s => ({ ...s, stateStartedAt: NOW + 100 })) })
+  assert.equal(view.find({ text: '助手 33 轮' }), null)
+  await view.type({ label: '搜索窗口' }, 'no-such-window', { replace: true })
+  assert.ok(view.find({ text: '没有匹配的窗口' }))
+  await view.press({ text: '清除筛选' })
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 32)
+  await view.select({ label: '窗口筛选' }, 'attention')
+  assert.ok(view.find({ label: /^展开窗口 .*000012$/ }))
+  assert.equal(view.find({ label: /^展开窗口 .*000001$/ }), null)
+  await view.post('guard.updated', { ...snap, active: items.slice(0, 4) })
+  assert.equal(view.find({ label: '搜索窗口' }), null)
+  assert.equal(view.findAll({ type: 'Progress' }).length, 8)
+  await view.post('guard.updated', snap)
+  assert.equal(view.valueOf({ label: '窗口筛选' }), 'all')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
+test('large lists bound the live tree and keep ended follow-ups searchable without duplicating cards', async () => {
+  const snap = manyWindows(80)
+  const closed = snap.active.pop()!
+  snap.finished = [{ ...closed, agentState: 'done', title: 'archived example', followUp: true,
+    userTurns: 1, roundStatus: 'below_minimum', detached: true }]
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  assert.ok(view.find({ text: '1 / 2' }))
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 40)
+  assert.equal(view.find({ text: '清除跟进' }), null)
+  await view.press({ text: '下一页' })
+  assert.ok(view.find({ text: '2 / 2' }))
+  assert.ok(view.find({ text: /未显示.*高风险/ }))
+  await view.select({ label: '窗口筛选' }, 'follow')
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 1)
+  assert.equal(view.find({ label: /^定位 / }), null)
+  await view.press({ label: /^展开窗口 .*000080$/ })
+  assert.ok(view.find({ text: '清除跟进' }))
+  assert.equal(view.find({ text: '刹车' }), null)
+  assert.equal(view.find({ text: '定位终端' }), null)
+  await view.press({ text: '清除筛选' })
+  assert.ok(view.find({ text: '1 / 2' }))
+  await view.press({ label: /^展开窗口 .*000009$/ })
+  assert.ok(view.find({ text: /缺 2 个工具返回/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
+test('reusing a pane cannot inherit expanded data or a CLI confirmation field', async () => {
+  const snap = manyWindows(16)
+  const target = snap.active[7]
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap, 'guard.prepareCli': () => ({ ticket: 'test-ticket' })
+  } }) })
+  await view.press({ label: /^展开窗口 .*000008$/ })
+  await view.press({ text: '定位并核对会话' })
+  await view.type({ label: '本轮会话 ID' }, 'synthetic')
+  const active = snap.active.map(s => s === target ? { ...s, workspaceId: 'another-workspace' } : s)
+  await view.post('guard.updated', { ...snap, active })
+  assert.equal(view.find({ label: '本轮会话 ID' }), null)
+  await view.press({ label: /^展开窗口 .*000008$/ })
+  assert.equal(view.find({ label: '本轮会话 ID' }), null)
+  assert.ok(view.find({ text: '定位并核对会话' }))
+  await view.post('guard.updated', snap)
+  assert.equal(view.find({ label: /^收起窗口 / }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
 const unbound: GuardSnapshot['active'][number] = {
   key: 'term:one', workspaceId: 'ws-1', workspacePath: '/demo', project: 'demo',
   branch: 'main', terminalId: 'terminal-000001', sessionId: null, title: 'test tab',
@@ -482,6 +703,31 @@ const unbound: GuardSnapshot['active'][number] = {
   ignored: false, managedByProjectRelay: false, hasHandoff: false, chainCount: 0, compacted: false,
   binding: 'observed', brakeUnavailable: true, canBind: true
 }
+
+test('cards distinguish verified model, launch expectation, general work and persistent strict violations', async () => {
+  const runtime = { rule: 'strict' as const, expectedModel: 'gpt-6.3-astra', expectedEffort: 'xhigh' as const,
+    modelMismatch: false, effortMismatch: false, redline: false, switched: false, elapsedMs: 3605000, cachePct: 87 }
+  const item = { ...unbound, binding: 'host' as const, userTurns: 1, rounds: 2, contextTokens: 4500,
+    roundStatus: 'below_minimum' as const, runtime }
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => makeSnapshot({ active: [item] })
+  } }) })
+  assert.ok(view.find({ text: '严格 · 模型未核实 · 档位未知' }))
+  assert.ok(view.find({ text: '启动要求 · gpt-6.3-astra · xhigh' }))
+  assert.ok(view.find({ text: '累计 1 时 0 分 · 缓存 87%' }))
+  await view.post('guard.updated', makeSnapshot({ active: [{ ...item, runtime: {
+    ...runtime, model: 'small', effort: 'medium', redline: true, switched: true, modelMismatch: true, effortMismatch: true
+  } }] }))
+  assert.ok(view.find({ text: '严格规则告警' }))
+  assert.ok(view.find({ text: '曾切换模型 · 曾偏离启动模型 · 曾偏离 xhigh' }))
+  await view.post('guard.updated', makeSnapshot({ active: [{ ...item, roundStatus: 'general', runtime: {
+    ...runtime, rule: 'general', model: 'small', effort: 'medium', expectedModel: undefined, expectedEffort: undefined
+  } }] }))
+  assert.ok(view.find({ text: '通用 · small · medium' }))
+  for (const text of ['距合格线还差', '用户差', '助手差', '严格规则告警']) assert.ok(!JSON.stringify(view.tree()).includes(text))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
 
 test('monitor-only cards explain disabled controls and escalate 155K and 83 rounds without a green badge', async () => {
   const settings = { ...DEFAULT_SETTINGS, warningTokensK: 180 }

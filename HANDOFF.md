@@ -2,22 +2,22 @@
 
 ## 当前进度
 
-基于 0.6.0（`03ac4b4`）完成 0.7.0 的 CLI 本轮核验、分级水位提醒、持久跟进和原窗口定位。已从本地发行包的干净解压目录安装到 Windows Orca 1.4.328。`local.codex-relay-guard` 运行正常，沿用 8 项权限和 10 项设置。接力阶段已清空。
+基于 0.7.0（`a46330b`）完成 0.8.0 的开发、离线验收、打包和本机升级。Windows Orca 1.4.328 已从发行包的干净解压目录安装并运行 `local.codex-relay-guard`。保留原有 8 项权限，设置增加至 11 项。已清空 `relay.config.json` 的阶段，保留 5 项检查。
 
 ## 已改文件
 
-- `src/cli.ts`、`src/monitor.ts`、`src/protocol.ts`、`src/worker.ts` 增加本轮事件与定位后人工核验。检查完整线程 ID、本机终端实例、任务、日志身份、同目录冲突及当前工作区。旧任务事件不阻塞新一轮，列表不完整时暂停投递，暂时缺席的窗口保留待处理交接。跟进按会话保存，清除只影响本次记录，达标或达到硬上限后移出。
-- `src/chat.ts`、`src/desktop.ts` 仅在用户点击定位时核对原 Chat。通过本地索引、当前工作区、原回合和唯一标签父项复核，拒绝歧义、禁用项、过期卡片与回合变化。宿主没有直接选择 Chat 的接口，使用本机 Orca 无截图后台操作，不能确认时只尝试打开工作区。
-- `src/panel.tsx`、`src/mobile-view.ts` 统一水位判断与只读提示，桌面分开显示待跟进和近期状态。人工绑定要求两分钟内输入原终端的完整 UUID。启用守护且已到警戒线时，成功核验可能立即触发刹车。
-- `src/worker.test.ts`、`src/panel.test.tsx`、`src/panel.check.ts` 增加匿名回归测试和面板场景。`README.md`、`package.json`、`orca-plugin.json` 更新版本及使用说明。`relay.config.json` 已恢复空 stages，和基线一致。
+- `src/runtime.ts`、`src/rollout.ts`、`src/scanner.ts`、`src/protocol.ts` 和 `src/mobile-view.ts` 区分启动请求与运行证据，分开统计严格模型与通用模型，显示模型变更、累计用时和按输入量加权的缓存命中率。
+- `src/launch.ts`、`src/cli.ts`、`src/desktop.ts`、`src/monitor.ts`、`src/worker.ts` 和 `src/polling.ts` 处理启动与接力的模型和档位选择、分级保护、只读审计、空闲降频和事件唤醒。GPT-6.3 系列及配置的严格别名固定使用 `xhigh`，通用模型默认档位为 `auto`。
+- `src/panel.tsx` 增加快捷预设、多窗风险筛选、紧凑列表和 CLI 后台请求风险提示。`src/panel.check.ts` 和相关单元测试覆盖这些行为。新增的 launch、polling、runtime 模块和各自的测试均已纳入发行包。
+- `README.md`、`package.json` 和 `orca-plugin.json` 更新到 0.8.0。`relay.config.json` 与本交接文件记录阶段收尾。
 
 ## 验证结果
 
-- 源码与独立 ZIP 解压目录均通过本地 TypeScript 5.9.3 `tsc --noEmit` 和 `orca plugin validate / inspect / test / check`。独立目录先执行 `orca plugin types`。各 247/247 测试、16 个面板场景，0 问题、0 警告。源码目录检查哈希时曾遇到测试报告正在写入，待报告写完单独执行 inspect 通过。验证记录在 `.orca/guard070-source-*` 与 `.orca/guard070-verify-*`。
-- `.orca/releases/codex-relay-guard-0.7.0.zip` 共 24 个白名单文件，187293 字节，SHA-256 为 `29CAB5CAD1F3C6C4DBFE4A9EC9C2E79B3425E5B73E97C67A6562854142AF40AB`。文件内容与源码和两份解压副本逐一核对。无开发缓存、交接文件、运行记录或生成类型。清单相对上版仅更改版本和描述。
-- `orca plugin list` 显示 0.7.0 为 running，非开发加载，Worker 重启 0 次。安装来源内容哈希与干净目录 inspect 一致，为 `62cc5ca4f0b90408ad770c51e7580d5d6d548372a38b0b065d8c5d9a27d72fd6`。三份本机手机摘要均有自有文件标记、更新时间在一分钟内，无扫描不完整提示。
-- 已通过 Git 空白检查。未操作实体手机、向真实代理发送测试消息或实点原 Chat。桌面可见时 Orca 拒绝场景截图，未改变用户窗口状态。模拟验证不代表真实界面选中结果。
+- 源码与独立解压副本各自生成 Orca 类型，均通过 TypeScript 的 `--noEmit --noUnusedLocals --noUnusedParameters` 以及 Orca 的 validate、inspect、test、check。两套测试各通过 306/306，无取消或跳过。各 21 个面板场景，均无问题或警告。
+- 本机 `.orca/releases/codex-relay-guard-0.8.0.zip` 共 30 个文件，219136 字节，SHA-256 为 `07abdd54d8a9ddaa52ad829efe0479a0ef56a8da80461d5b79dc770b033a8f22`。源码、ZIP、干净安装副本和独立验证副本逐文件一致。发行包、校验文件和开发报告保留在本机。
+- `orca plugin list` 确认 0.8.0 为 `running`，非开发加载，无需重新授权，Worker 重启 0 次，`guard-summary` 状态栏有内容。安装内容哈希与干净目录的 inspect 结果一致，为 `135dda67186dcd00db29f49a0b711d0ab3e104f33a08fce83aaf3796be614744`。
+- 未对真实代理试发消息或操作实体手机。Orca 窗口可见时宿主拒绝场景截图，未进行像素核对。站点静默回退且没有写入本地会话日志的请求，插件无法发现、统计或恢复。
 
 ## 下一步清单
 
-本阶段无待开发项，无需开新窗口或重复启动接力。日常使用中，定位 Chat 后按标题和会话标识核对原标签。只有实际需要时才回到原会话。不要为验证接力而重复投递。
+本次发布没有待接力的开发阶段。复验时可按 `README.md` 的开发与复验说明运行检查，并用同名 `.zip.sha256` 文件核对本机发行包。
