@@ -744,6 +744,130 @@ test('mobile report is opt-in by registered folder, throttled and isolated from 
   await f.worker.deactivate()
 })
 
+test('phone shortcuts upgrade Status v1 in place and clear all owned data when disabled', async () => {
+  const f = await reportFixture()
+  const header = '# Codex Relay Guard\n\n<!-- codex-relay-guard:mobile-v1 -->\n'
+  writeFileSync(f.file, header + 'old snapshot')
+  const pages = ['Status.md', 'Alerts.md', 'Relays.md'].map(name => join(f.path, name))
+  const read = () => pages.map(path => readFileSync(path, 'utf8'))
+  f.agent.state = 'blocked'
+  assert.equal((await f.engine.refresh()).mobile, 'ready')
+  const [status, alerts, relays] = read()
+  assert.ok(status.startsWith(header) && !status.includes('old snapshot'))
+  assert.ok(status.includes('Alerts.md') && status.includes('Relays.md'))
+  assert.ok(alerts.includes('待确认') && alerts.includes('助手 20'))
+  assert.ok(relays.includes('暂无接力记录') && !relays.includes('助手 20'))
+  assert.equal(new Set(read().map(s => s.match(/桌面更新 .+/)?.[0])).size, 1)
+  f.tick(5_000)
+  f.agent.state = 'working'
+  await f.engine.refresh()
+  assert.deepEqual(read(), [status, alerts, relays])
+  f.tick(5_000)
+  await f.engine.refresh()
+  assert.ok(!read()[1].includes('待确认'))
+  assert.equal(read()[2], relays)
+  await f.engine.setSetting('mobileReport', false)
+  for (const page of read()) assert.ok(page.includes('已关闭') && !page.includes('助手 20'))
+  await f.engine.setSetting('mobileReport', true)
+  assert.ok(read().every(p => !p.includes('已关闭')))
+  assert.equal(f.host.callsOf('terminal.sendText').length + f.host.callsOf('agent.launch').length, 0)
+  await f.worker.deactivate()
+})
+
+test('a conflicting shortcut never takes down Status, another view, or off-mode redaction', async () => {
+  const f = await reportFixture()
+  const alerts = join(f.path, 'Alerts.md')
+  const relays = join(f.path, 'Relays.md')
+  const foreign = '# Codex Relay Guard\n\n<!-- codex-relay-guard:mobile-v1 -->\nwrong view'
+  writeFileSync(alerts, foreign)
+  const snap = await f.engine.refresh()
+  assert.equal(snap.mobile, 'partial')
+  assert.equal(snap.lastError, null)
+  assert.ok(f.text().includes('助手 20') && existsSync(relays))
+  assert.equal(readFileSync(alerts, 'utf8'), foreign)
+  rmSync(alerts)
+  f.tick(15_000)
+  f.agent.state = 'waiting'
+  assert.equal((await f.engine.refresh()).mobile, 'partial')
+  assert.ok(f.text().includes('等待输入') && !existsSync(alerts))
+  f.tick(15_000)
+  assert.equal((await f.engine.refresh()).mobile, 'ready')
+  assert.ok(readFileSync(alerts, 'utf8').includes('桌面更新'))
+  writeFileSync(relays, 'unrelated')
+  await f.engine.setSetting('mobileReport', false)
+  assert.ok(f.text().includes('已关闭') && readFileSync(alerts, 'utf8').includes('已关闭'))
+  assert.equal(readFileSync(relays, 'utf8'), 'unrelated')
+  assert.equal(readdirSync(f.path).some(n => n.endsWith('.tmp')), false)
+  await f.worker.deactivate()
+})
+
+test('an unregistered folder, disabled first scan or foreign Status creates no shortcuts', async () => {
+  const f = await reportFixture()
+  const snap = f.engine.buildSnapshot()
+  const before = readdirSync(f.path)
+  assert.equal(await f.mobile.sync(snap, [], [], false), 'missing')
+  assert.equal(await f.mobile.sync({ ...snap, settings: { ...snap.settings, mobileReport: false } },
+    [], [f.path], false), 'off')
+  assert.deepEqual(readdirSync(f.path), before)
+  writeFileSync(f.file, 'foreign')
+  assert.equal(await f.mobile.sync(snap, [], [f.path], false), 'error')
+  assert.equal(existsSync(join(f.path, 'Alerts.md')), false)
+  assert.equal(existsSync(join(f.path, 'Relays.md')), false)
+  await f.worker.deactivate()
+})
+
+test('turning off redacts both shortcuts even when Status was replaced by an unrelated file', async () => {
+  const f = await reportFixture()
+  await f.engine.refresh()
+  writeFileSync(f.file, 'foreign')
+  const off = await f.engine.setSetting('mobileReport', false)
+  assert.equal(off.mobile, 'error')
+  assert.equal(f.text(), 'foreign')
+  for (const name of ['Alerts.md', 'Relays.md']) {
+    const body = readFileSync(join(f.path, name), 'utf8')
+    assert.ok(body.includes('已关闭') && !body.includes('demo'))
+  }
+  await f.worker.deactivate()
+})
+
+test('all phone pages flag partial scans and recover on the very next complete scan', async () => {
+  const f = await reportFixture()
+  const snap = await f.engine.refresh()
+  const read = () => ['Status.md', 'Alerts.md', 'Relays.md'].map(n => readFileSync(join(f.path, n), 'utf8'))
+  const sync = (ms: number, partial: boolean) => f.mobile.sync({ ...snap, updatedAt: snap.updatedAt + ms },
+    snap.active, [f.path], partial)
+  await sync(1_000, true)
+  assert.ok(read().every(s => s.includes('扫描不完整')))
+  await sync(2_000, false)
+  assert.ok(read().every(s => !s.includes('扫描不完整')))
+  const before = read()
+  await sync(61_999, false)
+  assert.deepEqual(read(), before)
+  await sync(62_000, false)
+  assert.ok(read().every((s, i) => s !== before[i]))
+  await f.worker.deactivate()
+})
+
+test('phone keeps ended interruptions in the focus view until expiry or a resumed session', async () => {
+  const f = await reportFixture()
+  const snapshot = await f.engine.refresh()
+  const read = () => readFileSync(join(f.path, 'Alerts.md'), 'utf8')
+  const live = { ...snapshot.active[0], contextTokens: 20_000 }
+  const ended = { ...live, agentState: 'done' as const, health: 'interrupted' as const, lastEventAt: snapshot.updatedAt }
+  const sync = (ms: number, cards: typeof live[]) => f.mobile.sync({ ...snapshot, updatedAt: snapshot.updatedAt + ms },
+    cards, [f.path], false)
+  await sync(10_000, [ended])
+  assert.ok(read().includes('异常待核对'))
+  await sync(20_000, [live])
+  assert.ok(!read().includes('异常待核对'))
+  await sync(30_000, [ended])
+  await sync(589_000, [])
+  assert.ok(read().includes('异常待核对'))
+  await sync(600_000, [])
+  assert.ok(!read().includes('异常待核对'))
+  await f.worker.deactivate()
+})
+
 test('healthy completion remains on phone after tab disappears then expires, without desktop review', async () => {
   const f = await reportFixture()
   f.agent.state = 'done'

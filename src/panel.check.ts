@@ -402,6 +402,11 @@ export default defineCheck({
       })
     }
   },
+  mobile_partial: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({ ...emptySnapshot, mobile: 'partial' })
+    }
+  },
   unconfirmed_relay: {
     persisted: { plugin: { recentOpen: true, logsOpen: true } },
     requests: {

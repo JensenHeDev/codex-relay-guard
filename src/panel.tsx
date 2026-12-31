@@ -801,7 +801,12 @@ export default function Panel() {
         </Row>
         <Switch label="手机端窗口摘要" checked={settings.mobileReport}
           onChange={v => void changeOption('mobileReport', v)} />
-        {snapshot?.mobile === 'ready' ? <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text> :
+        {snapshot?.mobile === 'ready' ? (
+          <Box gap="xs">
+            <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text>
+            <Text size="xs" muted>提醒 Alerts.md · 接力 Relays.md</Text>
+          </Box>
+        ) : snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">Status.md 可用，请检查提醒或接力文件</Text> :
           snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">手机摘要更新失败，请核对目录和文件</Text> :
           snapshot?.mobile === 'missing' ? <Text size="xs" muted>手机摘要 · 尚未添加专用文件夹</Text> : null}
         <Text size="xs" muted>合格线 · 用户 ≥2 轮，助手 15–100 轮</Text>

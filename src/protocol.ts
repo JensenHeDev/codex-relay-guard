@@ -99,7 +99,7 @@ export function windowReview(s: MonitoredSession) {
     if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(`助手差 ${PIRTEN_LIMITS.minRounds - s.rounds} 轮`)
   }
   const urgent = !!(hard || s.compacted || s.missingTools || (high && s.agentState !== 'done'))
-  return { issues, urgent, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+  return { issues, urgent, hard, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
 }
 
 export interface LaunchReceipt {
@@ -201,7 +201,7 @@ export function recentCompliance(samples: readonly ComplianceSample[], since = 0
 }
 
 export interface GuardSnapshot {
-  mobile?: 'off' | 'missing' | 'ready' | 'error'
+  mobile?: 'off' | 'missing' | 'ready' | 'partial' | 'error'
   metrics?: LocalMetrics
   settings: GuardSettings
   active: MonitoredSession[]

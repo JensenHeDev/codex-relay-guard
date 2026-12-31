@@ -99,6 +99,10 @@ test('exposes the phone report location, launch mode and sync errors in the pane
   await view.toggle({ label: '手机端窗口摘要' })
   assert.deepEqual(changes, [{ key: 'launchSurface', value: 'terminal' }, { key: 'mobileReport', value: false }])
   assert.ok(view.find({ text: '手机摘要 · Codex Relay Guard / Status.md' }))
+  assert.ok(view.find({ text: '提醒 Alerts.md · 接力 Relays.md' }))
+  await view.post('guard.updated', makeSnapshot({ mobile: 'partial' }))
+  assert.ok(view.find({ text: 'Status.md 可用，请检查提醒或接力文件' }))
+  assert.equal(view.find({ text: '提醒 Alerts.md · 接力 Relays.md' }), null)
   await view.post('guard.updated', makeSnapshot({ mobile: 'error',
     settings: { ...DEFAULT_SETTINGS, launchSurface: 'terminal' } }))
   assert.ok(view.find({ text: '新窗口用 CLI' }))
