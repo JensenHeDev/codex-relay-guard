@@ -23,7 +23,7 @@ export interface RolloutCacheEntry extends RolloutFileEntry {
 
 type Cache = Map<string, RolloutCacheEntry>
 type SavedEntry = Omit<RolloutCacheEntry, 'meter' | 'cursor'> & {
-  schema: 6
+  schema: 8
   data: RolloutMeter
   state: Omit<RolloutCursor['counting'], 'userSources' | 'pending'>
   pending: [string, number][]
@@ -73,8 +73,11 @@ function primaryFailure(m: RolloutMeter, assessment: ReturnType<typeof assessRun
   if (m.turnFailure || m.failed) return 'error'
   if (m.interrupted) return 'interrupted'
   if (m.abnormal) return 'priorAbnormal'
-  if (m.userTurns < PIRTEN_LIMITS.minUsers) return 'fewUsers'
+  if (!m.toolCalls) return 'noTools'
+  if (m.userRoles < PIRTEN_LIMITS.minUsers) return 'fewUsers'
   if (m.rounds < PIRTEN_LIMITS.minRounds) return 'fewRounds'
+  if (!m.programTools) return 'unknownTool'
+  if (m.rounds === PIRTEN_LIMITS.minRounds) return 'boundary'
   return null
 }
 
@@ -291,9 +294,9 @@ export class RolloutIndex {
   restore(records: unknown): void {
     if (!Array.isArray(records)) return
     for (const row of records.slice(0, 2 * HISTORY_LIMIT) as SavedEntry[]) {
-      // v6 tracks audit-only prompts and the last verified model/effort pair.
+      // v8 scopes paired tool evidence to a single grant or launch.
       // Older caches must be reparsed before use.
-      if (row?.schema !== 6 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
+      if (row?.schema !== 8 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
           !Number.isFinite(row.ctimeMs) || !(row.data?.meta?.id || row.data?.meta?.sessionId) ||
           !row.state?.closed || !Number.isSafeInteger(row.offset) || row.offset <= 0 || row.offset !== row.size) continue
       const facts = row.data.runtime
@@ -474,7 +477,8 @@ export class RolloutIndex {
     if (!fresh || !sameFile(fresh, target) || !await unchanged(fresh)) return false
     const evidence = ({ meter: m, cursor: { counting: c } }: RolloutCacheEntry) => [
       m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId, m.meta?.timestamp,
-      c.launchId, c.readOnlyAudit, c.taskAt, c.completedAt, m.userTurns, m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
+      c.launchId, c.readOnlyAudit, c.taskAt, c.completedAt, m.userTurns, m.userRoles, m.instructionRoles, m.programTools, m.runtime?.pirten, c.completedTask, c.grantTask, c.grantMarker, c.unauthorizedInput, c.grantTurn, c.launchTurn, c.launchTask, c.guardTask, c.guardMarker, c.closedTask, c.work,
+      m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
       m.ended, m.compacted, m.failed, m.turnFailure, m.interrupted, m.abnormal,
       m.runtime?.model, m.runtime?.effort, m.runtime?.previousSelection, m.runtime?.models, m.runtime?.overflow,
       m.runtime?.nonXhigh, m.runtime?.effortChanged, m.runtime?.lastEffort, m.runtime?.turnId,
@@ -580,7 +584,7 @@ export class RolloutIndex {
     if (signature === this.saved) return
     const rows = this.history.map((r) => {
       const { userSources: _, pending, ...state } = r.cursor.counting
-      return { schema: 6 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
+      return { schema: 8 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
         ctimeMs: r.ctimeMs, offset: r.offset, head: r.head, tail: r.tail, data: r.meter, state, pending: [...pending.entries()] }
     })
     await write(rows)

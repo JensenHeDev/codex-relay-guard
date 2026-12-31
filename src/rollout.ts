@@ -23,6 +23,9 @@ export interface RolloutMeter {
   rounds: number
   userTurns: number
   brakeTurns: number
+  userRoles: number
+  instructionRoles: number
+  programTools: number
   context: number
   meta: RolloutMeta | null
   toolCalls: number
@@ -100,6 +103,15 @@ export interface RolloutCursor extends RolloutMeter {
     pending: Map<string, number>
     userSources: Set<'task' | 'item' | 'event'>
     lastTaskId?: string
+    completedTask?: string
+    grantMarker?: string
+    grantTask?: string
+    unauthorizedInput?: boolean
+    grantTurn?: number
+    launchTurn?: number
+    launchTask?: string
+    // Only derived facts from matching calls made after the current grant.
+    work?: { pending: Record<string, 'edit' | 'check' | 'read'>; paired: number; changed: boolean; verified?: boolean }
     taskAt?: number
     completedAt?: number
     launchId?: string
@@ -133,7 +145,7 @@ export function createEmptyMeter(): RolloutCursor {
   return {
     rounds: 0,
     userTurns: 0,
-    brakeTurns: 0,
+    brakeTurns: 0, userRoles: 0, instructionRoles: 0, programTools: 0,
     counting: { pending: new Map(), userSources: new Set(), usageSeen: false, replyOpen: false, closed: false },
     context: 0,
     meta: null,
@@ -146,6 +158,80 @@ export function createEmptyMeter(): RolloutCursor {
     abnormal: false, unmatchedTools: 0,
     input: 0, cached: 0, output: 0, responseMs: 0,
     turnFailure: null
+  }
+}
+
+function firstText(content: unknown): string {
+  const value = Array.isArray(content) ? content[0] : content
+  return (typeof value === 'string' ? value : typeof value?.text === 'string' ? value.text : '').trimStart()
+}
+
+function brakeInput(text: string) {
+  return /^【Codex Relay Guard (?:自动|手动|终极)刹车｜[^\r\n]+】/.test(text) ||
+    /^(?:接近本窗口交接预算|用户要求暂停接力)。请立即收尾，完成当前验证/.test(text)
+}
+
+// Inspect only the tool identifier or the orchestration wrapper's invocation.
+// No tool arguments, user content or result bodies are retained.
+function programmingCall(payload: Record<string, unknown>) {
+  const name = String(payload.name ?? '')
+  if (/^(?:(?:functions\.)?(?:apply_patch|exec_command|shell_command|shell|read_file|grep_files|list_dir|write_stdin)|(?:mcp__)?agy_fast(?:__|\.)(?:read_slices|quick_outline|apply_edits|batch_search|run_checks))$/.test(name)) return true
+  if (!/^(?:functions\.)?exec$/.test(name)) return false
+  const body = payload.input ?? payload.arguments
+  return typeof body === 'string' && /\btools\.(?:exec_command|apply_patch|write_stdin|mcp__agy_fast__(?:read_slices|quick_outline|apply_edits|batch_search|run_checks))\s*\(/.test(body)
+}
+
+function workKind(payload: Record<string, unknown>): 'edit' | 'check' | 'read' {
+  const name = String(payload.name ?? '')
+  const raw = String(payload.input ?? payload.arguments ?? '').slice(0, 32768)
+  const wrapper = /^(?:functions\.)?exec$/.test(name)
+  if (/^(?:mcp__)?agy_fast(?:__|\.)run_checks$/.test(name) ||
+      (wrapper && /\btools\.mcp__agy_fast__run_checks\s*\(/.test(raw))) return 'check'
+  if (/^(?:functions\.)?(?:shell_command|shell|exec_command)$/.test(name) ||
+      (wrapper && /\btools\.exec_command\s*\(/.test(raw))) {
+    // A quoted example in a search, a file write or a shell echo is not a test.
+    const command = /["']?\b(?:cmd|command)["']?\s*:\s*["'\x60]([^"'\x60]+)/.exec(raw)?.[1] ?? raw
+    const executable = command.trim().replace(/^(?:[a-z]:)?(?:[^\s"';&|]+[\\/])/i, '')
+    if (!/[;&|\r\n]/.test(executable) &&
+        (/^(?:vitest|jest|pytest|tsc|eslint|ruff|mypy)\b/i.test(executable) ||
+         /^(?:npm|pnpm|yarn|bun|deno|cargo|go|dotnet|uv|gradle|mvn|make|python3?|node|npx|git|orca(?:\.exe)?)\s+(?:(?:run|plugin|-m|diff|[^\s]*tsc\.js)\s+)?(?:--)?(?:tests?|check|typecheck|lint|build|validate|pytest|unittest|noEmit|vitest|jest|tsc)\b/i.test(executable)))
+      return 'check'
+  }
+  if (!/HANDOFF\.md/i.test(raw) && (/(?:^|[._])(?:apply_patch|apply_edits)$/.test(name) ||
+      (wrapper && /\btools\.(?:apply_patch|mcp__agy_fast__apply_edits)\s*\(/.test(raw)))) return 'edit'
+  return 'read'
+}
+
+// Classify bounded result metadata in memory. Never persist commands or output.
+// An unfamiliar result cannot attest a successful check.
+function successfulResult(output: unknown) {
+  const text = typeof output === 'string' ? output.slice(0, 16384) : ''
+  if (!text || /(?:exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|\b[1-9]\d* (?:failed|errors?)\b|"isError"\s*:\s*true|^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]|"ok"\s*:\s*false)/im.test(text)) return false
+  if (/exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*0\b/i.test(text)) return true
+  if (typeof output !== 'string' || output.length > text.length) return false
+  const summary = /(?:Checks:\s*)?(\d+)\/(\d+) passed\b/i.exec(text)
+  if (summary) return +summary[1] > 0 && summary[1] === summary[2]
+  return /(?:^\s*[1-9]\d* passed\b|"success"\s*:\s*true|^Success\. Updated the following files|^Applied edits to [1-9])/im.test(text)
+}
+
+function recordWork(c: RolloutCursor['counting'], payload: Record<string, unknown>, key: string,
+  call: boolean, pending: number) {
+  if (!c.work || typeof payload.call_id !== 'string' || !payload.call_id) return
+  const kind = c.work.pending[key]
+  if (call && !pending && !programmingCall(payload)) return
+  if (!call && !kind) return
+  // A cursor can be cloned for a speculative incremental read.
+  const w = c.work = { ...c.work, pending: { ...c.work.pending } }
+  if (call && !pending) w.pending[key] = workKind(payload)
+  else {
+    delete w.pending[key]
+    if (call || pending !== 1) return
+    w.paired++
+    if (kind === 'check') w.verified = successfulResult(payload.output)
+    if (kind === 'edit') {
+      w.changed ||= successfulResult(payload.output)
+      w.verified = undefined
+    }
   }
 }
 
@@ -188,9 +274,26 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
       if (!c.firstInputSeen && meter.userTurns === 1) {
         c.launchId = /^【Codex Relay Guard 启动标记｜([\da-f-]{36})】\r?\n【[^\r\n]+(?:自动接力窗口|接力规范任务)｜Codex Relay Guard】\r?\n/.exec(text)?.[1]
         // This header can only restrict writing. It never grants delivery authority.
+        if (c.launchId) {
+          c.launchTurn = meter.userTurns
+          c.launchTask = c.lastTaskId
+          c.work = { pending: {}, paired: 0, changed: false }
+        }
         if (c.launchId && text.split(/\r?\n/, 3)[2] === AUDIT_HEADER) c.readOnlyAudit = true
       }
-      if (/^【Codex Relay Guard (?:自动|手动|终极)刹车｜[^\r\n]+】/.test(text.trimStart())) {
+      const grant = /^【Codex Relay Guard 本次授权｜([\da-f-]{36})】\r?\n/.exec(text)?.[1]
+      if (grant) {
+        if (!c.grantMarker) {
+          c.grantMarker = grant
+          c.grantTask = c.lastTaskId
+          c.grantTurn = meter.userTurns
+          c.unauthorizedInput = false
+          c.work = { pending: {}, paired: 0, changed: false }
+        } else if (c.grantMarker !== grant || c.grantTurn !== meter.userTurns) c.unauthorizedInput = true
+      } else if ((c.launchId || c.grantMarker) && c.firstInputSeen && !brakeInput(text.trimStart()) &&
+          !(c.launchTurn === meter.userTurns && text.startsWith('【Codex Relay Guard 启动标记｜' + c.launchId + '】')))
+        c.unauthorizedInput = true
+      if (brakeInput(text.trimStart())) {
         if (!c.brakeCounted) meter.brakeTurns++
         c.brakeCounted = true
         c.guardTask = c.lastTaskId
@@ -202,6 +305,8 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
         c.followupAt = c.taskAt
       }
     }
+    if (c.work && (typeof text !== 'string' || (Array.isArray(content) && content.slice(1).some(part =>
+        part?.type === 'input_image' || part?.text?.trim())))) c.unauthorizedInput = true
     c.firstInputSeen = true
   }
   c.userSources.add(source)
@@ -342,8 +447,10 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       const kind = String(itemType).replace(/_output$/, '')
       const key = kind + ':' + (typeof payload.call_id === 'string' ? payload.call_id : '')
       const pending = c.pending.get(key) ?? 0
+      recordWork(c, payload, key, call, pending)
       if (call) {
         meter.toolCalls++
+        if (programmingCall(payload)) meter.programTools++
         meter.unmatchedTools++
         c.pending.set(key, pending + 1)
       } else if (pending) {
@@ -361,8 +468,16 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
         (payload.status == null || payload.status === 'completed')
     }
     if (itemType === 'reasoning') c.closed = false
-    if (itemType === 'message' && payload.role === 'user' && isUserInput(payload.content)) {
-      observeUserTurn(meter, 'item', ts, payload.content)
+    if (itemType === 'message' && payload.role === 'user') {
+      const input = firstText(payload.content)
+      if (isUserInput(payload.content)) {
+        if (payload.content !== undefined && !brakeInput(input)) meter.userRoles++
+        observeUserTurn(meter, 'item', ts, payload.content)
+      } else if (!c.firstInputSeen && !meter.rounds && !meter.instructionRoles &&
+          /^# AGENTS\.md instructions\b/i.test(input) && /<INSTRUCTIONS>\s*\S[\s\S]*<\/INSTRUCTIONS>/i.test(input)) {
+        meter.instructionRoles++
+        meter.userRoles++
+      }
     } else if (result) {
       if (c.replyAt !== undefined) c.returnedAt = ts
       else startResponse(meter, ts)
@@ -408,6 +523,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       meter.counting.userSources.clear()
       meter.counting.closed = true
       meter.counting.completedAt = ts > 0 ? ts : undefined
+      meter.counting.completedTask = typeof payload.turn_id === 'string' ? payload.turn_id : undefined
       startResponse(meter, 0)
       meter.counting.replyOpen = false
       meter.counting.responseId = undefined

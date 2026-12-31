@@ -13,7 +13,7 @@ export interface ChatLink {
 
 export type ReadLinks = (ids: string[], includeSettled?: boolean) => ChatLink[]
 
-// Settled links are historical evidence only. Steer and binding lookups stay open-only.
+// Settled links can confirm a finished Chat or an explicit new turn. Steering still requires an open turn.
 const projection = (includeSettled: boolean) => `
   SELECT r.session_id AS chatId,
          json_extract(h.value, '$.handle.threadId') AS threadId,
@@ -77,46 +77,47 @@ export interface ChatReply {
 export const uuid = (id: unknown): id is string =>
   typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)
 
-function running(p: Place): boolean {
+function running(p: Place, state = 'working'): boolean {
   return p.kind === 'chat' && p.agent === 'codex' && p.hostId === 'local' &&
-    p.state === 'working' && p.mainAgentState === 'working' && !!p.paneKey &&
+    p.state === state && (p.mainAgentState === state || (state === 'done' && p.mainAgentState === undefined)) && !!p.paneKey &&
     !!p.worktreeId && uuid(p.orcaSessionId)
 }
 
 export async function resolveChat(
-  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, threadId: string
+  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, threadId: string, done = false
 ): Promise<ChatLink | null> {
   if (!uuid(threadId)) return null
   const list = await run(['agent', 'list', '--worktree', 'path:' + path])
   if (list.truncated !== false || !Array.isArray(list.agents)) return null
   const rows = list.agents.filter((a) => a.kind === 'chat' && a.agent === 'codex')
   if (!rows.length || rows.some((a) => !uuid(a.orcaSessionId))) return null
-  const matches = links(rows.map((a) => a.orcaSessionId!)).filter((l) => l.threadId === threadId)
+  const state = done ? 'done' : 'working'
+  const matches = links(rows.map((a) => a.orcaSessionId!), done).filter((l) => l.threadId === threadId)
   if (matches.length !== 1) return null
   const link = matches[0]
   const found = rows.filter((a) => a.orcaSessionId === link.chatId)
-  if (found.length !== 1 || !running(found[0]) || found[0].worktreeId !== link.worktreeId ||
+  if (found.length !== 1 || !running(found[0], state) || found[0].worktreeId !== link.worktreeId ||
       !Number.isSafeInteger(link.fence) || !Number.isSafeInteger(link.turnAt) || link.turnAt <= 0) return null
   const show = await run(['agent', 'show', 'orca_session_id:' + link.chatId])
   if (show.kind !== 'chat' || show.orcaSessionId !== link.chatId ||
       !Array.isArray(show.places) || show.places.length !== 1) return null
   const place = show.places[0]
-  return running(place) && place.orcaSessionId === link.chatId &&
+  return running(place, state) && place.orcaSessionId === link.chatId &&
     place.worktreeId === link.worktreeId && place.paneKey === found[0].paneKey ? link : null
 }
 
-export function currentLink(links: ReadLinks, expected: ChatLink): boolean {
-  const rows = links([expected.chatId])
+export function currentLink(links: ReadLinks, expected: ChatLink, done = false): boolean {
+  const rows = links([expected.chatId], done)
   return rows.length === 1 && rows[0].chatId === expected.chatId &&
     rows[0].threadId === expected.threadId && rows[0].worktreeId === expected.worktreeId &&
     rows[0].fence === expected.fence && rows[0].turnAt === expected.turnAt
 }
 
-export function acceptedSteer(reply: ChatReply, link: ChatLink): string | null {
+export function acceptedSteer(reply: ChatReply, link: ChatLink, settled = false): string | null {
   const receipt = reply.receipt
   // A fresh personal turn is not evidence that the running turn was steered.
   return reply.status === 'accepted' && receipt?.orcaSessionId === link.chatId &&
     (reply.orcaSessionId === undefined || reply.orcaSessionId === link.chatId) &&
     (reply.requestId === undefined || reply.requestId === receipt.requestId) &&
-    receipt.delivery === 'admitted_queued' && uuid(receipt.requestId) ? receipt.requestId : null
+    receipt.delivery === (settled ? 'admitted_submitted' : 'admitted_queued') && uuid(receipt.requestId) ? receipt.requestId : null
 }

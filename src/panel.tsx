@@ -33,11 +33,11 @@ import {
   type Tone
 } from 'orca'
 import { isStrictModel, modelName, runtimeIssues, runtimeLabel, runtimeUsage } from './runtime'
-import { LAUNCH_EFFORTS, TASK_PRESETS, launchEffort, type EffortChoice, type TaskPreset } from './launch'
+import { LAUNCH_EFFORTS, TASK_PRESETS, launchEffort, planHint, type EffortChoice, type TaskPreset } from './launch'
 import {
   DEFAULT_SETTINGS,
   CLI_BACKGROUND_NOTICE,
-  PIRTEN_LIMITS,
+  PIRTEN_LIMITS, roleEvidence, brakeCaution, windowLimits,
   FINAL_LIMITS,
   windowReview,
   windowRef,
@@ -77,10 +77,63 @@ const taskModelAtom = atom<string | null>(null)
 const taskEffortAtom = atom<EffortChoice | null>(null)
 const launchingAtom = atom<boolean>(false)
 
+const approvedPlan = atom(false)
+const grantForm = atom<{ identity: string; plan: string } | null>(null)
+
+async function chainAction(item: MonitoredSession, plan?: string) {
+  if (read(busyKeyAtom)) return
+  set(busyKeyAtom, item.key)
+  set(actionErrorAtom, null)
+  set(actionNoticeAtom, null)
+  try {
+    if (item.chain) {
+      applySnapshot(await plugin.request('guard.stopChain', { id: item.chain.id }))
+      set(actionNoticeAtom, { message: '已停止连续开窗，当前工具可自然返回。' })
+    } else if (plan && item.canAuthorize) {
+      applySnapshot(await plugin.request('guard.authorize', { ref: windowRef(item), plan }))
+      set(actionNoticeAtom, { message: '已向原 Chat 提交本次计划，将在授权范围内接力。' })
+      set(grantForm, null)
+    }
+  } catch (err) { set(actionErrorAtom, err instanceof Error ? err.message : String(err)) }
+  finally { set(busyKeyAtom, null) }
+}
+
+function chainControls(item: MonitoredSession, cfg: GuardSettings) {
+  const c = item.chain
+  const disabled = !!read(busyKeyAtom)
+  if (c) return <Stack gap="xs">
+    <Text size="xs" weight="medium">{`连续任务 · 阶段 ${c.step}/${c.total} · 已接力 ${c.count}/${c.max}`}</Text>
+    {c.issue ? <Text size="xs" tone="warning">{c.issue}</Text> :
+      <Row gap="xs" align="center" wrap>
+        <Text size="xs" muted>{`授权至 ${localTime(c.until)}`}</Text>
+        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>停止本链</Button>
+      </Row>}
+  </Stack>
+  if (!item.canAuthorize || item.detached) return null
+  const identity = windowIdentity(item)
+  const form = read(grantForm)
+  if (form?.identity !== identity) return <Button size="xs" variant="ghost" disabled={disabled}
+    onPress={() => set(grantForm, { identity, plan: '' })}>授权本窗连续接力</Button>
+  const hint = planHint(form.plan, cfg.maxRelaysPerChain)
+  return <Stack gap="xs">
+    <Textarea label="已确认的阶段清单" rows={3} maxLength={2000} disabled={disabled} value={form.plan}
+      placeholder="每行一个开发阶段，包含验收要求" onChange={plan => set(grantForm, { identity, plan })} />
+    <Text size="xs" muted>{hint || `发送到原 Chat，沿用当前模型。最多接力 ${cfg.maxRelaysPerChain} 次或 12 小时。计划临时存于本机，请勿填入敏感信息。`}</Text>
+    <Row gap="xs" wrap>
+      <Button size="xs" variant="ghost" disabled={disabled} onPress={() => set(grantForm, null)}>取消</Button>
+      <Button size="xs" variant="solid" tone="accent" disabled={disabled || !!hint}
+        onPress={() => void chainAction(item, form.plan)}>确认并在原窗执行</Button>
+    </Row>
+  </Stack>
+}
+
 function taskForm(settings: GuardSettings) {
   const preset = read(presetAtom)
   const template = TASK_PRESETS.find(p => p.value === preset)!
-  const taskPrompt = read(draftsAtom)[preset] ?? template.text
+  const draft = read(draftsAtom)[preset]
+  const taskPrompt = read(approvedPlan)
+    ? (draft?.startsWith(template.text) && preset === 'feature' ? draft.slice(template.text.length).trimStart() : draft ?? '')
+    : draft ?? template.text
   const model = read(taskModelAtom) ?? settings.defaultModel
   const strict = isStrictModel(model, settings.strictModelAliases)
   const effort = strict ? 'xhigh' : read(taskEffortAtom) ??
@@ -115,6 +168,9 @@ const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
 function applySnapshot(snap: GuardSnapshot): void {
   set(snapshotErrorAtom, null)
+  const grant = read(grantForm)
+  if (grant && ![...snap.active, ...snap.finished].some(s => s.canAuthorize && windowIdentity(s) === grant.identity))
+    set(grantForm, null)
   const form = read(bindingAtom)
   if (form && !snap.active.some(s => s.canBind && windowIdentity(s) === form.identity))
     set(bindingAtom, null)
@@ -125,10 +181,12 @@ function applySnapshot(snap: GuardSnapshot): void {
   if (!compact) resetFilters()
   set(snapshotAtom, snap)
   set(loadingAtom, false)
+  if (!snap.settings.enabled || !snap.settings.autoRelay) set(approvedPlan, false)
   const currentWs = read(selectedWorkspaceAtom)
   if (currentWs === null) {
     if (snap.workspaces.length) set(selectedWorkspaceAtom, snap.workspaces[0].id)
   } else if (currentWs && !snap.workspaces.some(w => w.id === currentWs)) {
+    set(approvedPlan, false)
     set(selectedWorkspaceAtom, '')
   }
 }
@@ -271,12 +329,17 @@ async function submitQuickTask(): Promise<void> {
     set(actionErrorAtom, '请先选择工作区并填写任务目标')
     return
   }
+  const continuous = read(approvedPlan) && preset !== 'audit'
+  if (continuous && (!snapshot.settings.enabled || !snapshot.settings.autoRelay ||
+      planHint(taskPrompt, snapshot.settings.maxRelaysPerChain))) return
+  set(approvedPlan, false)
   set(launchingAtom, true)
   set(actionErrorAtom, null)
   set(actionNoticeAtom, null)
   try {
     const res = await plugin.request('guard.launchTask', {
-      workspaceId, taskPrompt: taskPrompt.trim(), preset, model: model.trim(), effort
+      workspaceId, taskPrompt: taskPrompt.trim(), preset, model: model.trim(), effort,
+      ...(continuous ? { continuous: true } : {})
     })
     applySnapshot(res.snapshot)
     if (res.promptDelivered) {
@@ -373,9 +436,9 @@ function metricTone(pct: number): Tone {
 
 function shortfall(item: MonitoredSession): string {
   const missing = []
-  if (item.userTurns < PIRTEN_LIMITS.minUsers) missing.push(`用户 ${PIRTEN_LIMITS.minUsers - item.userTurns} 轮`)
+  if (roleEvidence(item) < 2) missing.push('用户角色证据不足')
   if (item.rounds < PIRTEN_LIMITS.minRounds) missing.push(`助手 ${PIRTEN_LIMITS.minRounds - item.rounds} 轮`)
-  return '距合格线还差' + missing.join(' · ')
+  return missing.join(' · ')
 }
 
 const reasonLabels: Record<ComplianceReason, string> = {
@@ -389,7 +452,10 @@ const reasonLabels: Record<ComplianceReason, string> = {
   interrupted: '中断结束',
   priorAbnormal: '此前曾中断或出错',
   fewBoth: '用户和助手轮数均不足',
-  fewUsers: `用户不足 ${PIRTEN_LIMITS.minUsers} 轮`,
+  fewUsers: '用户角色证据不足',
+  noTools: '无工具调用',
+  unknownTool: '编程工具待核对',
+  boundary: '15 轮临界',
   fewRounds: `助手不足 ${PIRTEN_LIMITS.minRounds} 轮`
 }
 
@@ -696,7 +762,7 @@ function renderSessionCard(
   busyKey: string | null,
   tag = windowTag(item)
 ) {
-  const { warningRounds, warningTokensK } = settings
+  const { warningRounds, warningTokensK } = windowLimits(item, settings)
   const meta = healthMeta(item.health)
   const known = item.roundStatus !== 'unknown'
   const runtime = item.runtime
@@ -809,11 +875,14 @@ function renderSessionCard(
       ) : below && item.binding !== 'previous' && !item.incomplete ? (
         <Stack gap="none">
           <Text size="xs" muted>{shortfall(item)}</Text>
-          {done ? <Text size="xs" tone="warning">请在原会话核对，勿关闭或撤回。</Text> : null}
+          {done ? <Text size="xs" tone="warning">请核对原会话，仅在有真实开发任务时继续。</Text> : null}
         </Stack>
       ) : null}
 
-      {item.brakeTurns && runtime?.rule !== 'general' ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
+      {known && item.userRoles !== undefined && runtime?.rule !== 'general' ?
+        <Text size="xs" muted>{`提交 ${Math.max(0,item.userTurns - (item.brakeTurns ?? 0))} · 用户角色 ${item.userRoles}（含指令 ${item.instructionRoles ?? 0}） · 编程工具 ${item.programTools ?? 0}`}</Text> : null}
+      {brakeCaution(item) ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
+      {chainControls(item, settings)}
       {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? '已核验接力终端与启动标记' : '已核验 Chat 回执与线程'}</Text> : null}
       {item.binding === 'manual' || item.binding === 'event' ? (
         <Text size="xs" muted>{item.binding === 'manual' ? '已人工核验本轮终端' : '已核验本轮终端事件'}</Text>
@@ -1097,7 +1166,8 @@ export default function Panel() {
             <Text size="xs">{`警戒线 · ${settings.warningRounds} 轮或 ${settings.warningTokensK}K · 每链最多 ${settings.maxRelaysPerChain} 次`}</Text>
             <Text size="xs" muted>接力优先沿用原模型和档位。严格模型固定 xhigh。</Text>
             <Text size="xs" muted>{settings.launchSurface === 'chat' ? '优先原生 Chat，手机可对话' : '新窗口用 CLI'}</Text>
-            <Text size="xs" muted>严格合格线 · 用户 ≥2 轮，助手 15–100 轮</Text>
+            <Text size="xs" muted>{`连续任务 · ${Math.min(65, settings.warningRounds)} 轮或 ${Math.min(150, settings.warningTokensK)}K 收尾，严格续窗至少 16 轮`}</Text>
+            <Text size="xs" muted>本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整</Text>
             <Text size="xs" muted>严格会话续发 · 85 轮或 225K 仅再提醒一次</Text>
             <Text size="xs" muted>通用模型无轮数限制。所有模型达到 250K 后停止投递。</Text>
             {snapshot?.mobile === 'ready' ? (
@@ -1126,11 +1196,14 @@ export default function Panel() {
               options={workspaceOptions}
               value={selectedWorkspace}
               disabled={workspaceOptions.length === 0 || launching}
-              onChange={(value) => set(selectedWorkspaceAtom, value)}
+              onChange={(value) => { set(approvedPlan, false); set(selectedWorkspaceAtom, value) }}
             />
             <Select label="任务预设" value={form.preset} disabled={launching}
               options={TASK_PRESETS.map(({ value, label }) => ({ value, label }))}
-              onChange={value => set(presetAtom, value as TaskPreset)} />
+              onChange={value => { set(approvedPlan, false); set(presetAtom, value as TaskPreset) }} />
+            {form.preset !== 'audit' ? <Switch label="已确认方案，本次连续执行" checked={read(approvedPlan)}
+              disabled={launching || !settings.enabled || !settings.autoRelay}
+              onChange={value => set(approvedPlan, value)} /> : null}
             <Textarea label="任务目标" placeholder="写下要完成的任务和验收要求"
               rows={4} maxLength={2000} value={form.taskPrompt} disabled={launching}
               onChange={value => update(draftsAtom, drafts => ({ ...drafts, [form.preset]: value }))} />
@@ -1149,7 +1222,7 @@ export default function Panel() {
             <Select label="推理档位" value={form.effort} disabled={launching || form.strict}
               options={[{ value: 'auto', label: '模型默认' }, ...LAUNCH_EFFORTS.map(value => ({ value, label: value }))]}
               onChange={value => set(taskEffortAtom, launchEffort(value) ?? 'auto')} />
-            <Text size="xs" muted>{form.strict
+            <Text size="xs" muted>{read(approvedPlan) ? planHint(form.taskPrompt, settings.maxRelaysPerChain) || `每行一个已确认阶段，直接执行。最多接力 ${settings.maxRelaysPerChain} 次或 12 小时，计划临时存于本机。` : form.strict
               ? '严格保护固定 xhigh。首轮先对齐方案与验收范围，等你确认后继续。'
               : '通用任务可直接推进。选「模型默认」时不传档位，请核对模型支持情况。'}</Text>
             <Row justify="end" gap="xs">
@@ -1166,10 +1239,10 @@ export default function Panel() {
                 variant="solid"
                 tone="accent"
                 icon="rocket"
-                disabled={launching || !selectedWorkspace || form.needsGoal || !modelName(form.model)}
+                disabled={launching || !selectedWorkspace || form.needsGoal || !modelName(form.model) || (read(approvedPlan) && (!settings.enabled || !settings.autoRelay || !!planHint(form.taskPrompt, settings.maxRelaysPerChain)))}
                 onPress={() => void submitQuickTask()}
               >
-                {launching ? '启动中...' : '启动 Codex'}
+                {launching ? '启动中...' : read(approvedPlan) ? '授权并启动' : '启动 Codex'}
               </Button>
             </Row>
           </Stack>

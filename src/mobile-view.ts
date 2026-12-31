@@ -63,12 +63,14 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
   const info = new Set([health[s.health], ...review.issues])
   if (s.agentState === 'working' && s.brakeUnavailable && !s.warned && s.health === 'normal') info.add('仅监控')
   if (intervention && !review.hard) info.add(level >= 2 ? '需人工收尾，请核对原窗口' : '请提前核对原窗口')
+  if (s.chain) info.add((s.chain.issue ? '连续任务暂停' : '连续任务') + ' · 阶段 ' + number(s.chain.step) + '/' + number(s.chain.total) + ' · 接力 ' + number(s.chain.count) + '/' + number(s.chain.max))
   if (s.warned) info.add('已刹车')
-  if (s.brakeTurns) info.add('含刹车输入 ' + number(s.brakeTurns))
+  if (s.brakeTurns && s.userTurns - s.brakeTurns < 2 && (s.userRoles ?? 0) < 2) info.add('含刹车输入 ' + number(s.brakeTurns))
   if (s.defense === 'unconfirmed') info.add('终极回执不明')
   if (s.defense === 'sent') info.add('终极刹车已发')
   if (s.defense === 'armed') info.add('刹车后续发')
   if (s.defense === 'alert') info.add('终极保护仅提醒')
+  if (s.userRoles !== undefined && s.runtime?.rule !== 'general') info.add('角色 ' + number(s.userRoles) + ' · 编程工具 ' + number(s.programTools ?? 0))
   const urgent = review.hard || s.defense === 'unconfirmed'
   const changes = runtimeIssues(s.runtime)
   const problem = changes.length > 0 || (intervention && level >= 2) || review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||

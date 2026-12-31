@@ -67,6 +67,8 @@ export interface MonitoredSession {
   // Local rollout identity is useful when a CLI pane has no host thread ID.
   // It is display-only until the terminal binding is independently verified.
   rolloutId?: string | null
+  canAuthorize?: boolean
+  chain?: { id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
   canBind?: boolean
   detached?: boolean
   brakeReason?: string
@@ -76,6 +78,9 @@ export interface MonitoredSession {
   health: HealthStatus
   healthReason: string | null
   userTurns: number
+  userRoles?: number
+  instructionRoles?: number
+  programTools?: number
   rounds: number
   toolCalls: number
   roundStatus: RoundStatus
@@ -104,6 +109,14 @@ export interface MonitoredSession {
 
 // Live reminders are deliberately independent of the rolling historical
 // denominator. Guard input is visible in raw counts, never proof of a reply.
+export function roleEvidence(s: Pick<MonitoredSession, 'userTurns' | 'userRoles' | 'brakeTurns'>) {
+  return s.userRoles ?? Math.max(0, s.userTurns - (s.brakeTurns ?? 0))
+}
+
+export function brakeCaution(s: MonitoredSession) {
+  return s.runtime?.rule !== 'general' && !!s.brakeTurns && s.userTurns - s.brakeTurns < 2 && roleEvidence(s) < 2
+}
+
 export function windowReview(s: MonitoredSession) {
   const issues: string[] = []
   const unknown = s.roundStatus === 'unknown' || s.binding === 'previous' || s.incomplete
@@ -120,19 +133,27 @@ export function windowReview(s: MonitoredSession) {
   else if (s.priorAbnormal) issues.push('曾中断或报错')
   if (unknown) issues.push(s.incomplete ? '日志不完整' : s.binding === 'previous' ? '等待本轮日志' : '尚未匹配')
   else if (guarded) {
-    if (s.userTurns < PIRTEN_LIMITS.minUsers) issues.push(`用户差 ${PIRTEN_LIMITS.minUsers - s.userTurns} 轮`)
-    else if (s.brakeTurns && s.userTurns - s.brakeTurns < PIRTEN_LIMITS.minUsers) issues.push('含刹车，需核对用户轮')
+    if (roleEvidence(s) < PIRTEN_LIMITS.minUsers) issues.push(brakeCaution(s) ? '含刹车，需核对用户轮' : '用户角色证据不足')
+    if (s.agentState === 'done' && s.programTools === 0) issues.push(s.toolCalls ? '编程工具待核对' : '无工具调用')
+    if (s.rounds === PIRTEN_LIMITS.minRounds) issues.push('15 轮临界，历史待核对')
     if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(`助手差 ${PIRTEN_LIMITS.minRounds - s.rounds} 轮`)
   }
-  const urgent = !!(hard || s.runtime?.redline || (guarded && s.compacted) || s.missingTools || (high && s.agentState !== 'done'))
+  const urgent = !!(hard || s.runtime?.redline || (guarded && s.compacted) || s.missingTools || (guarded && s.agentState === 'done' && s.toolCalls === 0) || (high && s.agentState !== 'done'))
   return { issues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+}
+
+export function windowLimits(s: MonitoredSession, cfg: GuardSettings) {
+  return s.chain && !s.chain.issue ? {
+    warningRounds: Math.min(cfg.warningRounds, 65), warningTokensK: Math.min(cfg.warningTokensK, 150)
+  } : cfg
 }
 
 // Use raw counts for decisions. Rounding 179,999 up to 180K would
 // contradict the delivery threshold and the phone's percentages.
 export function waterline(s: MonitoredSession, cfg: GuardSettings, review = windowReview(s)) {
-  const rounds = Math.floor(s.rounds * 100 / Math.max(1, cfg.warningRounds))
-  const tokens = Math.floor(s.contextTokens * 100 / Math.max(1000, cfg.warningTokensK * 1000))
+  const limits = windowLimits(s, cfg)
+  const rounds = Math.floor(s.rounds * 100 / Math.max(1, limits.warningRounds))
+  const tokens = Math.floor(s.contextTokens * 100 / Math.max(1000, limits.warningTokensK * 1000))
   const peak = Math.max(rounds, tokens)
   const { hard, high, unknown } = review
   const current = !unknown && s.binding !== 'unknown' && s.agentState !== 'done'
@@ -232,7 +253,7 @@ export interface GuardSummary {
 }
 
 export type ComplianceReason = 'modelSwitch' | 'modelMismatch' | 'effortMismatch' | 'compacted' | 'missingTool' | 'overLimit' | 'error' |
-  'interrupted' | 'priorAbnormal' | 'fewUsers' | 'fewRounds' | 'fewBoth'
+  'interrupted' | 'priorAbnormal' | 'noTools' | 'unknownTool' | 'boundary' | 'fewUsers' | 'fewRounds' | 'fewBoth'
 
 export const RECENT_LIMIT = 20
 export const HISTORY_LIMIT = 50
@@ -262,7 +283,8 @@ export function recentCompliance(samples: readonly ComplianceSample[], since = 0
     if (since > 0 && startedAt === null) undated++
     else if (since > 0 && startedAt !== null && startedAt < since) before++
     else if (reason === null) passed++
-    else if (reason === 'error' || reason === 'interrupted' || reason === 'priorAbnormal') {
+    else if (reason === 'error' || reason === 'interrupted' || reason === 'priorAbnormal' ||
+      reason === 'fewUsers' || reason === 'unknownTool' || reason === 'boundary') {
       unknown++
       uncertain[reason] = (uncertain[reason] ?? 0) + 1
     } else {
@@ -297,7 +319,7 @@ export const DEFAULT_SETTINGS: GuardSettings = {
   warningRounds: 75,
   warningTokensK: 150,
   stallMinutes: 5,
-  maxRelaysPerChain: 6,
+  maxRelaysPerChain: 24,
   pollIntervalSec: 5,
   notifyOnEvents: true,
   strictModelAliases: '',
@@ -317,6 +339,8 @@ declare module 'orca' {
       input: { key: string; sessionId?: string | null; stateStartedAt?: number }
       output: { ok: boolean; message: string; snapshot: GuardSnapshot }
     }
+    'guard.authorize': { input: { ref: WindowRef; plan: string }; output: GuardSnapshot }
+    'guard.stopChain': { input: { id: string }; output: GuardSnapshot }
     'guard.prepareCli': {
       input: { key: string; stateStartedAt: number }
       output: { ticket: string }

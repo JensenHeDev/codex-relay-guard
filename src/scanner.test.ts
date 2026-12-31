@@ -27,9 +27,12 @@ const usage = (total: number, timestamp = now + 2000, input = 100, cached = 80, 
     last_token_usage: { total_tokens: input + output, input_tokens: input, cached_input_tokens: cached, output_tokens: output },
     total_token_usage: { total_tokens: total }
   } }, timestamp)
-const activity = (rounds = 15) => event('task_started') + usage(140) +
-  event('task_started') + Array.from({ length: rounds - 1 }, (_, i) => usage(280 + i * 140)).join('')
-const session = (id: string, rounds = 15) => line('session_meta', { id, cwd: '/demo', model: 'gpt-6.3' }) + activity(rounds)
+const task = () => event('task_started') + line('response_item', { type: 'message', role: 'user', content: 'Review the change' })
+const activity = (rounds = 16) => task() +
+  line('response_item', { type: 'function_call', name: 'exec_command', call_id: 'work' }) +
+  line('response_item', { type: 'function_call_output', call_id: 'work' }) + usage(140) +
+  task() + Array.from({ length: rounds - 1 }, (_, i) => usage(280 + i * 140)).join('')
+const session = (id: string, rounds = 16) => line('session_meta', { id, cwd: '/demo', model: 'gpt-6.3' }) + activity(rounds)
 
 test('weight cache by input, speed by timed output, ignoring duplicated snapshots and tool wait', () => {
   const m = createEmptyMeter()
@@ -154,7 +157,7 @@ test('history spans older dates, caps at 50, excludes live sessions and reuses p
   mkdirSync(archive, { recursive: true })
   for (let i = 0; i < 52; i++) {
     const file = join(archive, 'rollout-' + i + '.jsonl')
-    const rounds = i === 1 ? 101 : i === 2 ? 100 : i === 3 ? 14 : 15
+    const rounds = i === 1 ? 101 : i === 2 ? 100 : i === 3 ? 14 : 16
     const end = i === 4 ? event('turn_aborted') :
       (i === 5 ? event('context_compacted') : '') + event('task_complete')
     writeFileSync(file, session('history-' + i, rounds) + end)
@@ -201,13 +204,13 @@ test('recent outcomes separate uncertain endings without upgrading single-user o
   ]
   const stats = recentCompliance(reasons.map(reason => ({ reason, startedAt: null })))
   assert.deepEqual(stats, {
-    passed: 2, missed: 5, unknown: 4, before: 0, undated: 0, counted: 7, percent: 29,
-    failures: { fewUsers: 1, fewRounds: 1, overLimit: 1, compacted: 1, missingTool: 1 },
-    uncertain: { error: 2, priorAbnormal: 1, interrupted: 1 }
+    passed: 2, missed: 4, unknown: 5, before: 0, undated: 0, counted: 6, percent: 33,
+    failures: { fewRounds: 1, overLimit: 1, compacted: 1, missingTool: 1 },
+    uncertain: { fewUsers: 1, error: 2, priorAbnormal: 1, interrupted: 1 }
   })
   assert.equal(recentCompliance([]).percent, null)
   assert.equal(recentCompliance([{ reason: 'error', startedAt: now }]).percent, null)
-  assert.equal(recentCompliance([{ reason: 'fewUsers', startedAt: now }]).percent, 0)
+  assert.equal(recentCompliance([{ reason: 'fewUsers', startedAt: now }]).percent, null)
 })
 
 test('recent window uses event order, never backfills, and preserves the original 50 and performance', async () => {
@@ -216,7 +219,7 @@ test('recent window uses event order, never backfills, and preserves the origina
     const stamp = now - i * 60_000
     const head = line('session_meta', { id: 'private-' + i, model: 'gpt-6.3', timestamp: new Date(stamp - 500).toISOString() })
     const body = i < 3 || (i >= 20 && i < 32)
-      ? activity(i < 2 ? 10 : 15).replace(event('task_started'), '') : activity(i === 3 ? 14 : 15)
+      ? activity(i < 2 ? 10 : 16).replace(task(), '') : activity(i === 3 ? 14 : 16)
     const errorEnd = line('event_msg', { type: 'task_complete', error: { message: 'example' } })
     const end = i === 4 || (i >= 32 && i < 37) ? errorEnd :
       i === 5 ? event('turn_aborted') :
@@ -238,15 +241,15 @@ test('recent window uses event order, never backfills, and preserves the origina
   assert.equal(JSON.stringify(metrics).includes('private-'), false)
   const recent = recentCompliance(metrics.samples)
   assert.equal(recent.passed, 13)
-  assert.equal(recent.counted, 17)
-  assert.equal(recent.percent, 76)
-  assert.deepEqual(recent.failures, { fewBoth: 2, fewUsers: 1, fewRounds: 1 })
-  assert.deepEqual(recent.uncertain, { error: 1, interrupted: 1, priorAbnormal: 1 })
+  assert.equal(recent.counted, 16)
+  assert.equal(recent.percent, 81)
+  assert.deepEqual(recent.failures, { fewBoth: 2, fewRounds: 1 })
+  assert.deepEqual(recent.uncertain, { fewUsers: 1, error: 1, interrupted: 1, priorAbnormal: 1 })
   const cutoff = now - 6 * 60_000 - 500
   const calibrated = recentCompliance(metrics.samples, cutoff)
   assert.equal(calibrated.before, 13)
-  assert.equal(calibrated.counted, 4)
-  assert.equal(calibrated.unknown, 3)
+  assert.equal(calibrated.counted, 3)
+  assert.equal(calibrated.unknown, 4)
   assert.equal(calibrated.percent, 0)
   assert.deepEqual(recentCompliance(metrics.samples), recent)
   const restarted = new RolloutIndex()
@@ -300,7 +303,7 @@ test('only independent sessions with real work count, retaining short submission
   assert.equal(stats.total, 3)
   assert.equal(stats.passed, 1)
   // The one-turn short session counts once even though it misses both minima.
-  assert.deepEqual(stats.failures, { fewUsers: 1, error: 1 })
+  assert.deepEqual(stats.failures, { noTools: 1, error: 1 })
   let saved: unknown
   await index.persist(async rows => { saved = rows.map(({ schema: _, ...row }) => row) })
   const fresh = new RolloutIndex()
@@ -524,7 +527,7 @@ test('strict history and cross-provider performance have independent quotas, inc
     const path = join(dir, 'rollout-' + id + '.jsonl')
     const model = i < 50 ? 'general' : i === 50 ? undefined : i <= 52 ? 'local/alias' : 'gpt-6.3'
     const sample = activity().replace(/"cached_input_tokens":80/g, '"cached_input_tokens":' + (i < 50 ? 17 : 90))
-    writeFileSync(path, line('session_meta', { id, model, model_provider: i < 51 ? 'pirten' : 'other' }) +
+    writeFileSync(path, line('session_meta', { id, model, model_provider: i < 51 ? 'general-provider' : 'other' }) +
       sample + (i === 51 ? event('turn_aborted') : event('task_complete')))
     const stamp = new Date(now - i * 1000)
     utimesSync(path, stamp, stamp)

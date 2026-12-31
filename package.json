@@ -1,6 +1,6 @@
 {
   "name": "codex-relay-guard",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "license": "MIT",
   "description": "Multi-window Codex monitoring, model-aware guardrails and verified handoffs for Orca.",

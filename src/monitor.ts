@@ -1,5 +1,6 @@
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { uuid } from './chat'
+import { advance, boundInput, chainPrompt, checkWork, expired, handoffRules, handoffSnapshot, newChain, NIGHT, validChain, type Chain } from './chain'
 import { launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
 import { MobileReport } from './mobile'
 import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliBinding, type CliLaunch } from './cli'
@@ -58,7 +59,7 @@ const MAX_LOG_ENTRIES = 60
 const FINISHED_NOTICE_MS = 5 * 60_000
 const INTERRUPTED_CARD_MS = 10 * 60_000
 // Evaluate work *before* a brake so writing HANDOFF itself cannot qualify a short Q&A.
-const MIN_ROUNDS_FOR_AUTO_RELAY = 10
+const MIN_ROUNDS_FOR_AUTO_RELAY = NIGHT.min
 
 interface PersistedSessionState {
   key: string
@@ -83,6 +84,7 @@ interface PersistedSessionState {
   brakeError?: string
   chatId?: string
   requestId?: string
+  chainId?: string
   canRelay?: boolean
   generalRelay?: boolean
   handoffIssue?: string
@@ -143,6 +145,7 @@ type StoredRelay = RelayRecord & {
 }
 
 interface PersistedStore {
+  chains: Record<string, Chain>
   expectations: LaunchExpectations
   runtimeNotices: Record<string, string[]>
   chatLaunches: Record<string, ChatLaunch>
@@ -185,6 +188,7 @@ function stallClock(
 
 function emptyStore(): PersistedStore {
   return {
+    chains: {},
     expectations: {},
     runtimeNotices: {},
     chatLaunches: {},
@@ -251,7 +255,7 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
     warningRounds: clampInt(src.warningRounds, DEFAULT_SETTINGS.warningRounds, 10, 95),
     warningTokensK: clampInt(src.warningTokensK, DEFAULT_SETTINGS.warningTokensK, 40, 240),
     stallMinutes: clampInt(src.stallMinutes, DEFAULT_SETTINGS.stallMinutes, 2, 60),
-    maxRelaysPerChain: clampInt(src.maxRelaysPerChain, DEFAULT_SETTINGS.maxRelaysPerChain, 1, 20),
+    maxRelaysPerChain: clampInt(src.maxRelaysPerChain, DEFAULT_SETTINGS.maxRelaysPerChain, 1, 48),
     pollIntervalSec: clampInt(src.pollIntervalSec, DEFAULT_SETTINGS.pollIntervalSec, 3, 60),
     notifyOnEvents:
       typeof src.notifyOnEvents === 'boolean' ? src.notifyOnEvents : DEFAULT_SETTINGS.notifyOnEvents,
@@ -331,6 +335,7 @@ export class GuardEngine {
   private panelSignature = ''
   private statusSignature = ''
   private readonly reservations = new Set<string>()
+  private readonly authorizable = new Map<string, RolloutCacheEntry>()
   private readonly targets = new Map<string, RolloutCacheEntry>()
   private readonly cliEvents = new Map<string, { workspace: string; started: number; thread: string | null }>()
   private ticket?: { token: string; key: string; started: number; instance: string; path: string; expires: number }
@@ -438,7 +443,27 @@ export class GuardEngine {
               !uuid(id) || !modelName(e?.model) || (e.effort !== undefined && !runtimeEffort(e.effort)) ||
               ((e.thread !== undefined || e.identity !== undefined) &&
                 (!uuid(e.thread) || typeof e.identity !== 'string' || !e.identity))))) throw Error()
+        const chains = obj.chains ?? {}
+        if (typeof chains !== 'object' || Array.isArray(chains) ||
+            Object.entries(chains).some(([id, c]) => !validChain(id, c))) throw Error()
+        let recovered = false
+        const paths = new Set<string>(), markers = new Set<string>()
+        for (const c of Object.values(chains)) {
+          if (markers.has(c.marker)) throw Error()
+          markers.add(c.marker)
+          if (c.phase === 'running') {
+            if (paths.has(c.path)) throw Error()
+            paths.add(c.path)
+          }
+          if (c.phase === 'reserved') {
+            recovered = true
+            c.stages = c.stages.map((_, i) => String(i + 1))
+            c.phase = 'paused'
+            c.issue = '重启前投递结果不明，已暂停，勿重复启动'
+          }
+        }
         this.store = {
+          chains,
           expectations: obj.expectations ?? {},
           runtimeNotices: Object.fromEntries(Object.entries(obj.runtimeNotices ?? {}).filter(([k, codes]) =>
             k.startsWith('thread:') && Array.isArray(codes) && codes.every(v => typeof v === 'string'))),
@@ -447,7 +472,7 @@ export class GuardEngine {
           deliveries: obj.deliveries ?? {},
           sessions: obj.sessions,
           followUps: Object.fromEntries(Object.entries(obj.followUps ?? {}).filter(([id, entry]) =>
-            uuid(id) && entry?.card?.rolloutId === id && typeof entry.card.workspacePath === 'string' &&
+            uuid(id) && entry?.card?.userRoles !== undefined && entry.card.rolloutId === id && typeof entry.card.workspacePath === 'string' &&
             typeof entry.card.key === 'string' && needsFollowUp(entry.card))),
           ignoredKeys: Array.isArray(obj.ignoredKeys)
             ? obj.ignoredKeys.filter((x): x is string => typeof x === 'string')
@@ -455,6 +480,7 @@ export class GuardEngine {
           recent: Array.isArray(obj.recent) ? obj.recent.slice(0, MAX_RECENT_RECORDS) : [],
           logs: Array.isArray(obj.logs) ? (obj.logs as GuardLogEntry[]).slice(0, MAX_LOG_ENTRIES) : []
         }
+        if (recovered) await this.saveStore()
       }
       for (const rec of Object.values(this.store.sessions)) {
         if (rec.sessionId && (rec.warned || rec.brakePending || rec.brakeError)) {
@@ -684,6 +710,7 @@ export class GuardEngine {
 
   canPollSlowly(): boolean {
     if (this.lastError || this.activeSessions.length || this.reservations.size ||
+        Object.values(this.store.chains).some(c => c.phase === 'running' || c.phase === 'reserved') ||
         this.mobileStatus === 'error' || this.mobileStatus === 'partial') return false
     const now = this.now()
     if (this.finishedSessions.some(s => !s.detached && (s.health === 'interrupted' || s.incomplete) &&
@@ -730,6 +757,9 @@ export class GuardEngine {
     let partial = true
 
     try {
+      if (!settings.enabled || !settings.autoRelay) {
+        await Promise.all(Object.values(this.store.chains).map(c => this.finishChain(c, '已关闭自动守护或接力')))
+      }
       const wsResp = await this.orca.host.call('workspace.list', { includeStatus: true }).catch(() => null)
       const rawWorkspaces = Array.isArray(wsResp?.workspaces) ? wsResp.workspaces : []
       const localWorkspaces = rawWorkspaces.filter((w) => isLocalWorkspace(w.hostId, w.path))
@@ -819,7 +849,9 @@ export class GuardEngine {
       const rollouts = localWorkspaces.length
         ? await this.index.scan(this.getCodexHome(), this.daysBack, nowMs, watch) : []
       const cliRows = await this.index.cliRows(rollouts, cliPaths)
+      this.authorizable.clear()
       this.targets.clear()
+      const observedChains = new Set<string>()
       const claimedFiles = new Set<string>()
       const nextActive: MonitoredSession[] = []
       const nextFinished: MonitoredSession[] = []
@@ -1093,6 +1125,15 @@ export class GuardEngine {
             dirty = true
           }
           if (matched && exact && agent.state !== 'done') activeMeters.push(matched.meter)
+          const owned = rec.chainId ? this.store.chains[rec.chainId] : launchMarker ?
+            Object.values(this.store.chains).find(c => c.marker === launchMarker &&
+              (!!c.chat && rec!.chatLaunchMarker === launchMarker || !!c.terminal && c.terminal === rec!.terminalId)) : undefined
+          if (owned && !rec.chainId && exact) { rec.chainId = owned.id; dirty = true }
+          const chain = owned && !rec.relayed && (owned.parent ? owned.parent === matched?.meter.meta?.id :
+            owned.marker === launchMarker || (!!rec.terminalId && rec.terminalId === owned.terminal)) ? owned : undefined
+          const continuous = chain?.phase === 'running'
+          const brakeAt = continuous ? Math.min(settings.warningRounds, NIGHT.rounds) : settings.warningRounds
+          const tokenAt = continuous ? Math.min(warningTokens, 150000) : warningTokens
           const recorded = Boolean(thread && this.store.deliveries[thread])
           const inactive = !!agent.terminalId && !context.has(agent.terminalId)
           const route = agent.terminalId ? this.orca.host.has('terminal.sendText') && !inactive
@@ -1121,14 +1162,19 @@ export class GuardEngine {
           const outcomeInterrupted = !!rec.outcomeHint && rec.outcomeHint !== 'success'
 
           const canSend = safe && !otherBrake && !rec.outcomeHint
-          const eligible = canSend && !recorded && !rec.relayed && !rec.warned
+          const launchOwner = launchMarker && Object.values(this.store.chains).find(c => c.marker === launchMarker)
+          const authorized = (!launchOwner || (launchOwner === chain && !!expected && expected.thread === meter?.meta?.id &&
+            expected.identity === matched?.identity)) && (!chain || (continuous && !!matched &&
+            boundInput(chain, matched.cursor, !!rec.warned) && !expired(chain, nowMs) &&
+            !agents.some(a => a !== agent && a.state !== 'done') && chain.branch === ws.branch))
+          const eligible = canSend && authorized && !recorded && !rec.relayed && !rec.warned
           const high = limits.high
           const canDefend = canSend && recorded && followup && !finalFence &&
             limits.canDefend && !matched?.meter.abnormal
           let deliveryIssue: string | null = null
           if ((eligible || canDefend) && matched) {
             if (eligible) this.targets.set(key, matched)
-            if (settings.enabled && (canDefend || rec.rounds >= settings.warningRounds || pressure >= warningTokens)) {
+            if (settings.enabled && (canDefend || rec.rounds >= brakeAt || pressure >= tokenAt)) {
               dirty = true
               const result = await this.triggerBrake(rec, canDefend ? 'final' : 'auto', nowMs, matched)
               if (!result.ok) deliveryIssue = result.message
@@ -1140,9 +1186,22 @@ export class GuardEngine {
             (finalFence && !finalSent)
           const finalAlert = high && agent.state === 'working' && matched && !previous &&
             (recorded || !eligible || rec.contextTokens >= FINAL_LIMITS.hardTokens) && !finalSent
+          if (chain && complete && continuous) {
+            observedChains.add(chain.id)
+            const stamp = JSON.stringify(chain)
+            try {
+              if (managedByProjectRelay || followup || finalFence || this.hasOtherBrake(rec) ||
+                  agents.some(a => a !== agent && a.state !== 'done'))
+                await this.finishChain(chain, '项目托管、人工续发或终极保护已接管')
+              else await this.observeChain(chain, rec, exact ? matched : null, nowMs)
+            } catch {
+              await this.finishChain(chain, '接力核验失败，已暂停，请检查原窗口')
+            }
+            if (JSON.stringify(chain) !== stamp) dirty = true
+          }
           // 2) After brake + window done, inspect fresh HANDOFF.md for relay decision
           if (
-            rec.warned && !rec.brakePending && !rec.brakeError &&
+            !rec.chainId && !this.busyPath(rec.workspacePath) && rec.warned && !rec.brakePending && !rec.brakeError &&
             !rec.relayed &&
             !rec.ignored &&
             !managedByProjectRelay &&
@@ -1218,7 +1277,7 @@ export class GuardEngine {
 
           // A dismissed/expired interruption only leaves the display. Keep the
           // session's safety state and never touch the terminal or workspace.
-          const status = meter ? roundStatus(meter.userTurns, meter.rounds, runtime?.rule) : 'unknown'
+          const status = meter ? roundStatus(meter.userRoles, meter.rounds, runtime?.rule) : 'unknown'
           const short = matched && completeRollout(matched) && !previous && !rec.ignored &&
             status === 'below_minimum' && !limits.hard
           if (!short && agent.state === 'done' && health === 'interrupted' &&
@@ -1259,13 +1318,27 @@ export class GuardEngine {
               dirty = true
             }
           }
-          if (finished && !recent && !short) continue
+          const canAuthorize = !!(exact && matched && !agent.terminalId && rec.sessionId && settings.enabled && settings.autoRelay &&
+            !managedByProjectRelay && !rec.ignored && !rec.warned && !rec.brakePending && !rec.brakeError && !rec.relayed &&
+            !rec.chainId && !recorded && !this.busyPath(rec.workspacePath) && !matched.cursor.counting.readOnlyAudit &&
+            !limits.hard && !high && rec.rounds < Math.min(settings.warningRounds, NIGHT.rounds) &&
+            pressure < Math.min(warningTokens, 150000) && !meter?.abnormal && !meter?.compacted &&
+            !!runtime?.model && !runtime.redline && !runtime.switched && !runtime.effortChanged && !outcomeInterrupted &&
+            !!matched.cursor.counting.lastTaskId && !matched.cursor.counting.grantMarker && !meter?.failed && !meter?.interrupted &&
+            (agent.state === 'working' ? !matched.cursor.counting.closed : agent.state === 'done' && meter?.ended &&
+              nowMs - rec.stateStartedAt < 3600000 && matched.cursor.counting.completedTask && matched.cursor.counting.completedTask === matched.cursor.counting.lastTaskId &&
+              !meter.unmatchedTools && !pendingRound) && this.desktop.submitPlan && this.desktop.resolveChat)
+          if (canAuthorize && matched) this.authorizable.set(key, matched)
+          if (finished && !recent && !short && !continuous && !(canAuthorize && nowMs - rec.stateStartedAt < 3600000)) continue
 
           const activityAt = agent.state === 'working' && (health === 'normal' || health === 'stalled')
             ? stallSince : rec.lastEventAt
           const cards = finished ? nextFinished : nextActive
           const card: MonitoredSession = {
             key: rec.key,
+            canAuthorize,
+            chain: chain && !rec.relayed ? { id: chain.id, step: chain.index + 1, total: chain.stages.length,
+              count: chain.count, max: chain.max, until: chain.started + NIGHT.hours * 3600000, issue: chain.issue } : undefined,
             workspaceId: rec.workspaceId,
             workspacePath: rec.workspacePath,
             project: rec.project,
@@ -1278,6 +1351,7 @@ export class GuardEngine {
             health,
             healthReason,
             userTurns: meter?.userTurns ?? 0,
+            userRoles: meter?.userRoles, instructionRoles: meter?.instructionRoles, programTools: meter?.programTools,
             rounds: meter?.rounds ?? 0,
             toolCalls: meter?.toolCalls ?? 0,
             roundStatus: status,
@@ -1353,7 +1427,7 @@ export class GuardEngine {
             this.addLog(risk.level >= 2 ? 'danger' : 'warning', risk.label + ' · ' + detail, project)
           }
           if (!finished || recent) mobileCards.push(card)
-          if (finished && !review.issues.length) continue
+          if (finished && !review.issues.length && !card.canAuthorize && !card.chain) continue
           if (finished && needsFollowUp(card) && uuid(rolloutId)) {
             const old = this.store.followUps[rolloutId]
             if (!complete) {
@@ -1376,12 +1450,12 @@ export class GuardEngine {
             (card.rounds >= 10 || computeUsagePct(card.rounds, card.contextTokens, settings).maxPct >= 70)
           if (settings.enabled && settings.notifyOnEvents && !rec.ignored && !managedByProjectRelay &&
               health === 'normal' && !review.urgent && !review.unknown && !card.brakeTurns &&
-              limits.guarded && card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
+              !chain && limits.guarded && card.userRoles === 1 && card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
               !risk.intervention && ((early && !rec.warnedUsers) || (finished && recent && rec.warnedUsers !== 'done'))) {
             rec.warnedUsers = finished ? 'done' : 'early'
             dirty = true
             await this.notify(`Codex ${finished ? '已结束' : '进行中'} · ${project}`,
-              `${exact ? '' : '估算 · '}用户仅 1 轮。如有实际需求、纠错或验收反馈，请在原会话沟通，勿为轮数补发。`)
+              `${exact ? '' : '估算 · '}用户角色证据不足。只在有真实需求时继续，勿为轮数补发。`)
           }
         }
       }
@@ -1394,7 +1468,7 @@ export class GuardEngine {
         const row = await matchRolloutForWorkspaceAgent({ workspacePath: card.workspacePath, sessionId: id,
           stateStartedAt: card.stateStartedAt }, rollouts, this.index.cache)
         const rule = row && this.assessment(row).rule
-        if (row && rule && completeRollout(row) && (roundStatus(row.meter.userTurns, row.meter.rounds, rule) !== 'below_minimum' ||
+        if (row && rule && completeRollout(row) && (roundStatus(row.meter.userRoles, row.meter.rounds, rule) !== 'below_minimum' ||
             protection(rule, row.meter.rounds, contextPressure(row), pendingResponse(row)).hard)) {
           delete this.store.followUps[id]
           dirty = true
@@ -1410,6 +1484,14 @@ export class GuardEngine {
         }
       }
 
+      if (complete) for (const c of Object.values(this.store.chains)) {
+        if (c.phase !== 'running' || observedChains.has(c.id)) continue
+        // A successor may have been launched after this scan took its host snapshot.
+        if (nowMs < c.at) continue
+        if (!c.pendingAt) { c.pendingAt = c.task ? nowMs : c.at; dirty = true }
+        if (expired(c, nowMs) || nowMs - c.pendingAt >= NIGHT.bindingMs)
+          await this.finishChain(c, '连续任务未能绑定或窗口已消失')
+      }
       // A closed pane may disappear without a final done event. Keep transient
       // absences and newly launched children, but never hold a workspace forever.
       // Delivery fences outlive the heavier per-pane state.
@@ -1421,7 +1503,7 @@ export class GuardEngine {
               dirty = true
             }
           } else if (!this.reservations.has(normalizePath(rec.workspacePath))) {
-            if (rec.relayed || (rec.lastState === 'done' && !rec.warned) ||
+            if (rec.relayed || (rec.lastState === 'done' && !rec.warned && !rec.chainId) ||
                 (rec.missingSince !== undefined && nowMs - rec.missingSince >= INTERRUPTED_CARD_MS &&
                   (!rec.chainCount || rec.warned || rec.brakePending || rec.brakeError))) {
               delete this.store.sessions[k]
@@ -1476,6 +1558,218 @@ export class GuardEngine {
     return snapshot
   }
 
+  private busyPath(path: string) {
+    return Object.values(this.store.chains).some(c => c.path === normalizePath(path) &&
+      (c.phase === 'running' || c.phase === 'reserved'))
+  }
+
+  private async reserve(c: Chain, prior?: Chain) {
+    if (prior ? (this.store.chains[c.id] !== prior || prior.phase !== 'running') : this.busyPath(c.path))
+      throw Error('此工作区已有连续任务，或原任务已停止')
+    this.store.chains[c.id] = c
+    try { await this.saveStore() }
+    catch (e) {
+      c.phase = 'paused'
+      c.stages = c.stages.map((_, i) => String(i + 1))
+      c.issue = '保存授权失败'
+      throw e
+    }
+  }
+
+  private async finishChain(c: Chain, issue: string, done = false) {
+    if (this.store.chains[c.id] !== c || c.phase === 'paused' || c.phase === 'done') return
+    c.phase = done ? 'done' : 'paused'
+    c.issue = issue
+    // Keep only fences and a redacted result once authority has ended.
+    c.stages = c.stages.map((_, i) => String(i+1))
+    this.addLog(done ? 'success' : 'warning', issue, c.project)
+    this.addRecent({ project: c.project, workspaceId: c.workspace, branch: c.branch,
+      rounds: c.thread ? this.store.sessions['sess:' + c.thread]?.rounds ?? 0 : 0,
+      contextTokens: c.thread ? this.store.sessions['sess:' + c.thread]?.contextTokens ?? 0 : 0,
+      outcome: done ? 'done' : 'blocked', handoffStatus: done ? 'DONE' : 'BLOCKED',
+      relayedToTerminalId: null, chainCount: c.count, completedAt: this.now() })
+    await this.saveStore()
+    await this.notify('Codex 连续任务' + (done ? '完成' : '暂停') + ' · ' + c.project, issue)
+  }
+
+  async stopChain(id: string) {
+    await this.ensureLoaded()
+    const c = uuid(id) && this.store.chains[id]
+    if (!c) throw Error('连续任务已变化')
+    await this.finishChain(c, '用户已停止本链，当前操作自然结束')
+    return this.refresh(true)
+  }
+
+  private async chainReady(c: Chain, path: string, excluding?: string) {
+    if (this.stopped || this.lastError || !this.settings.enabled || !this.settings.autoRelay || this.reservations.has(c.path) ||
+        (taskTarget(this.settings, { model: c.target.model, effort: c.target.effort ?? 'auto' }).effort !== c.target.effort) ||
+        this.store.chains[c.id] !== c || c.phase !== 'reserved' || expired(c, this.now()) ||
+        c.count > this.settings.maxRelaysPerChain || await isManagedByProjectRelay(path)) return false
+    const list = await this.orca.host.call('workspace.list', { includeStatus: true })
+    const matches = list.workspaces.filter(w => isLocalWorkspace(w.hostId, w.path) && normalizePath(w.path) === c.path)
+    if (list.truncated !== false || matches.length !== 1 || matches[0].id !== c.workspace || matches[0].branch !== c.branch) return false
+    const live = await this.orca.host.call('agents.list', { workspaceId: c.workspace })
+    if (incompleteList(live) || live.agents.some(a => a.state !== 'done' && (a.sessionId !== excluding || !excluding))) return false
+    return (await handoffSnapshot(path)).hash === c.before && c.phase === 'reserved' && !this.stopped &&
+      this.settings.enabled && this.settings.autoRelay && this.store.chains[c.id] === c
+  }
+
+  private async launchChain(c: Chain, path: string, verify: () => Promise<boolean>) {
+    const workspaceId = c.workspace
+    const surface = this.settings.launchSurface
+    try {
+      const permitted = async () => await this.chainReady(c, path) && await verify() &&
+        surface === this.settings.launchSurface &&
+        this.settings.enabled && this.settings.autoRelay && c.phase === 'reserved' && !this.stopped
+      if (!await permitted()) throw Error()
+      const receipt = await this.desktop.launch({
+        workspaceId, path, ...c.target, surface,
+        prompt: markedPrompt(c.marker, chainPrompt(c, this.settings)), canLaunch: permitted
+      })
+      if (c.phase !== 'reserved' || !receipt.promptDelivered || receipt.fallback || receipt.surface !== surface) throw Error()
+      const { terminalId, instance } = receipt
+      if (surface === 'chat' && uuid(receipt.chatId) && !terminalId) c.chat = receipt.chatId
+      else if (surface === 'terminal' && terminalId && uuid(instance) && receipt.terminalCreated) {
+        const key = 'term:' + terminalId
+        if (this.store.sessions[key]) throw Error()
+        this.store.sessions[key] = {
+          key, workspaceId, workspacePath: path, project: c.project, branch: c.branch, title: 'Codex',
+          terminalId, sessionId: null, warned: false, warnedAt: null, manualBrake: false, handoffMtimeBeforeWarn: 0,
+          relayed: false, ignored: false, chainCount: c.count, rounds: 0, contextTokens: 0, lastEventAt: c.at,
+          stateStartedAt: c.at, lastState: 'working', notifiedAlertKind: null, outcomeHint: null,
+          cliLaunch: { marker: c.marker, instance, at: c.at }, chainId: c.id
+        }
+        c.terminal = terminalId
+      } else throw Error()
+      this.rememberLaunch(receipt, c.marker, c.at, c.target, workspaceId, path, c.count)
+      c.phase = 'running'
+      await this.saveStore()
+      return receipt
+    } catch {
+      await this.finishChain(c, '启动条件变化或回执不明，已停止本链，请核对原窗口，勿重复启动')
+      throw Error('连续启动未确认，请先核对原窗口')
+    }
+  }
+
+  async authorize(ref: WindowRef, plan: string) {
+    await this.ensureLoaded()
+    const card = this.findCard(ref)
+    const rec = this.store.sessions[ref.key]
+    const row = this.authorizable.get(ref.key)
+    if (!card?.canAuthorize || !rec || !row || !card.sessionId || !this.desktop.resolveChat ||
+        (ref.agentState !== 'working' && ref.agentState !== 'done')) throw Error('窗口不再可授权，请刷新')
+    const state = ref.agentState
+    const done = state === 'done'
+    const id = threadKey(card.sessionId).slice(7)
+    const m = row.meter
+    const target = relayTarget(this.settings, m.runtime)
+    if (m.runtime?.model !== target.model || m.runtime?.effort !== target.effort || !uuid(id) ||
+        rec.warned || rec.brakePending || rec.brakeError || rec.chainId || rec.relayed || this.hasOtherBrake(rec) ||
+        this.store.deliveries[threadKey(id)]) throw Error('无法锁定当前模型、档位或交接状态')
+    const link = await this.desktop.resolveChat(card.workspacePath, id, done)
+    if (!link || link.threadId !== id || !uuid(link.chatId)) throw Error('无法唯一核实原生 Chat')
+    const c = newChain(card.workspaceId, card.workspacePath, card.branch, card.project, target, plan,
+      this.settings, this.now(), (await handoffSnapshot(card.workspacePath)).hash)
+    if (!row.cursor.counting.lastTaskId) throw Error('缺少原窗口任务标识')
+    c.parent = c.thread = id
+    c.startDone = done
+    c.priorTask = row.cursor.counting.lastTaskId
+    c.priorTurns = m.userTurns
+    c.priorBrakes = m.brakeTurns
+    c.file = row.identity
+    c.chat = link.chatId
+    if (rec.chainId || this.busyPath(card.workspacePath)) throw Error('已有连续任务')
+    rec.chainId = c.id
+    await this.reserve(c)
+    try {
+      const current = async () => await this.chainReady(c, card.workspacePath, card.sessionId!) &&
+        await this.index.confirmForAction(row) && await this.currentBinding(rec, state, ref.stateStartedAt, row) &&
+        !rec.warned && !rec.brakePending && !rec.brakeError && c.phase === 'reserved' &&
+        this.settings.enabled && this.settings.autoRelay
+      if (!await current()) throw Error()
+      const prompt = chainPrompt(c, this.settings, true)
+      const response = done ? await this.desktop.submitPlan?.(card.workspacePath, link, prompt, current) :
+        await this.desktop.steer?.(link, prompt).then(v => v.attempted ? v.requestId : null)
+      if (!uuid(response) || c.phase !== 'reserved') throw Error()
+      c.request = response
+      c.phase = 'running'
+      await this.saveStore()
+    } catch {
+      await this.finishChain(c, '原窗口授权投递未确认，请核对，勿重复提交')
+      throw Error('授权未确认，已停止自动接力')
+    }
+    return this.refresh(true)
+  }
+
+  private async observeChain(c: Chain, rec: PersistedSessionState, row: RolloutCacheEntry | null, now: number) {
+    if (c.phase !== 'running' || rec.relayed) return
+    const stop = (message: string) => this.finishChain(c, message)
+    if (c.workspace !== rec.workspaceId || c.path !== normalizePath(rec.workspacePath) || c.branch !== rec.branch ||
+        rec.ignored || rec.brakeError || !this.settings.enabled || !this.settings.autoRelay || expired(c, now))
+      return stop('连续授权已失效或达到 12 小时时限')
+    if (rec.lastState === 'blocked' || rec.lastState === 'waiting') return stop('当前任务需要人工处理')
+    if (rec.outcomeHint && rec.outcomeHint !== 'success') return stop('宿主报告异常或未确认结束')
+    const m = row?.cursor
+    const k = m?.counting
+    const done = rec.lastState === 'done'
+    const late = () => {
+      c.pendingAt ??= c.task ? now : c.at
+      if (c.pendingAt && now - c.pendingAt >= NIGHT.bindingMs) return stop('无法核实完成状态、绑定或工具返回')
+    }
+    if (!row || !m || !k || !rec.sessionId || rec.brakePending || !m.meta?.id) return late()
+    const thread = m.meta.id
+    if (c.parent ? k.grantMarker !== c.marker : k.launchId !== c.marker ||
+        this.store.expectations[c.marker]?.thread !== thread || this.store.expectations[c.marker]?.identity !== row.identity)
+      return late()
+    if (!k.lastTaskId || !m.runtime?.model || (rec.warned && !k.guardMarker && !k.closedGuard)) return late()
+    if (!boundInput(c, m, rec.warned) || (c.thread && c.thread !== thread) || (c.file && c.file !== row.identity))
+      return stop('输入、任务或线程发生变化，请核对范围')
+    c.thread = thread
+    c.file = row.identity
+    c.task ??= k.lastTaskId
+    const check = this.assessment(row)
+    if (check.redline || check.switched || check.effortMismatch || m.runtime.effortChanged || m.runtime.model !== c.target.model ||
+        (c.target.effort && m.runtime.effort && c.target.effort !== m.runtime.effort) || m.compacted || m.abnormal)
+      return stop('模型、档位或历史完整性异常')
+    if (!c.target.effort && m.runtime.effort) {
+      const effort = launchEffort(m.runtime.effort)
+      if (!effort) return stop('当前推理档位无法继承')
+      c.target = { ...c.target, effort }
+    }
+    if (protection(check.rule, m.rounds, contextPressure(row), pendingResponse(row)).hard)
+      return stop('已到守护硬上限，禁止继续自动投递')
+    if (!done) { delete c.pendingAt; return }
+    if (!m.ended || !k.closed || k.completedTask !== k.lastTaskId || k.awaitingSnapshot || m.unmatchedTools ||
+        (c.target.effort && m.runtime.effort !== c.target.effort) || (rec.warned && k.closedGuard !== rec.marker))
+      return late()
+    if (c.chat && this.desktop.linkedThread?.(c.chat, true) !== thread) return late()
+    for (const request of new Set([c.request, rec.requestId])) {
+      if (c.chat && request && !await this.desktop.completed?.(c.chat, request).catch(() => false)) return late()
+    }
+    const reason = checkWork(m, check.rule !== 'general')
+    if (reason || (rec.warned && !(check.rule === 'general' ? rec.generalRelay : rec.canRelay)))
+      return stop(reason ?? '刹车前工作量不足')
+    const snap = await handoffSnapshot(rec.workspacePath)
+    if (!snap.hash || snap.hash === c.before) return late()
+    const verify = async () => await this.index.confirmForAction(row) &&
+      await this.currentBinding(rec, 'done', rec.stateStartedAt, row, snap.time) &&
+      (await handoffSnapshot(rec.workspacePath)).hash === snap.hash && !rec.brakeError && !rec.brakePending &&
+      (!c.chat || this.desktop.linkedThread?.(c.chat, true) === thread)
+    if (!await verify() || c.phase !== 'running') return late()
+    if (expired(c, this.now())) return stop('连续授权已过期')
+    const decision = advance(c, snap, now, this.settings.maxRelaysPerChain, k.work)
+    rec.relayed = true
+    if ('stop' in decision) return this.finishChain(c, decision.stop, decision.done)
+    const next = decision.next
+    await this.reserve(next, c)
+    await this.launchChain(next, rec.workspacePath, verify)
+    this.addRecent({ project: c.project, workspaceId: c.workspace, branch: c.branch,
+      rounds: m.rounds, contextTokens: m.context, outcome: 'relayed', handoffStatus: next.index > c.index ? 'DONE' : 'CONTINUE',
+      relayedToTerminalId: next.terminal ?? null, chainCount: next.count, completedAt: now,
+      surface: next.chat ? 'chat' : 'terminal' })
+    await this.saveStore()
+  }
+
   private assessment(row: RolloutCacheEntry) {
     return assessRow(row, this.settings.strictModelAliases, this.store.expectations)
   }
@@ -1524,7 +1818,7 @@ export class GuardEngine {
       if (p.thread !== thread || p.fileIdentity !== row.identity) return false
     } else {
       try {
-        if (this.desktop.linkedThread?.(p.chatId) !== thread) return false
+        if (this.desktop.linkedThread?.(p.chatId, rec.lastState === 'done') !== thread) return false
       } catch { return false }
       p.thread = thread
       p.fileIdentity = row.identity
@@ -1671,7 +1965,9 @@ export class GuardEngine {
       if (!final) rec.handoffMtimeBeforeWarn = await getHandoffMtime(rec.workspacePath)
       if (this.stopped || this.store.sessions[rec.key] !== rec || rec.ignored || this.hasOtherBrake(rec) ||
           this.store.deliveries[fence]) return deny('会话绑定已变化，已停止投递')
-      const marker = randomUUID()
+      const owned = rec.chainId ? this.store.chains[rec.chainId] : undefined
+      const chain = !final && owned?.phase === 'running' ? owned : undefined
+      const marker = chain?.marker ?? randomUUID()
       if (final) defense.status = 'pending'
       else {
         rec.marker = marker
@@ -1706,12 +2002,16 @@ export class GuardEngine {
       }
       if (!await this.index.confirmForAction(target) ||
           !await this.currentBinding(rec, 'working', started, target).catch(() => false) ||
+          (chain && (chain.phase !== 'running' || this.store.chains[chain.id] !== chain ||
+            !this.settings.autoRelay || !boundInput(chain, target.cursor, false))) ||
           (final && (!this.settings.enabled || defense.status !== 'pending' ||
             this.store.defenses[thread] !== defense)) || !eligibleNow() ||
-          (reason === 'auto' && (!this.settings.enabled || (rec.rounds < this.settings.warningRounds &&
-            context < this.settings.warningTokensK * 1000)))) return await cancelUnsent()
+          (reason === 'auto' && (!this.settings.enabled || (rec.rounds < Math.min(this.settings.warningRounds, chain ? NIGHT.rounds : Infinity) &&
+            context < Math.min(this.settings.warningTokensK, chain ? 150 : Infinity) * 1000)))) return await cancelUnsent()
       const audit = !!target.cursor.counting.readOnlyAudit
-      const prompt = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker, this.assessment(target).rule, audit)
+      const standard = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker, this.assessment(target).rule, audit)
+      const prompt = chain && !audit ? [standard.split('\n').slice(0, 3).join('\n'),
+        '请立即写根目录 HANDOFF.md 并结束，不要继续开发或自行开窗。', ...handoffRules(chain)].join('\n') : standard
       try {
         if (terminal) {
           const sent = await this.orca.host.call('terminal.sendText', { terminalId: terminal, text: prompt, enter: true })
@@ -1745,7 +2045,7 @@ export class GuardEngine {
         (audit ? '只读审计仅在对话中收尾' : '等待写出 HANDOFF.md')
       this.addLog('warning', detail, rec.project)
       await this.saveStore()
-      await this.notify(`Codex ${label} · ${rec.project}`, detail)
+      if (!chain) await this.notify(`Codex ${label} · ${rec.project}`, detail)
       return { ok: true, message: detail }
     } finally {
       this.reservations.delete(path)
@@ -1805,7 +2105,9 @@ export class GuardEngine {
     const relayEligible = () => {
       if (!target) return false
       const { rule, redline } = this.assessment(target)
-      return !redline && (rule === 'general' || !target.meter.compacted) &&
+      return !redline && !target.meter.unmatchedTools && !target.cursor.counting.awaitingSnapshot &&
+        (rule === 'general' || (!target.meter.compacted && target.meter.userRoles >= 2 &&
+          target.meter.programTools > 0 && target.cursor.counting.usageSeen && target.meter.rounds <= 100)) &&
         (rec.canRelay || (rule === 'general' && rec.generalRelay))
     }
     const stillDone = async () => !!target &&
@@ -1830,7 +2132,7 @@ export class GuardEngine {
         ? '自动守护或自动开窗已关闭，交接文件留待手动处理'
         : target && this.assessment(target).redline ? '严格会话模型或档位异常，请人工核对后接力'
         : target && !relayEligible() ? (this.assessment(target).rule === 'general' ? '刹车前无工具调用，跳过自动续窗'
-          : '刹车前不足 10 轮或无工具调用，跳过自动续窗')
+          : '刹车前不足 16 轮或历史、工具证据不足，跳过自动续窗')
         : '会话归属或结束状态未确认，请人工检查交接文件'
       this.addLog('info', msg, rec.project)
       await this.notify(`HANDOFF 就绪 · ${rec.project}`, msg)
@@ -2096,6 +2398,8 @@ export class GuardEngine {
     const rec = this.store.sessions[key]
     if (rec) {
       rec.ignored = ignored
+      if (ignored && rec.chainId && !rec.relayed && this.store.chains[rec.chainId])
+        await this.finishChain(this.store.chains[rec.chainId], '已忽略本窗口，停止连续任务')
       this.addLog('info', ignored ? '已忽略该窗口的自动监控' : '已恢复该窗口的自动监控', rec.project)
     }
     await this.saveStore()
@@ -2119,6 +2423,10 @@ export class GuardEngine {
       // A cycle already collecting cards may still have the earlier options.
       if (this.inFlightCycle) await this.inFlightCycle
       return this.refresh()
+    }
+    if ((key === 'enabled' || key === 'autoRelay') && value === false) {
+      this.settings[key] = false
+      await Promise.all(Object.values(this.store.chains).map(c => this.finishChain(c, '已关闭自动守护或接力')))
     }
     await this.orca.settings.set(key, value)
     await this.reloadSettings()
@@ -2157,16 +2465,26 @@ export class GuardEngine {
     if (!ws || !path || cleanPrompt.length > 2000 || await isManagedByProjectRelay(path)) {
       throw new Error('请选择未被项目接力托管的本地工作区，任务限 2000 字')
     }
+    if (this.busyPath(path) || this.reservations.has(normalizePath(path))) throw Error('此工作区已有连续任务或交接操作')
     const project = ws.project
     const launchId = randomUUID()
     const launchAt = this.now()
     const launchSettings = this.settings
     const choice = taskTarget(launchSettings, options)
+    if (options.continuous === true) {
+      if (options.preset === 'audit') throw Error('只读审计不支持连续执行')
+      const c = newChain(workspaceId, path, ws.branch, project, choice, cleanPrompt, launchSettings,
+        launchAt, (await handoffSnapshot(path)).hash)
+      await this.reserve(c)
+      const result = await this.launchChain(c, path, async () => this.workspacePaths.get(workspaceId) === path)
+      return { terminalId: result.terminalId, terminalCreated: result.terminalCreated, promptDelivered: true,
+        surface: result.surface, ok: true, message: '本次连续任务已启动，授权仅限所列阶段', snapshot: await this.refresh(true) }
+    }
     const prompt = markedPrompt(launchId, buildQuickTaskPrompt(project, cleanPrompt, launchSettings, choice, options.preset))
     const launched = await this.desktop.launch({
       workspaceId, path, prompt, surface: launchSettings.launchSurface,
       ...choice,
-      canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped &&
+      canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped && !this.busyPath(path) &&
         this.workspacePaths.get(workspaceId) === path && this.settings.strictModelAliases === launchSettings.strictModelAliases
     })
     this.rememberLaunch(launched, launchId, launchAt, choice, workspaceId, path, 0)

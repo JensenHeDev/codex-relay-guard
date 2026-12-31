@@ -319,7 +319,23 @@ export function manyWindows(count: number): GuardSnapshot {
     summary: { activeCount: count - 1, warningCount: 3, alertCount: 5, maxUsagePct: 100 } }
 }
 
+export function chainCard(): GuardSnapshot['active'][number] {
+  return { ...activeSnapshot.active[3], key: 'sess:demo', terminalId: null, userTurns: 3, brakeTurns: 1,
+    userRoles: 2, instructionRoles: 0, programTools: 8, binding: 'host', roundStatus: 'in_range', canAuthorize: true }
+}
+
 export default defineCheck({
+  continuous_chat: { theme: 'light', requests: { 'guard.snapshot': (): GuardSnapshot => ({
+    ...emptySnapshot, active: [chainCard()], summary: { activeCount: 1, warningCount: 0, alertCount: 0, maxUsagePct: 36 }
+  }) } },
+  continuous_narrow: { theme: 'dark', requests: { 'guard.snapshot': (): GuardSnapshot => ({
+    ...emptySnapshot, active: [undefined, '本窗未核实成功的检查结果，请人工复核'].map((issue, i) => ({
+      ...chainCard(), key: 'sess:chain-' + i, project: 'demo-parser-' + i,
+      sessionId: '00000000-0000-4000-8000-00000000000' + i, canAuthorize: false,
+      chain: { id: 'chain-' + i, step: 16, total: 24, count: 17, max: 48, until: NOW + 3600000, ...(issue ? { issue } : {}) }
+    })), summary: { activeCount: 2, warningCount: 1, alertCount: 0, maxUsagePct: 36 }
+  }) } },
+
   windows_16: { theme: 'light', requests: { 'guard.snapshot': () => manyWindows(16) } },
   windows_32_narrow: { theme: 'dark', requests: { 'guard.snapshot': () => manyWindows(32) } },
   runtime_rules: {

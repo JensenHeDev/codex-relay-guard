@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "icon": "assets/icon.png",
-  "description": "按模型守护本机 Codex 会话，显示轮数、上下文、累计用时与缓存命中。支持多窗风险筛选、原生 Chat 和 CLI 交接、快捷任务与手机摘要。",
+  "description": "守护本机 Codex 的轮数、上下文和模型，支持原生 Chat 授权、按阶段连续接力、CLI 交接、快捷任务和手机摘要。",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -71,7 +71,7 @@
       {
         "key": "autoRelay",
         "title": "自动开新窗接力",
-        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新窗口。续窗须有工具调用。严格模型另有轮数和模型一致性要求。",
+        "description": "核实完成状态、交接和工具证据后续窗。连续任务需单独授权，支持自然完成和刹车交接。",
         "type": "boolean",
         "default": true
       },
@@ -107,9 +107,9 @@
         "title": "单链最大连续接力次数",
         "description": "防止异常任务无限循环开窗，达到上限后自动暂停并通知。",
         "type": "integer",
-        "default": 6,
+        "default": 24,
         "minimum": 1,
-        "maximum": 20
+        "maximum": 48
       },
       {
         "key": "pollIntervalSec",

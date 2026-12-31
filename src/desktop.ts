@@ -26,7 +26,8 @@ export interface DesktopActions {
   focusChat?(path: string, threadId: string, workspaceId: string, current: () => boolean, state: AgentRunState): Promise<boolean>
   linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
-  resolveChat?(path: string, threadId: string): Promise<ChatLink | null>
+  submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>): Promise<string | null>
+  resolveChat?(path: string, threadId: string, done?: boolean): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
   completed?(chatId: string, requestId: string): Promise<boolean>
 }
@@ -180,9 +181,17 @@ export function desktopActions(
       return rows.length === 1 && rows[0].chatId === chatId && uuid(rows[0].threadId)
         ? rows[0].threadId : null
     },
-    async resolveChat(path, threadId) {
+    async submitPlan(path, link, prompt, current) {
+      if (!canChat()) return null
+      const fresh = await resolveChat(run, links, path, link.threadId, true)
+      if (!fresh || fresh.chatId !== link.chatId || fresh.worktreeId !== link.worktreeId ||
+          fresh.turnAt !== link.turnAt || fresh.fence !== link.fence || !await current() || !currentLink(links, link, true)) return null
+      const result = await run(['agent', 'send', 'orca_session_id:' + link.chatId, prompt])
+      return acceptedSteer(result, link, true)
+    },
+    async resolveChat(path, threadId, done = false) {
       if (!canChat() || !isAbsolute(path)) return null
-      return resolveChat(run, links, path, threadId)
+      return resolveChat(run, links, path, threadId, done)
     },
     async steer(link, prompt) {
       // Only the synchronous preflight can prove no send was attempted. Once

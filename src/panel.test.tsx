@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import { Box } from 'orca'
 import * as panelModule from './panel'
-import { manyWindows } from './panel.check'
+import { chainCard, manyWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -60,6 +60,60 @@ test('renders empty state and launches a new relay-norm Codex task', async () =>
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('continuous launch consumes the switch and never splits the feature template into stages', async () => {
+  const snap = makeSnapshot()
+  const calls: unknown[] = []
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.launchTask': request => {
+      calls.push(request)
+      return { ok: true, terminalCreated: false, promptDelivered: true, terminalId: null, message: '已启动', snapshot: snap }
+    }
+  } }) })
+  await view.press({ text: '新建接力任务' })
+  const choice = { label: '已确认方案，本次连续执行' }
+  await view.toggle(choice)
+  assert.equal(view.find({ label: '任务目标' })?.props.value, '')
+  assert.ok(view.find({ text: '授权并启动' })?.props.disabled)
+  await view.type({ label: '任务目标' }, 'implement\nimplement', { replace: true })
+  assert.ok(view.find({ text: '授权并启动' })?.props.disabled)
+  await view.type({ label: '任务目标' }, 'implement\nverify', { replace: true })
+  await view.press({ text: '授权并启动' })
+  assert.deepEqual(calls, [{ workspaceId: 'ws-1', taskPrompt: 'implement\nverify', preset: 'feature',
+    model: 'gpt-6.3-astra', effort: 'xhigh', continuous: true }])
+  await view.press({ text: '新建接力任务' })
+  assert.equal(view.find(choice)?.props.checked, false)
+  await view.select({ label: '任务预设' }, 'audit')
+  assert.ok(!view.find(choice))
+  assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
+})
+
+test('original Chat grant, stop and 3 submissions minus 1 brake render without a false warning', async () => {
+  const item = chainCard(), original = makeSnapshot({ active: [item] })
+  const chain = { id: 'demo', step: 1, total: 2, count: 0, max: 24, until: NOW + 3600000 }
+  const running = { ...item, canAuthorize: false, chain }
+  let granted = '', stopped = ''
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => original,
+    'guard.authorize': ({ plan }) => { granted = plan; return makeSnapshot({ active: [running] }) },
+    'guard.stopChain': ({ id }) => {
+      stopped = id
+      return makeSnapshot({ active: [{ ...running, chain: { ...chain, issue: '已停止本链' } }] })
+    }
+  } }) })
+  assert.ok(!view.find({ text: /用户记录含|含刹车，需核对|角色证据不足/ }))
+  await view.press({ text: '授权本窗连续接力' })
+  assert.ok(view.find({ text: '确认并在原窗执行' })?.props.disabled)
+  await view.type({ label: '已确认的阶段清单' }, 'parser\nvalidation')
+  await view.press({ text: '确认并在原窗执行' })
+  assert.equal(granted, 'parser\nvalidation')
+  assert.ok(view.find({ text: /连续任务 · 阶段 1\/2/ }))
+  await view.press({ text: '停止本链' })
+  assert.equal(stopped, 'demo')
+  assert.ok(!view.find({ text: '停止本链' }))
+  assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
 })
 
 test('each editable preset keeps its draft across updates and launches only the displayed selection', async () => {
@@ -184,10 +238,10 @@ test('exposes the phone report location, launch mode and sync errors in the pane
   assert.equal(group?.props.width, '100%')
   assert.equal(group?.props.align, 'stretch')
   assert.ok(switches.every(control => control.path.slice(0, control.path.lastIndexOf('/')) === group?.path))
-  assert.equal(view.find({ type: 'Text', text: /手机摘要 · Codex Relay Guard|严格合格线/ }), null)
+  assert.equal(view.find({ type: 'Text', text: /手机摘要 · Codex Relay Guard|本地参考/ }), null)
   await view.toggle({ label: '规则与路径' })
   assert.ok(view.find({ text: /手机可对话/ }))
-  assert.ok(view.find({ text: /严格合格线/ }))
+  assert.ok(view.find({ text: /本地参考/ }))
   await view.toggle({ label: '自动开窗接力' })
   await view.toggle({ label: '优先原生 Chat' })
   await view.toggle({ label: '手机端窗口摘要' })
@@ -266,8 +320,8 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
     warnedAt: null, manualBrake: false, ignored: false, managedByProjectRelay: false,
     hasHandoff: false, chainCount: 0, compacted: false
   }
-  const notice = { text: '距合格线还差用户 1 轮' }
-  const confirm = { text: '请在原会话核对，勿关闭或撤回。' }
+  const notice = { text: '用户角色证据不足' }
+  const confirm = { text: '请核对原会话，仅在有真实开发任务时继续。' }
   const host = mockHost({ requests: {
     'guard.snapshot': () => makeSnapshot({ active: [item] }),
     'guard.dismissInterrupted': ({ key, lastEventAt }) => {
@@ -287,7 +341,7 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
   }))
   assert.ok(view.find({ text: '待跟进 · 轮数未达标 (1)' }))
   assert.ok(view.find({ text: '助手 14 轮' }))
-  assert.ok(view.find({ text: '距合格线还差助手 1 轮' }))
+  assert.ok(view.find({ text: '助手 1 轮' }))
   assert.ok(view.find(confirm))
   assert.equal(view.find({ label: '暂无活跃 Codex 窗口' }), null)
 
@@ -348,8 +402,8 @@ test('window review groups finished and active risks, expands, locates and clear
   view = await mount(panelModule, { host })
   assert.ok(view.find({ text: '待核对窗口 · 4' }))
   assert.ok(view.find({ text: '已结束 1 · 每 5 秒' }))
-  assert.ok(view.find({ text: '运行中 · 估算 · 用户差 1 轮 · 助手差 5 轮' }))
-  assert.ok(view.find({ text: '已结束 · 缺 1 个工具返回 · 用户差 1 轮 · 助手差 1 轮' }))
+  assert.ok(view.find({ text: '运行中 · 估算 · 用户角色证据不足 · 助手差 5 轮' }))
+  assert.ok(view.find({ text: '已结束 · 缺 1 个工具返回 · 用户角色证据不足 · 助手差 1 轮' }))
   assert.ok(view.find({ text: '运行中 · 终极刹车已发 · 含刹车，需核对用户轮' }))
   assert.equal(view.find({ text: '运行中 · 尚未匹配' }), null)
   await view.press({ text: '查看全部 4 个窗口' })
@@ -359,7 +413,7 @@ test('window review groups finished and active risks, expands, locates and clear
   assert.deepEqual(focused, ['window'])
   await view.press({ text: '收起列表' })
   await view.post('guard.updated', makeSnapshot({
-    active: [{ ...item, userTurns: 2, rounds: 15, roundStatus: 'in_range' }]
+    active: [{ ...item, userTurns: 2, rounds: 16, roundStatus: 'in_range' }]
   }))
   assert.equal(view.find({ text: '待核对窗口 · 4' }), null)
   assert.equal(view.find({ text: '待核对窗口 · 1' }), null)
@@ -443,7 +497,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
   assert.ok(view.find({ text: '用户 2 轮' }))
   assert.ok(view.find({ text: '助手 38 轮' }))
   assert.ok(view.find({ text: '工具 35 次' }))
-  assert.equal(view.find({ text: '距合格线还差用户 1 轮' }), null)
+  assert.equal(view.find({ text: '用户角色证据不足' }), null)
   assert.ok(view.find({ text: '110K/150K' }))
 
   await view.press({ text: '刹车' })
@@ -488,10 +542,10 @@ test('compliance stays open on updates and separates recent risks, unknowns and 
   const metrics = sampleMetrics(null, null, 'fewUsers', 'missingTool', 'priorAbnormal', 'error')
   const host = mockHost({ requests: { 'guard.snapshot': () => makeSnapshot({ metrics }) } })
   view = await mount(panelModule, { host })
-  for (const text of ['估算合规', '▾', '50%', '2/4 场', '本地近 6 场 · 2 场存疑未计']) assert.ok(view.find({ text }))
-  assert.equal(view.find({ text: '用户不足 2 轮' }), null)
+  for (const text of ['估算合规', '▾', '67%', '2/3 场', '本地近 6 场 · 3 场存疑未计']) assert.ok(view.find({ text }))
+  assert.equal(view.find({ text: '用户角色证据不足' }), null)
   await view.press({ type: 'ListItem' })
-  for (const text of ['达标 2 场', '未达标 2 场', '用户不足 2 轮', '工具结果缺失', '存疑 · 不计入比例',
+  for (const text of ['达标 2 场', '未达标 1 场', '用户角色证据不足', '工具结果缺失', '存疑 · 不计入比例',
     '此前曾中断或出错', '本轮有报错']) assert.ok(view.find({ text }), text)
   await view.toggle({ testId: 'strict-history' })
   assert.ok(view.find({ text: '近 6 场均按当前规则复核，含存疑场次，不受统计起点影响。' }))
@@ -500,7 +554,7 @@ test('compliance stays open on updates and separates recent risks, unknowns and 
   assert.ok(view.find({ text: '全部存疑' }))
   assert.ok(view.find({ text: '暂无可判定样本' }))
   assert.equal(view.find({ text: '0%' }), null)
-  assert.equal(view.find({ text: '用户不足 2 轮' }), null)
+  assert.equal(view.find({ text: '用户角色证据不足' }), null)
   await view.post('guard.updated', makeSnapshot({ metrics: sampleMetrics(null, null, null) }))
   assert.ok(view.find({ text: '100%' }))
   assert.ok(view.find({ text: '达标 3 场' }))
@@ -519,7 +573,7 @@ test('calibration persists locally, excludes undated and prior starts and can be
   metrics.samples[2].startedAt = null
   const host = mockHost({ requests: { 'guard.snapshot': () => makeSnapshot({ metrics }) } })
   view = await mount(panelModule, { host, persisted: { plugin: { complianceOpen: true } } })
-  assert.ok(view.find({ text: '1/3 场' }))
+  assert.ok(view.find({ text: '1/2 场' }))
   await view.press({ text: '从现在起统计' })
   const since = Number(view.persisted.plugin.complianceSince)
   assert.ok(since > NOW)
@@ -535,9 +589,9 @@ test('calibration persists locally, excludes undated and prior starts and can be
   for (const text of ['1/1 场', '100%', '90%', '31.0']) assert.ok(view.find({ text }), text)
   assert.equal(view.find({ testId: 'strict-history' })?.props.title, '严格对照 · 2/4 场 (50%)')
   await view.toggle({ testId: 'strict-history' })
-  assert.ok(view.find({ text: '用户不足 2 轮' }))
+  assert.ok(view.find({ text: '用户角色证据不足' }))
   await view.press({ text: '恢复默认统计' })
-  assert.ok(view.find({ text: '2/4 场' }))
+  assert.ok(view.find({ text: '2/3 场' }))
   assert.equal(view.persisted.plugin.complianceSince, 0)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -565,7 +619,7 @@ test('local overview and native manual brake use the exact displayed thread and 
   assert.ok(view.find({ text: '—' }))
   await view.post('guard.updated', makeSnapshot({ active: [item],
     metrics: { ...sampleMetrics(null, null, 'fewUsers'), cachePct: 82, tokensPerSecond: 39.8 } }))
-  for (const text of ['82%', '39.8', '67%', '2/3 场']) assert.ok(view.find({ text }))
+  for (const text of ['82%', '39.8', '100%', '2/2 场']) assert.ok(view.find({ text }))
   await view.press({ text: '刹车' })
   assert.equal(pressed, true)
   assert.deepEqual(view.warnings, [])

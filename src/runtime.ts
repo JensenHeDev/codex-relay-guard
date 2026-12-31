@@ -16,6 +16,7 @@ export interface RuntimeFacts {
   model?: string
   effort?: RuntimeEffort
   models: string[]
+  pirten?: boolean
   // A new task (including the brake itself) can end without new model data.
   // Retain the most recent observed pair for relay only, never as current usage.
   previousSelection?: { model: string; effort?: RuntimeEffort }
@@ -59,12 +60,12 @@ export function assessRuntime(facts: RuntimeFacts | undefined, aliases = '', exp
   const models = facts?.models ?? []
   const strict = !!facts?.overflow || models.some(m => isStrictModel(m, aliases)) ||
     !!(expected && isStrictModel(expected, aliases))
-  const rule: ModelRule = strict ? 'strict' : actual || models.length ? 'general' : 'unknown'
+  const rule: ModelRule = strict || facts?.pirten ? 'strict' : actual || models.length ? 'general' : 'unknown'
   const switched = !!facts?.overflow || models.length > 1
   const modelMismatch = !!expected && models.some(m => m.toLowerCase() !== expected.toLowerCase())
   const effortMismatch = strict ? !!facts?.nonXhigh : !!(expectedEffort && facts?.lastEffort &&
     (facts.effortChanged || facts.lastEffort !== expectedEffort))
-  return { rule, switched, modelMismatch, effortMismatch, redline: strict && (switched || modelMismatch || effortMismatch) }
+  return { rule, switched, modelMismatch, effortMismatch, redline: rule === 'strict' && (switched || modelMismatch || effortMismatch) }
 }
 
 export type RuntimeSummary = ReturnType<typeof assessRuntime> & {
@@ -120,7 +121,9 @@ export function runtimeUsage(r: RuntimeSummary) {
 // Replace them immutably so an append cannot change old action evidence.
 export function observeRuntime(previous: RuntimeFacts | undefined, kind: string,
   payload: Record<string, unknown>, at: number): RuntimeFacts | undefined {
-  const old = previous ?? { models: [] }
+  const old: RuntimeFacts = kind === 'session_meta' && typeof payload.model_provider === 'string' &&
+    payload.model_provider.trim().toLowerCase() === 'pirten'
+    ? { ...(previous ?? { models: [] }), pirten: true } : previous ?? { models: [] }
   const turnId = typeof payload.turn_id === 'string' && payload.turn_id ? payload.turn_id : undefined
   const stamped = Number.isFinite(at) && at > 0
   if (kind === 'task_started') {
@@ -144,7 +147,7 @@ export function observeRuntime(previous: RuntimeFacts | undefined, kind: string,
   if (stamped && old.evidenceAt && at < old.evidenceAt) return previous
   const model = modelName(payload.model)
   const effort = runtimeEffort(payload.effort) ?? runtimeEffort(payload.reasoning_effort)
-  if (!model && !effort) return previous
+  if (!model && !effort) return old.pirten ? old : previous
   const facts = { ...old }
   if (stamped) facts.evidenceAt = at
   if (model) {
