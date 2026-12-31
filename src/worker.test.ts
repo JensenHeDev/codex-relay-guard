@@ -119,7 +119,7 @@ test('auto-brakes at threshold and auto-relays when fresh CONTINUE HANDOFF.md is
   const threadId = '44444444-4444-4444-8444-444444444444'
   writeSyntheticRollout(codexHome, threadId, wsDir, {
     rounds: 52,
-    tokens: 156_000,
+    tokens: 186_000,
     timestampMs: now - 5000
   })
 
@@ -231,12 +231,12 @@ test('stops chain on DONE or BLOCKED handoff and respects .codex-relay/running a
 
   writeSyntheticRollout(codexHome, threadDone, wsDone, {
     rounds: 55,
-    tokens: 160_000,
+    tokens: 190_000,
     timestampMs: now - 3000
   })
   writeSyntheticRollout(codexHome, threadManaged, wsManaged, {
     rounds: 60,
-    tokens: 170_000,
+    tokens: 200_000,
     timestampMs: now - 3000
   })
 
@@ -474,12 +474,12 @@ test('stops on BLOCKED handoff and enforces maxRelaysPerChain limit', async () =
 
   writeSyntheticRollout(codexHome, threadBlocked, wsBlocked, {
     rounds: 51,
-    tokens: 151_000,
+    tokens: 181_000,
     timestampMs: now - 4000
   })
   writeSyntheticRollout(codexHome, threadLimit, wsLimit, {
     rounds: 51,
-    tokens: 151_000,
+    tokens: 181_000,
     timestampMs: now - 4000
   })
 
@@ -633,7 +633,7 @@ function makeFixture(opts: {
   const id = '11111111-1111-4111-8111-000000000001'
   const addLog = (sessionId: string, rounds = 52, userTurns = opts.userTurns) => writeSyntheticRollout(
     home, sessionId, path, {
-      rounds, userTurns, tokens: opts.tokens ?? 155_000, timestampMs: time, interrupted: opts.interrupted
+      rounds, userTurns, tokens: opts.tokens ?? 185_000, timestampMs: time, interrupted: opts.interrupted
     }
   )
   addLog(id, opts.rounds)
@@ -1471,7 +1471,7 @@ test('counts API responses at the default threshold and honors a saved 50-round 
     const worker = await mountWorker(workerModule, { host })
     const before = await worker.request('guard.snapshot')
     assert.equal(before.settings.warningRounds, threshold)
-    assert.equal(before.settings.warningTokensK, 150)
+    assert.equal(before.settings.warningTokensK, 180)
     assert.equal(before.active[0].rounds, threshold - 1)
     assert.equal(before.active[0].toolCalls, threshold - 1)
     assert.equal(host.callsOf('terminal.sendText').length, 0)
@@ -2497,7 +2497,7 @@ for (const mode of ['stream', 'refreshed', 'overlap', 'partial', 'duplicate', 'i
         if (mode === 'late-unlinked') linked = false
         if (mode === 'late-agent') f.agents.push({ ...f.agent, sessionId: successorThread })
         if (mode === 'late-effort') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
-        if (mode === 'late-limit') appendFileSync(file, usageEvent(++time, 45, 160000))
+        if (mode === 'late-limit') appendFileSync(file, usageEvent(++time, 45, 180000))
       }
       if (reads === 1) {
         if (mode === 'during-brake') assert.ok((await engine.manualBrake(card.key)).ok)
@@ -2511,7 +2511,7 @@ for (const mode of ['stream', 'refreshed', 'overlap', 'partial', 'duplicate', 'i
         if (mode === 'model') appendModel(file, 'lab/general', 'xhigh', ++time)
         if (mode === 'closed') appendFileSync(file, logEvent('task_complete', ++time, { turn_id: '1' }))
         if (mode === 'unlinked') linked = false
-        if (mode === 'limit') appendFileSync(file, usageEvent(++time, 40, 160000))
+        if (mode === 'limit') appendFileSync(file, usageEvent(++time, 40, 180000))
         if (mode === 'replaced') { rmSync(file); f.addLog(cliThread, 18); appendModel(file, 'gpt-6.3-astra', 'xhigh', ++time) }
         if (mode === 'rewrite') {
           const old = readFileSync(file, 'utf8')
@@ -2561,7 +2561,8 @@ for (const mode of ['stream', 'refreshed', 'overlap', 'partial', 'duplicate', 'i
 }
 
 for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch', 'approval', 'input', 'conflicting-agent',
-  'natural', 'blocked', 'done', 'model', 'instance', 'missing', 'foreign', 'timeout', 'race', 'budget']) {
+  'natural', 'blocked', 'done', 'model', 'instance', 'missing', 'foreign', 'timeout', 'race', 'budget',
+  'default-context', 'capped-context', 'capped-rounds', 'lower-context']) {
   test('successor-only grant is scoped, bounded and never submits to the source: ' + mode, async () => {
     const f = makeFixture({ rounds: 18, tokens: 11000 })
     const cli = mode === 'cli' || mode === 'instance'
@@ -2590,6 +2591,11 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
     } }, { host: f.host })
     let worker = await mount()
     if (mode === 'budget') await engine.setSetting('maxRelaysPerChain', 1)
+    if (mode.startsWith('capped-')) {
+      await engine.setSetting('warningRounds', 95)
+      await engine.setSetting('warningTokensK', 240)
+    }
+    if (mode === 'lower-context') await engine.setSetting('warningTokensK', 160)
     const card = (await engine.refresh()).active[0]
     assert.ok(card.directTicket)
     const grant = (ticket: string) => engine.authorizeDirect(windowRef(card), ticket, 'Implement parser', 'Pass parser tests')
@@ -2610,6 +2616,34 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
     assert.ok(await grant(card.directTicket!).then(() => false, () => true))
     assert.equal(brake, '')
     assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    if (mode.endsWith('-context') || mode === 'capped-rounds') {
+      const limit = mode === 'lower-context' ? 160_000 : 180_000
+      let count = 18
+      const progress = async (rounds: number, tokens: number) => {
+        while (count < rounds) appendFileSync(file, usageEvent(++time, ++count, tokens))
+        return (await engine.refresh()).active[0]
+      }
+      const early = await progress(33, 152_000)
+      assert.equal(early.rounds, 33)
+      assert.equal(early.contextTokens, 152_000)
+      assert.equal(early.warned, false)
+      assert.equal((await progress(74, limit - 1)).warned, false)
+      assert.equal(brake, '')
+      if (mode === 'capped-rounds') {
+        assert.ok((await progress(75, limit - 1)).warned)
+      } else {
+        // Cross the context line without also reaching the round limit.
+        appendFileSync(file, JSON.stringify({ type: 'token_usage_record', payload: {
+          response_id: 'pending', usage: { output_tokens: 2, total_tokens: limit }
+        } }) + '\n')
+        const at = (await engine.refresh()).active[0]
+        assert.equal(at.rounds, 74)
+        assert.ok(at.warned)
+      }
+      assert.ok(brake.includes('自动刹车'))
+      await worker.deactivate()
+      return
+    }
     if (mode === 'restart') { await worker.deactivate(); worker = await mount(); await engine.refresh() }
     if (mode === 'stop') await engine.stopChain(c.id)
     if (mode === 'ignore') await engine.toggleIgnore(card.key, true)
@@ -2664,7 +2698,7 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
 }
 
 for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 'terminal', 'waiting', 'replay',
-  'concurrent', 'new-input', 'restart', 'foreign-chat', 'unlinked', 'instance', 'stop', 'brake', 'compact',
+  'concurrent', 'safe-margin', 'new-input', 'restart', 'foreign-chat', 'unlinked', 'instance', 'stop', 'brake', 'compact',
   'aborted', 'bad-line', 'done', 'closed', 'effort', 'model', 'plan-marker', 'peer', 'thread', 'task',
   'threshold', 'rounds', 'context', 'expired', 'disabled', 'late-peer', 'late-input', 'late-model', 'late-context',
   'expired-grant', 'wrong-ticket', 'wrong-id', 'manual-click', 'stale-grant', 'late-duplicate',
@@ -2719,7 +2753,7 @@ for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 
       f.agent.stateStartedAt = ++time
     } else appendFileSync(file, inputEvent('updated requirement', ++time))
     const pause = (await engine.refresh()).active[0]
-    const ref = windowRef(pause)
+    let ref = windowRef(pause)
     const rejected = (p: Promise<unknown>) => p.then(() => false, () => true)
     assert.equal(savedChain(f.host).phase, 'paused')
     assert.ok(!pause.canAuthorize && !pause.directTicket)
@@ -2741,7 +2775,7 @@ for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 
       if (event === 'model') appendModel(file, 'lab/general', 'xhigh', ++time)
       if (event === 'effort') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
       if (event === 'input') appendFileSync(file, inputEvent('another scope', ++time))
-      if (event === 'context') appendFileSync(file, usageEvent(++time, 19, 120000))
+      if (event === 'context') appendFileSync(file, usageEvent(++time, 19, 144000))
     }
     mutate(mode)
     if (mode === 'new-input') mutate('input')
@@ -2778,7 +2812,22 @@ for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 
     if (mode === 'compact') appendFileSync(file, JSON.stringify({ type: 'context_compacted' }) + '\n')
     if (mode === 'aborted') appendFileSync(file, logEvent('turn_aborted', ++time))
     if (mode === 'bad-line') appendFileSync(file, '{broken}\n')
-    if (mode === 'rounds') for (let i = 19; i <= 52; i++) appendFileSync(file, usageEvent(++time, i))
+    if (mode === 'rounds' || mode === 'safe-margin') {
+      const last = mode === 'rounds' ? 60 : 59
+      for (let i = 19; i <= last; i++) appendFileSync(file, usageEvent(++time, i, 143_999))
+      const current = (await engine.refresh()).active[0]
+      assert.equal(current.rounds, last)
+      assert.equal(current.contextTokens, 143_999)
+      assert.equal(!!current.canReviewLock, mode === 'safe-margin')
+      assert.ok(await rejected(unlock()), 'an old card cannot confirm after usage changes')
+      ref = windowRef(current)
+    }
+    if (mode === 'context') {
+      const current = (await engine.refresh()).active[0]
+      assert.equal(current.contextTokens, 144_000)
+      assert.ok(current.lockNearLimit && !current.canReviewLock)
+      ref = windowRef(current)
+    }
     if (mode === 'disabled') await engine.setSetting('autoRelay', false)
     if (mode === 'threshold') await engine.setSetting('warningRounds', 22)
     if (mode === 'manual-click') await engine.manualBrake(pause.key)
@@ -2789,7 +2838,7 @@ for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 
       await engine.refresh()
     }
     const allowed = ['direct','stages','stages-to-direct','direct-to-stages','terminal','waiting','replay',
-      'concurrent','expired-grant','stale-grant'].includes(mode) || mode.startsWith('late-')
+      'concurrent','safe-margin','expired-grant','stale-grant'].includes(mode) || mode.startsWith('late-')
     if (!allowed) {
       assert.ok(await rejected(unlock()), mode)
       assert.equal(savedChain(f.host).phase, 'paused')
@@ -2798,10 +2847,14 @@ for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 
       return
     }
     // Either request can finish its asynchronous identity check first.
-    const attempts = await Promise.allSettled(mode === 'concurrent' ? [unlock(), unlock()] : [unlock()])
-    const opened = attempts.filter(result => result.status === 'fulfilled')
-    assert.equal(opened.length, 1)
-    const fresh = opened[0].value.active[0]
+    const confirmOnce = async () => {
+      if (mode !== 'concurrent') return unlock()
+      const attempts = await Promise.allSettled([unlock(), unlock()])
+      const opened = attempts.filter(result => result.status === 'fulfilled')
+      assert.equal(opened.length, 1)
+      return opened[0].value
+    }
+    const fresh = (await confirmOnce()).active[0]
     assert.ok(fresh.reauthorization && !fresh.chain && fresh.directTicket && (cli || fresh.canAuthorize))
     assert.ok(await rejected(unlock()))
     assert.equal(sent.length, Number(stages))
@@ -3146,7 +3199,7 @@ test('continuous CLI brake uses its stage marker and closes only after a matchin
 test('a copied CLI launch prompt cannot inherit delivery or consume the owner’s plan', async () => {
   const f = await launchFixture({ continuous: true, model: 'lab/general', effort: 'medium' })
   const foreign = f.addLog(successorThread, 0)
-  writeFileSync(foreign, f.body(successorThread, f.prompt, 170_000))
+  writeFileSync(foreign, f.body(successorThread, f.prompt, 190_000))
   appendModel(foreign, 'lab/general', 'medium', f.at)
   f.agents.push({ ...f.agent, terminalId: 'foreign', sessionId: successorThread })
   const result = await f.worker.request('guard.refresh')
@@ -3189,7 +3242,7 @@ for (const policy of ['direct', 'plan', 'different-input', 'insufficient-evidenc
     appendModel(f.file, 'gpt-6.3-astra', 'xhigh', at)
     if (policy === 'different-input') appendFileSync(f.file, inputEvent('User revised the task', at + 1))
     appendFileSync(f.file, testEvidence(at) +
-      Array.from({ length: 19 }, (_, i) => usageEvent(at + i + 2, i + 2, i === 18 ? 155000 : 12000)).join(''))
+      Array.from({ length: 19 }, (_, i) => usageEvent(at + i + 2, i + 2, i === 18 ? 185000 : 12000)).join(''))
     const card = (await f.worker.request('guard.refresh')).active[0]
     assert.equal(card.binding, 'launch')
     assert.ok(card.warned)
@@ -3237,13 +3290,13 @@ test('proved CLI survives done, delayed append, unchanged mtime, restarts and a 
   assert.equal(waiting.brakeUnavailable, true)
   const t = f.agent.stateStartedAt
   appendFileSync(f.file, logEvent('task_started', t, { turn_id: 'b' }) +
-    inputEvent('Review changes', t) + usageEvent(t, 2, 155_000))
+    inputEvent('Review changes', t) + usageEvent(t, 2, 185_000))
   utimesSync(f.file, new Date(f.at), new Date(f.at))
   const resumed = (await again.request('guard.refresh')).active[0]
   assert.equal(resumed.binding, 'launch')
   assert.equal(resumed.rounds, 2)
   assert.equal(resumed.userTurns, 2)
-  assert.equal(resumed.contextTokens, 155_000)
+  assert.equal(resumed.contextTokens, 185_000)
   assert.equal(resumed.warned, true)
   assert.equal(f.host.callsOf('terminal.sendText').length, 1)
   assert.equal(f.host.callsOf('agent.launch').length, 0)
@@ -3253,7 +3306,7 @@ test('proved CLI survives done, delayed append, unchanged mtime, restarts and a 
 for (const mode of ['copy', 'switched', 'concurrent', 'reused', 'untrusted', 'closed']) {
   test('no CLI authority from stale or conflicting launch evidence: ' + mode, async () => {
     const f = await launchFixture()
-    writeFileSync(f.file, f.body(cliThread, mode === 'untrusted' ? 'A different task' : f.prompt, 170_000))
+    writeFileSync(f.file, f.body(cliThread, mode === 'untrusted' ? 'A different task' : f.prompt, 190_000))
     if (mode === 'copy') {
       const other = '11111111-1111-4111-8111-000000000002'
       writeFileSync(f.addLog(other), f.body(other, f.prompt))
@@ -3388,7 +3441,7 @@ test('CLI without an address keeps provisional progress over done and excludes s
   f.agent.state = 'working'
   const again = await mountWorker(workerModule, { host: f.host })
   assert.equal((await again.request('guard.snapshot')).active[0].binding, 'previous')
-  appendFileSync(file, logEvent('task_started', t, { turn_id: 'new' }) + inputEvent('Review', t) + usageEvent(t, 17, 170_000))
+  appendFileSync(file, logEvent('task_started', t, { turn_id: 'new' }) + inputEvent('Review', t) + usageEvent(t, 17, 190_000))
   utimesSync(file, new Date(at), new Date(at))
   const second = (await again.request('guard.refresh')).active[0]
   assert.equal(second.rounds, 17)
@@ -3527,7 +3580,7 @@ test('a fast done-to-working flip cannot reuse a still-open previous task as sen
   await f.worker.request('guard.refresh')
   f.agent.state = 'working'
   f.agent.stateStartedAt += 500
-  appendFileSync(f.file, usageEvent(f.at + 10, 2, 168_000))
+  appendFileSync(f.file, usageEvent(f.at + 10, 2, 188_000))
   assert.equal((await f.worker.request('guard.refresh')).active[0].brakeUnavailable, true)
   assert.equal(f.host.callsOf('terminal.sendText').length, 0)
   await f.worker.deactivate()
@@ -3582,7 +3635,7 @@ function nativeFixture(mode = 'ok', threshold = 150, rounds = 67) {
   return { ...f, module, desktop, commands, sends, orcaSessionId, requestId, complete: () => { pending = false } }
 }
 
-test('native Chat steers the mapped Orca address once at 150K, including after restart', async () => {
+test('native Chat steers the mapped Orca address once at an explicitly saved 150K, including after restart', async () => {
   const f = nativeFixture()
   const worker = await mountWorker(f.module, { host: f.host })
   const snap = await worker.request('guard.snapshot')
@@ -4481,7 +4534,7 @@ test('general follow-up invalidates a stale handoff without arming the strict on
 })
 
 test('an unmirrored raw threshold can brake general work after compaction, but never at 250K', async () => {
-  for (const n of [149999, 150000, 250000]) {
+  for (const n of [179999, 180000, 250000]) {
     const f = makeFixture({ rounds: 18, tokens: 2000 })
     const file = f.addLog(cliThread, 18)
     appendModel(file, 'general', 'medium')
@@ -4491,9 +4544,9 @@ test('an unmirrored raw threshold can brake general work after compaction, but n
     const w = await mountWorker(workerModule, { host: f.host })
     const card = (await w.request('guard.snapshot')).active[0]
     assert.equal(card.contextTokens, n)
-    assert.equal(card.warned, n === 150000)
-    assert.equal(f.host.callsOf('terminal.sendText').length, n === 150000 ? 1 : 0)
-    assert.equal(card.brakeUnavailable, n >= 150000)
+    assert.equal(card.warned, n === 180000)
+    assert.equal(f.host.callsOf('terminal.sendText').length, n === 180000 ? 1 : 0)
+    assert.equal(card.brakeUnavailable, n >= 180000)
     assert.ok(card.health !== 'interrupted')
     await w.deactivate()
   }
@@ -4792,7 +4845,7 @@ test('clearing a shortfall is durable, stale-safe and does not ignore the next t
 // Exercise the production matching, scanner, native Chat resolver, CLI argument
 // builder and receipt parser. Only the host, local index and subprocess are fakes.
 async function dispatchFixture(mode = 'ok') {
-  const f = makeFixture({ fresh: true, rounds: 6, tokens: mode === 'high' ? 125_000 : 12_000 })
+  const f = makeFixture({ fresh: true, rounds: 6, tokens: mode === 'high' ? 144_000 : 12_000 })
   f.agent.terminalId = mode === 'terminal' ? 'fixture-t1' : null
   f.agent.state = mode === 'busy' ? 'working' : mode === 'waiting' ? 'waiting' : 'done'
   const at = f.agent.stateStartedAt

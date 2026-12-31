@@ -757,7 +757,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
   assert.ok(view.find({ text: '助手 38 轮' }))
   assert.ok(view.find({ text: '工具 35 次' }))
   assert.equal(view.find({ text: '用户角色证据不足' }), null)
-  assert.ok(view.find({ text: '110K/150K' }))
+  assert.ok(view.find({ text: '110K/180K' }))
 
   await view.press({ text: '刹车' })
   assert.equal(brakedKey, 'term:t-1')

@@ -16,6 +16,7 @@ export type HealthStatus =
 export const CLI_BACKGROUND_NOTICE = '单模型站点可能把 CLI 后台请求转给主模型。请先核对辅助功能，未落盘的请求无法跟进。'
 
 export const PIRTEN_LIMITS = { minUsers: 2, minRounds: 15, maxRounds: 100 } as const
+export const RELAY_LIMITS = { warningRounds: 75, warningTokensK: 180 } as const
 export const FINAL_LIMITS = { rounds: 85, tokens: 225_000, hardTokens: 250_000 } as const
 
 // Unknown legacy logs retain the safety fences. Only verified model evidence
@@ -162,10 +163,21 @@ export function windowReview(s: MonitoredSession, language: Language = 'zh-CN') 
   return { issues, compactIssues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
 }
 
+// A lower user setting wins independently on each axis. Only a live chain
+// caps higher settings, including the last check just before delivery.
+export function relayLimits(cfg: GuardSettings) {
+  return {
+    warningRounds: Math.min(cfg.warningRounds, RELAY_LIMITS.warningRounds),
+    warningTokensK: Math.min(cfg.warningTokensK, RELAY_LIMITS.warningTokensK)
+  }
+}
+
+export function reachedWarning(rounds: number, tokens: number, limits: ReturnType<typeof relayLimits>) {
+  return rounds >= limits.warningRounds || tokens >= limits.warningTokensK * 1000
+}
+
 export function windowLimits(s: MonitoredSession, cfg: GuardSettings) {
-  return s.chain && !s.chain.issue ? {
-    warningRounds: Math.min(cfg.warningRounds, 65), warningTokensK: Math.min(cfg.warningTokensK, 150)
-  } : cfg
+  return s.chain && !s.chain.issue ? relayLimits(cfg) : cfg
 }
 
 // Use raw counts for decisions. Rounding 179,999 up to 180K would
@@ -385,8 +397,7 @@ export const DEFAULT_SETTINGS: GuardSettings = {
   autoRelay: false,
   launchSurface: 'chat',
   mobileReport: true,
-  warningRounds: 75,
-  warningTokensK: 150,
+  ...RELAY_LIMITS,
   stallMinutes: 5,
   maxRelaysPerChain: 24,
   pollIntervalSec: 5,

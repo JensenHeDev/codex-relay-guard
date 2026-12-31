@@ -99,7 +99,7 @@ const activeSnapshot: GuardSnapshot = {
       rounds: 51,
       toolCalls: 49,
       roundStatus: 'in_range',
-      contextTokens: 152_000,
+      contextTokens: 182_000,
       lastEventAt: NOW - 25_000,
       stateStartedAt: NOW - 1_800_000,
       warned: true,
@@ -174,7 +174,7 @@ const activeSnapshot: GuardSnapshot = {
       at: NOW - 30_000,
       level: 'warning',
       project: 'demo-cli',
-      message: '触发自动刹车（51 轮 / 152K），等待写出 HANDOFF.md'
+      message: '触发自动刹车（51 轮 / 182K），等待写出 HANDOFF.md'
     },
     {
       id: 'log-2',
@@ -304,7 +304,7 @@ export function manyWindows(count: number): GuardSnapshot {
     if (n === 8) Object.assign(item, { sessionId: null, binding: 'observed', brakeUnavailable: true,
       canBind: true, rounds: 75, healthReason: '缺少当前线程绑定' })
     if (n === 9) item.missingTools = 2
-    if (n === 10) Object.assign(item, { warned: true, health: 'braked', rounds: 52 })
+    if (n === 10) Object.assign(item, { warned: true, health: 'braked', rounds: 75 })
     if (n === 11) Object.assign(item, { health: 'interrupted', healthReason: '检测到异常中断' })
     if (n === 12) item.contextTokens = 250_000
     if (n === 13) Object.assign(item, { userTurns: 1, roundStatus: 'below_minimum' })
@@ -392,7 +392,7 @@ export function relayIssues(language: GuardSnapshot['settings']['language'] = 'z
   pending.brakeUnavailable = true
   over.chainCount = 25
   snap.active = [closing, paused, pending, over]
-  snap.summary.activeCount = 4
+  snap.summary = { activeCount: 4, warningCount: 2, alertCount: 1, maxUsagePct: 100 }
   return snap
 }
 
@@ -425,12 +425,12 @@ export function directCards(language: GuardSnapshot['settings']['language']) {
 
 export function lockCard(language: 'zh-CN' | 'en', near = false): GuardSnapshot {
   const card = { ...chainCard(), canAuthorize: false, canReviewLock: !near, lockNearLimit: near,
-    userTurns: 1, userRoles: 2, instructionRoles: 1, brakeTurns: 0, rounds: near ? 52 : 18,
+    userTurns: 1, userRoles: 2, instructionRoles: 1, brakeTurns: 0, rounds: near ? 60 : 18,
     chainCount: 0, brakeUnavailable: true, contextTokens: 24000,
     chain: { id: 'paused', direct: true as const, step: 1, total: 1, count: 0, max: 24, until: NOW + 600000,
       issue: '输入、任务或线程发生变化，请核对范围' } }
   return { ...emptySnapshot, settings: { ...DEFAULT_SETTINGS, language, enabled: true, autoRelay: true },
-    active: [card], summary: { ...emptySnapshot.summary, activeCount: 1 } }
+    active: [card], summary: { ...emptySnapshot.summary, activeCount: 1, maxUsagePct: near ? 80 : 24 } }
 }
 
 export function standby(language: 'zh-CN' | 'en', attention = false): GuardSnapshot {

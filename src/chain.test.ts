@@ -22,6 +22,19 @@ function report(c: Chain, status = 'DONE') {
       '## 当前进度', 'fixed', '## 已改文件', 'src/parser.ts', '## 验证结果', 'tests passed', '## 下一步清单', 'verify next component'].join('\n') }
 }
 
+test('both languages show the effective round and context limits independently for each grant', () => {
+  const c = create()
+  for (const language of ['zh-CN', 'en'] as const) {
+    for (const [warningRounds, warningTokensK, rounds, tokens] of [[95, 240, 75, 180], [50, 210, 50, 180], [90, 140, 75, 140]]) {
+      const cfg = { ...DEFAULT_SETTINGS, language, warningRounds, warningTokensK }
+      assert.ok(directPrompt({ ...c, direct: true, phase: 'reserved' }, cfg).includes(rounds + ' / ' + tokens + 'K'))
+      const limit = rounds + (language === 'en' ? ' rounds / ' : ' 轮 / ') + tokens + 'K'
+      assert.ok(chainPrompt(c, cfg).includes(limit))
+      assert.ok(chainPrompt(c, cfg, true).includes(limit))
+    }
+  }
+})
+
 test('successor-only prompts retain the grant without trusting a handoff or starting a stage', () => {
   const c = { ...create(), direct: true as const, max: 3 }
   const doc = (chain: Chain) => ({ ...report(chain), body: report(chain, 'CONTINUE').body.replace('1/2', '1/1') })

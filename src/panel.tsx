@@ -39,7 +39,7 @@ import { LAUNCH_EFFORTS, featureTemplates, taskPresets, launchEffort, planHint, 
 import {
   DEFAULT_SETTINGS,
   CLI_BACKGROUND_NOTICE,
-  PIRTEN_LIMITS, roleEvidence, brakeCaution, windowLimits,
+  PIRTEN_LIMITS, roleEvidence, brakeCaution, relayLimits, windowLimits,
   FINAL_LIMITS,
   windowReview,
   windowRef, retireCard, type WindowRef, type EndedReview,
@@ -1415,6 +1415,7 @@ export default function Panel() {
   const logsOpen = read(logsOpenAtom)
 
   const settings = snapshot?.settings ?? DEFAULT_SETTINGS
+  const relay = relayLimits(settings)
   const form = taskForm(settings)
   const { active, finished, windows, reviews, followUps, grants } = panelWindows(snapshot)
   const { activeCount, finishedCount, ignoredCount } = windowCounts(windows)
@@ -1525,7 +1526,7 @@ export default function Panel() {
                   <Text size="xs">{t('警戒线 · {0} 轮或 {1}K · 每链最多 {2} 次', settings.warningRounds, settings.warningTokensK, settings.maxRelaysPerChain)}</Text>
                   <Text size="xs" muted>{t('接力优先沿用原模型和档位。严格模型固定 xhigh。')}</Text>
                   <Text size="xs" muted>{settings.launchSurface === 'chat' ? t('优先原生 Chat，手机可对话') : t('新窗口用 CLI')}</Text>
-                  <Text size="xs" muted>{t('连续任务 · {0} 轮或 {1}K 收尾，严格续窗至少 16 轮', Math.min(65, settings.warningRounds), Math.min(150, settings.warningTokensK))}</Text>
+                  <Text size="xs" muted>{t('连续任务 · {0} 轮或 {1}K 收尾，严格续窗至少 16 轮', relay.warningRounds, relay.warningTokensK)}</Text>
                   <Text size="xs" muted>{t('本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整')}</Text>
                   <Text size="xs" muted>{t('严格会话续发 · 85 轮或 225K 仅再提醒一次')}</Text>
                   <Text size="xs" muted>{t('通用模型无轮数限制。所有模型达到 250K 后停止投递。')}</Text>

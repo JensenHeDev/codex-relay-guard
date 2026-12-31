@@ -1,6 +1,6 @@
 // Shared, local-only decisions. The panel can suggest a route. Only the worker
 // has live workspace, rollout and Chat evidence to actually use it.
-import { PIRTEN_LIMITS, waterline, type GuardSnapshot, type MonitoredSession, type WorkspaceOption } from './protocol'
+import { PIRTEN_LIMITS, RELAY_LIMITS, reachedWarning, waterline, type GuardSnapshot, type MonitoredSession, type WorkspaceOption } from './protocol'
 
 export interface DispatchRequest {
   prompt: string
@@ -54,7 +54,7 @@ export function nearLimit(card: MonitoredSession, settings: GuardSnapshot['setti
   // Finished cards intentionally have no live warning badge. Keep the raw
   // ratios here so a completed high-context turn is never offered for reuse.
   const { peak } = waterline(card, settings)
-  return peak >= 80 || card.rounds >= 65 || card.contextTokens >= 150_000 || !!card.pendingLimit
+  return peak >= 80 || reachedWarning(card.rounds, card.contextTokens, RELAY_LIMITS) || !!card.pendingLimit
 }
 
 export function dispatchAdvice(snapshot: GuardSnapshot, workspaceId: string) {

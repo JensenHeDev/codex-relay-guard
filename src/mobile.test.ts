@@ -30,7 +30,7 @@ function relay(project: string, fields: Partial<RelayRecord> = {}): RelayRecord 
 
 test('phone ranks by danger, then pressure, and leaves the complete list below the six-row glance', () => {
   const cards = [
-    card('idle', { agentState: 'waiting' }), card('busy'), card('near', { contextTokens: 120_000 }),
+    card('idle', { agentState: 'waiting' }), card('busy'), card('near', { contextTokens: 144_000 }),
     card('past', { agentState: 'done', health: 'interrupted' }),
     card('stuck', { health: 'stalled', showActivityTime: true, lastEventAt: now - 420_000 }),
     card('full', { rounds: 75 }), card('stop', { rounds: 99, pendingLimit: true }),

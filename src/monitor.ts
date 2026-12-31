@@ -19,7 +19,7 @@ import { type DesktopActions, type DesktopLaunch, desktopActions } from './deskt
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
   DEFAULT_SETTINGS,
-  FINAL_LIMITS, PIRTEN_LIMITS,
+  FINAL_LIMITS, PIRTEN_LIMITS, relayLimits, reachedWarning,
   protection,
   roundStatus,
   windowReview,
@@ -859,7 +859,7 @@ export class GuardEngine {
     if (this.stopped) return this.buildSnapshot()
     const nowMs = this.now()
     const settings = this.settings
-    const warningTokens = settings.warningTokensK * 1000
+    const relay = relayLimits(settings)
     const stallThresholdMs = settings.stallMinutes * 60_000
     let dirty = false
     const mobileCards: MonitoredSession[] = []
@@ -1255,8 +1255,6 @@ export class GuardEngine {
             dirty = true
           }
           const continuous = chain?.phase === 'running'
-          const brakeAt = continuous ? Math.min(settings.warningRounds, NIGHT.rounds) : settings.warningRounds
-          const tokenAt = continuous ? Math.min(warningTokens, 150000) : warningTokens
           const recorded = Boolean(thread && this.store.deliveries[thread])
           const inactive = !!agent.terminalId && !context.has(agent.terminalId)
           const route = agent.terminalId ? this.orca.host.has('terminal.sendText') && !inactive
@@ -1299,7 +1297,7 @@ export class GuardEngine {
           let deliveryIssue: string | null = null
           if ((eligible || canDefend) && matched) {
             if (eligible) this.targets.set(key, matched)
-            if (settings.enabled && (canDefend || rec.rounds >= brakeAt || pressure >= tokenAt)) {
+            if (settings.enabled && (canDefend || reachedWarning(rec.rounds, pressure, continuous ? relay : settings))) {
               dirty = true
               const result = await this.triggerBrake(rec, canDefend ? 'final' : 'auto', nowMs, matched)
               if (!result.ok) deliveryIssue = result.message
@@ -1486,8 +1484,7 @@ export class GuardEngine {
           const canAuthorize = !!(exact && matched && !agent.terminalId && rec.sessionId && settings.enabled && settings.autoRelay &&
             !managedByProjectRelay && !rec.ignored && !rec.warned && !rec.brakePending && !rec.brakeError && !rec.relayed &&
             (!rec.chainId || reauthorization) && !recorded && !this.busyPath(rec.workspacePath) && !matched.cursor.counting.readOnlyAudit &&
-            !limits.hard && !high && rec.rounds < Math.min(settings.warningRounds, NIGHT.rounds) &&
-            pressure < Math.min(warningTokens, 150000) && !meter?.abnormal && !meter?.compacted &&
+            !limits.hard && !high && !reachedWarning(rec.rounds, pressure, relay) && !meter?.abnormal && !meter?.compacted &&
             !!runtime?.model && !runtime.redline && !runtime.switched && !runtime.effortChanged && !outcomeInterrupted &&
             !!matched.cursor.counting.lastTaskId && matched.cursor.counting.grantMarker === priorGrant && !meter?.failed && !meter?.interrupted &&
             (agent.state === 'working' ? !matched.cursor.counting.closed : agent.state === 'done' && meter?.ended &&
@@ -1877,8 +1874,9 @@ export class GuardEngine {
   }
 
   private recoveryNearLimit(row: RolloutCacheEntry) {
-    return row.meter.rounds + pendingResponse(row) >= .8 * Math.min(this.settings.warningRounds, NIGHT.rounds) ||
-      contextPressure(row) >= 800 * Math.min(this.settings.warningTokensK, 150)
+    const { warningRounds, warningTokensK } = relayLimits(this.settings)
+    return (row.meter.rounds + pendingResponse(row)) * 100 >= 80 * warningRounds ||
+      contextPressure(row) >= 800 * warningTokensK
   }
 
   private recoverySafe(c: Chain, rec: PersistedSessionState, row: RolloutCacheEntry) {
@@ -2001,8 +1999,7 @@ export class GuardEngine {
       !m.ended && !k.closed && !m.abnormal && !m.compacted && !m.interrupted && !m.turnFailure && !m.failed && !m.brakeTurns &&
       !!m.runtime?.model && !runtime.redline && !runtime.switched && !m.runtime.effortChanged &&
       !!m.runtime.effort && relayTarget(settings, m.runtime).effort === m.runtime.effort &&
-      !limits.hard && !limits.high && m.rounds < Math.min(settings.warningRounds, NIGHT.rounds) &&
-      pressure < Math.min(settings.warningTokensK * 1000, 150000)
+      !limits.hard && !limits.high && !reachedWarning(m.rounds, pressure, relayLimits(settings))
   }
 
   // The ticket pins the task and input. Only this form may outlive activity
@@ -2515,8 +2512,8 @@ export class GuardEngine {
             !this.settings.autoRelay || !boundInput(chain, target.cursor, false))) ||
           (final && (!this.settings.enabled || defense.status !== 'pending' ||
             this.store.defenses[thread] !== defense)) || !eligibleNow() ||
-          (reason === 'auto' && (!this.settings.enabled || (rec.rounds < Math.min(this.settings.warningRounds, chain ? NIGHT.rounds : Infinity) &&
-            context < Math.min(this.settings.warningTokensK, chain ? 150 : Infinity) * 1000)))) return await cancelUnsent()
+          (reason === 'auto' && (!this.settings.enabled ||
+            !reachedWarning(rec.rounds, context, chain ? relayLimits(this.settings) : this.settings)))) return await cancelUnsent()
       const audit = !!target.cursor.counting.readOnlyAudit
       const standard = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker, this.assessment(target).rule, audit, this.settings.language)
       const prompt = chain && !chain.direct && !audit ? [standard.split('\n').slice(0, 3).join('\n'),

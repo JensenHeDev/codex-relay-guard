@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { dispatchAdvice, matchWorkspaces, validPrompt } from './dispatch'
+import { dispatchAdvice, matchWorkspaces, nearLimit, validPrompt } from './dispatch'
 import { manyWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type GuardSnapshot, type MonitoredSession } from './protocol'
 
@@ -47,17 +47,25 @@ test('a single live shortfall wins, ambiguous original windows require a choice,
   assert.equal(advice([sample({ managedByProjectRelay: true })]).available, false)
 })
 
+test('dispatch honors both safety caps even with higher custom thresholds', () => {
+  const raised = { ...DEFAULT_SETTINGS, warningRounds: 95, warningTokensK: 240 }
+  assert.equal(nearLimit(sample({ rounds: 74, contextTokens: 179_999 }), raised), false)
+  assert.equal(nearLimit(sample({ rounds: 75 }), raised), true)
+  assert.equal(nearLimit(sample({ contextTokens: 180_000 }), raised), true)
+  assert.equal(nearLimit(sample({ pendingLimit: true }), raised), true)
+})
+
 test('finished cards retain raw pressure and a running or approval window is never a follow-up destination', () => {
   const low = sample()
   for (const agentState of ['working', 'waiting', 'blocked'] as const)
     assert.equal(advice([low], [sample({ agentState })]).suggested, 'new')
   for (const changed of [
-    { rounds: 60 }, { rounds: 15 }, { contextTokens: 120_000 }, { contextTokens: 250_000 }, { contextTokens: 0 },
+    { rounds: 60 }, { rounds: 15 }, { contextTokens: 144_000 }, { contextTokens: 250_000 }, { contextTokens: 0 },
     { detached: true }, { binding: 'previous' }, { binding: 'observed' }, { binding: 'unknown' }, { incomplete: true },
     { warned: true }, { missingTools: 1 }, { ignored: true }, { compacted: true }, { health: 'interrupted' },
     { priorAbnormal: true }, { terminalId: 'cli' }, { dispatchTicket: undefined }
   ] as const) assert.equal(advice([sample(changed)]).suggested, 'new', JSON.stringify(changed))
-  assert.equal(advice([sample({ contextTokens: 119_999 })]).suggested, 'turn')
+  assert.equal(advice([sample({ contextTokens: 143_999 })]).suggested, 'turn')
   assert.equal(advice([sample({ contextTokens: 40_000 })], [], {
     settings: { ...DEFAULT_SETTINGS, warningTokensK: 50 }
   }).suggested, 'new')
