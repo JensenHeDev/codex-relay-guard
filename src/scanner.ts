@@ -23,7 +23,7 @@ export interface RolloutCacheEntry extends RolloutFileEntry {
 
 type Cache = Map<string, RolloutCacheEntry>
 type SavedEntry = Omit<RolloutCacheEntry, 'meter' | 'cursor'> & {
-  schema: 8
+  schema: 9
   data: RolloutMeter
   state: Omit<RolloutCursor['counting'], 'userSources' | 'pending'>
   pending: [string, number][]
@@ -294,9 +294,9 @@ export class RolloutIndex {
   restore(records: unknown): void {
     if (!Array.isArray(records)) return
     for (const row of records.slice(0, 2 * HISTORY_LIMIT) as SavedEntry[]) {
-      // v8 scopes paired tool evidence to a single grant or launch.
+      // v9 excludes non-terminal command receipts from successful check evidence.
       // Older caches must be reparsed before use.
-      if (row?.schema !== 8 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
+      if (row?.schema !== 9 || !Number.isInteger(row.head) || !Number.isInteger(row.tail) ||
           !Number.isFinite(row.ctimeMs) || !(row.data?.meta?.id || row.data?.meta?.sessionId) ||
           !row.state?.closed || !Number.isSafeInteger(row.offset) || row.offset <= 0 || row.offset !== row.size) continue
       const facts = row.data.runtime
@@ -583,8 +583,8 @@ export class RolloutIndex {
     const signature = JSON.stringify(this.history.map((r) => [r.file, r.identity, r.size, r.mtimeMs, r.ctimeMs, r.head, r.tail]))
     if (signature === this.saved) return
     const rows = this.history.map((r) => {
-      const { userSources: _, pending, ...state } = r.cursor.counting
-      return { schema: 8 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
+      const { userSources: _, shell: _shell, pending, ...state } = r.cursor.counting
+      return { schema: 9 as const, file: r.file, name: r.name, size: r.size, identity: r.identity, mtimeMs: r.mtimeMs,
         ctimeMs: r.ctimeMs, offset: r.offset, head: r.head, tail: r.tail, data: r.meter, state, pending: [...pending.entries()] }
     })
     await write(rows)

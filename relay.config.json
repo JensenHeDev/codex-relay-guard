@@ -4,7 +4,7 @@
   "stages": [],
   "project": "codex-relay-guard",
   "checks": [
-    "node F:/AiCoding/Env/npm-cache/_npx/a322a253dbd59f36/node_modules/typescript/lib/tsc.js --noEmit --noUnusedLocals --noUnusedParameters",
+    "node node_modules/typescript/lib/tsc.js --noEmit --noUnusedLocals --noUnusedParameters",
     "orca plugin validate . --json",
     "orca plugin test . --json",
     "orca plugin check . --json",

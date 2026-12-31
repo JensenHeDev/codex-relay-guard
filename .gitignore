@@ -5,3 +5,4 @@ dist/
 .orca/
 .codex-relay/
 *.zip
+/HANDOFF.md

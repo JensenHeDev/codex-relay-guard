@@ -1,4 +1,6 @@
 // Only the registered folder is a sink. No workspace edits or agent input.
+import { fixedMessage, translator } from './messages'
+import type { Language } from './protocol'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { lstat, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -20,20 +22,22 @@ const HEARTBEAT = 60_000
 const RETRY = 30_000
 const MAX_BYTES = 1_000_000
 
-async function publish(folder: string, view: View, content: string, enabled: boolean) {
+async function publish(folder: string, view: View, content: string, enabled: boolean, language: Language) {
   const dir = await lstat(folder)
   if (!dir.isDirectory() || dir.isSymbolicLink()) throw Error()
   const { name, header } = files[view]
+  const translated = fixedMessage('en', header)
   const file = join(folder, name)
   try {
     const st = await lstat(file)
-    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_BYTES ||
-        !(await readFile(file, 'utf8')).startsWith(header)) throw Error()
+    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_BYTES) throw Error()
+    const prior = await readFile(file, 'utf8')
+    if (!prior.startsWith(header) && !prior.startsWith(translated)) throw Error()
   } catch (err) {
     if ((err as { code?: string }).code !== 'ENOENT') throw err
     if (!enabled) return
   }
-  const data = header + '\n' + content
+  const data = (language === 'en' ? translated : header) + '\n' + content
   if (new TextEncoder().encode(data).length > MAX_BYTES) throw Error()
   const temp = join(folder, '.' + randomUUID() + '.tmp')
   await writeFile(temp, data, { flag: 'wx', mode: 0o600 })
@@ -52,10 +56,12 @@ export class MobileReport {
   private readonly last = new Map<View, Published>()
   private readonly recent = new Map<string, MonitoredSession>()
   private enabled?: boolean
+  private language: Language = 'zh-CN'
 
   constructor(readonly folder = join(homedir(), 'Codex Relay Guard')) {}
 
   private async update(view: View, body: string, now: number, enabled: boolean, partial: boolean) {
+    const language = this.language
     const prev = this.last.get(view)
     if (prev && now >= prev.at) {
       const age = now - prev.at
@@ -67,7 +73,7 @@ export class MobileReport {
     const date = new Date(now)
     const stamp = date.getFullYear() + '/' + (date.getMonth() + 1) + '/' + date.getDate() + ' ' + clock(now)
     try {
-      await publish(this.folder, view, '桌面更新 ' + stamp + '\n\n' + body, enabled)
+      await publish(this.folder, view, translator(language)('桌面更新 ') + stamp + '\n\n' + body, enabled, language)
       this.last.set(view, { body, at: now, failed: false, partial })
       return true
     } catch {
@@ -86,6 +92,10 @@ export class MobileReport {
       this.recent.clear()
       return enabled ? 'missing' : 'off'
     }
+    if (snap.settings.language !== this.language) {
+      this.language = snap.settings.language
+      this.last.clear()
+    }
     // Turning the report off must bypass every view's throttle and retry timer.
     if (enabled !== this.enabled) {
       this.last.clear()
@@ -103,7 +113,7 @@ export class MobileReport {
     }
     const all = [...cards.filter(c => c.agentState !== 'done'), ...this.recent.values()]
     const pages = enabled ? mobilePages(snap, all, partial) : null
-    const send = (view: View) => this.update(view, pages?.[view] ?? '手机摘要已关闭。\n',
+    const send = (view: View) => this.update(view, pages?.[view] ?? translator(this.language)('手机摘要已关闭。\n'),
       now, enabled, enabled && (partial || !!snap.lastError))
     const primary = await send('status')
     // Require the original sink before publishing new data. On disable, still

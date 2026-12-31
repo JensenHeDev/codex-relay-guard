@@ -316,7 +316,26 @@ export function manyWindows(count: number): GuardSnapshot {
     return item
   })
   return { ...emptySnapshot, active, mobile: 'ready',
-    summary: { activeCount: count - 1, warningCount: 3, alertCount: 5, maxUsagePct: 100 } }
+    summary: { activeCount: count, warningCount: 3, alertCount: 5, maxUsagePct: 100 } }
+}
+
+export function sixWindows(mixed = false, language: GuardSnapshot['settings']['language'] = 'zh-CN'): GuardSnapshot {
+  const snap = manyWindows(6)
+  const active = snap.active.map((item, i): typeof item => ({
+    ...item, agentState: 'working', health: 'normal', healthReason: null, ignored: false,
+    rounds: i + 1, userTurns: 1, userRoles: 1, roundStatus: 'below_minimum', toolCalls: i + 1,
+    contextTokens: 4100 + 3000 * i, runtime: { ...snap.active[0].runtime! }
+  }))
+  if (mixed) {
+    Object.assign(active[0], { rounds: 85, contextTokens: 227000, roundStatus: 'in_range', userRoles: 2 })
+    Object.assign(active[1], { health: 'interrupted', missingTools: 1 })
+    Object.assign(active[2], { health: 'stalled' })
+    Object.assign(active[3], { health: 'braked', warned: true, closing: { phase: 'host', since: NOW - 60000 },
+      healthReason: language === 'en' ? 'Reply and handoff ready. Waiting for host' : '回复和交接已就绪，等待宿主结束' })
+    Object.assign(active[4], { contextTokens: 250000 })
+  }
+  return { ...snap, settings: { ...DEFAULT_SETTINGS, language }, active,
+    summary: { activeCount: 6, warningCount: mixed ? 3 : 0, alertCount: mixed ? 2 : 0, maxUsagePct: mixed ? 100 : 12 } }
 }
 
 export function chainCard(): GuardSnapshot['active'][number] {
@@ -325,6 +344,12 @@ export function chainCard(): GuardSnapshot['active'][number] {
 }
 
 export default defineCheck({
+  windows_6_start: { theme: 'light', requests: { 'guard.snapshot': () => sixWindows() } },
+  windows_6_mixed: { theme: 'dark', requests: { 'guard.snapshot': () => sixWindows(true) } },
+  windows_6_start_en: { theme: 'dark', requests: { 'guard.snapshot': () => sixWindows(false, 'en') } },
+  windows_6_mixed_en: { theme: 'light', requests: { 'guard.snapshot': () => sixWindows(true, 'en') } },
+  windows_5: { theme: 'light', requests: { 'guard.snapshot': () => manyWindows(5) } },
+  windows_80: { theme: 'dark', requests: { 'guard.snapshot': () => manyWindows(80) } },
   continuous_chat: { theme: 'light', requests: { 'guard.snapshot': (): GuardSnapshot => ({
     ...emptySnapshot, active: [chainCard()], summary: { activeCount: 1, warningCount: 0, alertCount: 0, maxUsagePct: 36 }
   }) } },

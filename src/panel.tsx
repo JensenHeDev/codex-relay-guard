@@ -1,3 +1,4 @@
+import { fixedMessage, translator } from './messages'
 // Native Orca components sidebar panel for Codex Relay Guard.
 // Strictly uses Orca's native component catalog, theme-adaptive tones, and atom state.
 import {
@@ -33,7 +34,7 @@ import {
   type Tone
 } from 'orca'
 import { isStrictModel, modelName, runtimeIssues, runtimeLabel, runtimeUsage } from './runtime'
-import { LAUNCH_EFFORTS, TASK_PRESETS, launchEffort, planHint, type EffortChoice, type TaskPreset } from './launch'
+import { LAUNCH_EFFORTS, featureTemplates, taskPresets, launchEffort, planHint, type EffortChoice, type TaskPreset } from './launch'
 import {
   DEFAULT_SETTINGS,
   CLI_BACKGROUND_NOTICE,
@@ -42,6 +43,7 @@ import {
   windowReview,
   windowRef,
   compareWindows,
+  windowCounts,
   windowPriority,
   waterline,
   needsFollowUp,
@@ -59,6 +61,11 @@ import {
 } from './protocol'
 
 const snapshotAtom = atom<GuardSnapshot | null>(null)
+const language = () => read(snapshotAtom)?.settings.language ?? DEFAULT_SETTINGS.language
+const t: ReturnType<typeof translator> = (key, ...values) => {
+  return translator(language())(key, ...values)
+}
+
 const loadingAtom = atom<boolean>(true)
 const refreshingAtom = atom<boolean>(false)
 const actionErrorAtom = atom<string | null>(null)
@@ -88,13 +95,13 @@ async function chainAction(item: MonitoredSession, plan?: string) {
   try {
     if (item.chain) {
       applySnapshot(await plugin.request('guard.stopChain', { id: item.chain.id }))
-      set(actionNoticeAtom, { message: '已停止连续开窗，当前工具可自然返回。' })
+      set(actionNoticeAtom, { message: t('已停止连续开窗，当前工具可自然返回。') })
     } else if (plan && item.canAuthorize) {
       applySnapshot(await plugin.request('guard.authorize', { ref: windowRef(item), plan }))
-      set(actionNoticeAtom, { message: '已向原 Chat 提交本次计划，将在授权范围内接力。' })
+      set(actionNoticeAtom, { message: t('已向原 Chat 提交本次计划，将在授权范围内接力。') })
       set(grantForm, null)
     }
-  } catch (err) { set(actionErrorAtom, err instanceof Error ? err.message : String(err)) }
+  } catch (err) { set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err))) }
   finally { set(busyKeyAtom, null) }
 }
 
@@ -102,43 +109,44 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings) {
   const c = item.chain
   const disabled = !!read(busyKeyAtom)
   if (c) return <Stack gap="xs">
-    <Text size="xs" weight="medium">{`连续任务 · 阶段 ${c.step}/${c.total} · 已接力 ${c.count}/${c.max}`}</Text>
+    <Text size="xs" weight="medium">{t('连续任务 · 阶段 {0}/{1} · 已接力 {2}/{3}', c.step, c.total, c.count, c.max)}</Text>
     {c.issue ? <Text size="xs" tone="warning">{c.issue}</Text> :
       <Row gap="xs" align="center" wrap>
-        <Text size="xs" muted>{`授权至 ${localTime(c.until)}`}</Text>
-        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>停止本链</Button>
+        <Text size="xs" muted>{t('授权至 {0}', localTime(c.until))}</Text>
+        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button>
       </Row>}
   </Stack>
   if (!item.canAuthorize || item.detached) return null
   const identity = windowIdentity(item)
   const form = read(grantForm)
   if (form?.identity !== identity) return <Button size="xs" variant="ghost" disabled={disabled}
-    onPress={() => set(grantForm, { identity, plan: '' })}>授权本窗连续接力</Button>
-  const hint = planHint(form.plan, cfg.maxRelaysPerChain)
+    onPress={() => set(grantForm, { identity, plan: '' })}>{t('授权本窗连续接力')}</Button>
+  const hint = fixedMessage(cfg.language, planHint(form.plan, cfg.maxRelaysPerChain))
   return <Stack gap="xs">
-    <Textarea label="已确认的阶段清单" rows={3} maxLength={2000} disabled={disabled} value={form.plan}
-      placeholder="每行一个开发阶段，包含验收要求" onChange={plan => set(grantForm, { identity, plan })} />
-    <Text size="xs" muted>{hint || `发送到原 Chat，沿用当前模型。最多接力 ${cfg.maxRelaysPerChain} 次或 12 小时。计划临时存于本机，请勿填入敏感信息。`}</Text>
+    <Textarea label={t('已确认的阶段清单')} rows={3} maxLength={2000} disabled={disabled} value={form.plan}
+      placeholder={t('每行一个开发阶段，包含验收要求')} onChange={plan => set(grantForm, { identity, plan })} />
+    <Text size="xs" muted>{hint || t('发送到原 Chat，沿用当前模型。最多接力 {0} 次或 12 小时。计划临时存于本机，请勿填入敏感信息。', cfg.maxRelaysPerChain)}</Text>
     <Row gap="xs" wrap>
-      <Button size="xs" variant="ghost" disabled={disabled} onPress={() => set(grantForm, null)}>取消</Button>
+      <Button size="xs" variant="ghost" disabled={disabled} onPress={() => set(grantForm, null)}>{t('取消')}</Button>
       <Button size="xs" variant="solid" tone="accent" disabled={disabled || !!hint}
-        onPress={() => void chainAction(item, form.plan)}>确认并在原窗执行</Button>
+        onPress={() => void chainAction(item, form.plan)}>{t('确认并在原窗执行')}</Button>
     </Row>
   </Stack>
 }
 
 function taskForm(settings: GuardSettings) {
   const preset = read(presetAtom)
-  const template = TASK_PRESETS.find(p => p.value === preset)!
+  const template = taskPresets(settings.language).find(p => p.value === preset)!
   const draft = read(draftsAtom)[preset]
+  const prefix = featureTemplates.find(text => draft?.startsWith(text))
   const taskPrompt = read(approvedPlan)
-    ? (draft?.startsWith(template.text) && preset === 'feature' ? draft.slice(template.text.length).trimStart() : draft ?? '')
+    ? (draft && prefix && preset === 'feature' ? draft.slice(prefix.length).trimStart() : draft ?? '')
     : draft ?? template.text
   const model = read(taskModelAtom) ?? settings.defaultModel
   const strict = isStrictModel(model, settings.strictModelAliases)
   const effort = strict ? 'xhigh' : read(taskEffortAtom) ??
     (model.trim() === settings.defaultModel ? settings.defaultEffort : 'auto')
-  const needsGoal = !taskPrompt.trim() || (preset === 'feature' && taskPrompt.trim() === template.text)
+  const needsGoal = !taskPrompt.trim() || (preset === 'feature' && featureTemplates.some(text => text === taskPrompt.trim()))
   return { preset, taskPrompt, model, strict, effort, needsGoal }
 }
 
@@ -202,7 +210,7 @@ async function fetchSnapshot(refresh = false): Promise<void> {
     // A newer push can win the race with a failed request during hot reload.
     if (read(snapshotAtom) === previous) {
       set(loadingAtom, false)
-      set(snapshotErrorAtom, err instanceof Error ? err.message : String(err))
+      set(snapshotErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
     }
   } finally {
     set(refreshingAtom, false)
@@ -214,19 +222,19 @@ async function toggleEnabled(next: boolean): Promise<void> {
   try {
     const snap = await plugin.request('guard.setSetting', { key: 'enabled', value: next })
     applySnapshot(snap)
-    set(actionNoticeAtom, { message: next ? '已开启全局自动守护' : '已暂停自动守护（保留只读监控）' })
+    set(actionNoticeAtom, { message: next ? t('已开启全局自动守护') : t('已暂停自动守护（保留只读监控）') })
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   }
 }
 
-async function changeOption(key: 'autoRelay' | 'launchSurface' | 'mobileReport', value: boolean | 'chat' | 'terminal'): Promise<void> {
+async function changeOption(key: 'language' | 'autoRelay' | 'launchSurface' | 'mobileReport', value: boolean | 'chat' | 'terminal' | GuardSettings['language']): Promise<void> {
   set(actionErrorAtom, null)
   try {
     const snap = await plugin.request('guard.setSetting', { key, value })
     applySnapshot(snap)
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   }
 }
 
@@ -249,7 +257,7 @@ async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' |
       set(bindingAtom, null)
       const snap = await plugin.request('guard.bindCli', { ticket: form.ticket, thread: form.thread.trim() })
       applySnapshot(snap)
-      set(actionNoticeAtom, { message: '已核验本轮任务，请查看当前刹车状态' })
+      set(actionNoticeAtom, { message: t('已核验本轮任务，请查看当前刹车状态') })
     } else if (action === 'locate') {
       const result = await plugin.request('guard.locate', ref)
       set(actionNoticeAtom, { message: result.message, warning: !result.focused })
@@ -257,7 +265,7 @@ async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' |
       applySnapshot(await plugin.request('guard.dismissFollowUp', ref))
     }
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   } finally { set(busyKeyAtom, null) }
 }
 
@@ -272,7 +280,7 @@ async function brakeWindow(item: MonitoredSession): Promise<void> {
     if (res.ok) set(actionNoticeAtom, { message: res.message })
     else set(actionErrorAtom, res.message)
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   } finally {
     set(busyKeyAtom, null)
   }
@@ -286,7 +294,7 @@ async function dismissInterrupted(item: MonitoredSession): Promise<void> {
       key: item.key, lastEventAt: item.lastEventAt
     }))
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   } finally {
     set(busyKeyAtom, null)
   }
@@ -299,7 +307,7 @@ async function toggleIgnoreWindow(key: string, ignored: boolean): Promise<void> 
     const snap = await plugin.request('guard.toggleIgnore', { key, ignored })
     applySnapshot(snap)
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   } finally {
     set(busyKeyAtom, null)
   }
@@ -309,9 +317,9 @@ async function openHandoffFile(workspaceId: string): Promise<void> {
   set(actionErrorAtom, null)
   try {
     const { opened } = await plugin.request('guard.openHandoff', { workspaceId })
-    if (!opened) set(actionErrorAtom, '无法打开该工作区的 HANDOFF.md')
+    if (!opened) set(actionErrorAtom, t('无法打开该工作区的 HANDOFF.md'))
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   }
 }
 
@@ -322,11 +330,11 @@ async function submitQuickTask(): Promise<void> {
   if (!snapshot) return
   const { preset, taskPrompt, model, effort, needsGoal } = taskForm(snapshot.settings)
   if (!modelName(model)) {
-    set(actionErrorAtom, '请输入有效的模型 ID')
+    set(actionErrorAtom, t('请输入有效的模型 ID'))
     return
   }
   if (!workspaceId || !snapshot.workspaces.some(w => w.id === workspaceId) || needsGoal) {
-    set(actionErrorAtom, '请先选择工作区并填写任务目标')
+    set(actionErrorAtom, t('请先选择工作区并填写任务目标'))
     return
   }
   const continuous = read(approvedPlan) && preset !== 'audit'
@@ -355,7 +363,7 @@ async function submitQuickTask(): Promise<void> {
     set(showNewTaskAtom, false)
     set(actionNoticeAtom, { message: res.message, warning: !res.ok })
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   } finally {
     set(launchingAtom, false)
   }
@@ -367,7 +375,7 @@ async function clearHistory(): Promise<void> {
     const snap = await plugin.request('guard.clearHistory')
     applySnapshot(snap)
   } catch (err) {
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
   }
 }
 
@@ -383,48 +391,49 @@ export function setup(ctx: PanelContext): void {
 function healthMeta(health: HealthStatus): { label: string; tone: Tone; border: boolean | Tone } {
   switch (health) {
     case 'interrupted':
-      return { label: '异常中断', tone: 'danger', border: 'danger' }
+      return { label: t('异常中断'), tone: 'danger', border: 'danger' }
     case 'stalled':
-      return { label: '疑似停滞', tone: 'warning', border: 'warning' }
+      return { label: t('疑似停滞'), tone: 'warning', border: 'warning' }
     case 'braked':
-      return { label: '已发刹车', tone: 'warning', border: 'warning' }
+      return { label: t('已发刹车'), tone: 'warning', border: 'warning' }
     case 'managed':
-      return { label: '项目托管', tone: 'accent', border: true }
+      return { label: t('项目托管'), tone: 'accent', border: true }
     case 'ignored':
-      return { label: '已忽略', tone: 'neutral', border: true }
+      return { label: t('已忽略'), tone: 'neutral', border: true }
     case 'normal':
     default:
-      return { label: '正常', tone: 'success', border: true }
+      return { label: t('正常'), tone: 'success', border: true }
   }
 }
 
-function stateShortLabel(state: MonitoredSession['agentState']): string {
-  switch (state) {
+function stateShortLabel(item: MonitoredSession): string {
+  if (item.agentState === 'working' && item.health === 'stalled') return t('疑似停滞')
+  switch (item.agentState) {
     case 'working':
-      return '运行中'
+      return t('运行中')
     case 'waiting':
-      return '等待中'
+      return t('等待中')
     case 'blocked':
-      return '需确认'
+      return t('需确认')
     case 'done':
-      return '已结束'
+      return t('已结束')
   }
 }
 
 function outcomeMeta(outcome: RelayOutcome): { label: string; tone: Tone } {
   switch (outcome) {
     case 'relayed':
-      return { label: '已接力', tone: 'accent' }
+      return { label: t('已接力'), tone: 'accent' }
     case 'needs_review':
-      return { label: '待核对', tone: 'warning' }
+      return { label: t('待核对'), tone: 'warning' }
     case 'done':
       return { label: 'DONE', tone: 'success' }
     case 'blocked':
       return { label: 'BLOCKED', tone: 'danger' }
     case 'chain_limit':
-      return { label: '达上限', tone: 'warning' }
+      return { label: t('达上限'), tone: 'warning' }
     case 'manual_stop':
-      return { label: '待手动', tone: 'neutral' }
+      return { label: t('待手动'), tone: 'neutral' }
   }
 }
 
@@ -436,38 +445,42 @@ function metricTone(pct: number): Tone {
 
 function shortfall(item: MonitoredSession): string {
   const missing = []
-  if (roleEvidence(item) < 2) missing.push('用户角色证据不足')
-  if (item.rounds < PIRTEN_LIMITS.minRounds) missing.push(`助手 ${PIRTEN_LIMITS.minRounds - item.rounds} 轮`)
+  if (roleEvidence(item) < 2) missing.push(t('用户角色证据不足'))
+  if (item.rounds < PIRTEN_LIMITS.minRounds) missing.push(t('助手 {0} 轮', PIRTEN_LIMITS.minRounds - item.rounds))
   return missing.join(' · ')
 }
 
-const reasonLabels: Record<ComplianceReason, string> = {
-  modelSwitch: '会话中切换模型',
-  modelMismatch: '偏离启动模型',
-  effortMismatch: '偏离 xhigh 档位',
-  compacted: '上下文已压缩',
-  missingTool: '工具结果缺失',
-  overLimit: `助手超过 ${PIRTEN_LIMITS.maxRounds} 轮`,
-  error: '本轮有报错',
-  interrupted: '中断结束',
-  priorAbnormal: '此前曾中断或出错',
-  fewBoth: '用户和助手轮数均不足',
-  fewUsers: '用户角色证据不足',
-  noTools: '无工具调用',
-  unknownTool: '编程工具待核对',
-  boundary: '15 轮临界',
-  fewRounds: `助手不足 ${PIRTEN_LIMITS.minRounds} 轮`
+function reasonLabels(): Record<ComplianceReason, string> {
+  return {
+  modelSwitch: t('会话中切换模型'),
+  modelMismatch: t('偏离启动模型'),
+  effortMismatch: t('偏离 xhigh 档位'),
+  compacted: t('上下文已压缩'),
+  missingTool: t('工具结果缺失'),
+  overLimit: t('助手超过 {0} 轮', PIRTEN_LIMITS.maxRounds),
+  error: t('本轮有报错'),
+  interrupted: t('中断结束'),
+  priorAbnormal: t('此前曾中断或出错'),
+  fewBoth: t('用户和助手轮数均不足'),
+  fewUsers: t('用户角色证据不足'),
+  noTools: t('无工具调用'),
+  unknownTool: t('编程工具待核对'),
+  boundary: t('15 轮临界'),
+  fewRounds: t('助手不足 {0} 轮', PIRTEN_LIMITS.minRounds)
+}
+
 }
 
 function reasonRows(counts: ReasonCounts) {
-  return (Object.keys(reasonLabels) as ComplianceReason[])
+  const labels = reasonLabels()
+  return (Object.keys(labels) as ComplianceReason[])
     .map((key) => ({ key, count: counts[key] ?? 0 }))
     .filter(({ count }) => count > 0)
     .sort((a, b) => b.count - a.count)
     .map(({ key, count }) => (
       <Row key={key} justify="between" align="center">
-        <Text size="sm">{reasonLabels[key]}</Text>
-        <Text size="sm" weight="medium">{`${count} 场`}</Text>
+        <Text size="sm">{labels[key]}</Text>
+        <Text size="sm" weight="medium">{t('{0} 场', count)}</Text>
       </Row>
     ))
 }
@@ -485,39 +498,39 @@ function complianceDetails(metrics: GuardSnapshot['metrics'], stats: ReturnType<
     <Stack gap="xs">
       {counted ? (
         <Row justify="between" align="center">
-          <Text size="sm" weight="semibold">{`达标 ${passed} 场`}</Text>
-          <Text size="sm" weight="semibold">{`未达标 ${missed} 场`}</Text>
+          <Text size="sm" weight="semibold">{t('达标 {0} 场', passed)}</Text>
+          <Text size="sm" weight="semibold">{t('未达标 {0} 场', missed)}</Text>
         </Row>
       ) : (
-        <Text size="sm">{unknown ? '暂无可判定样本' : since ? '起点后暂无新会话结束' : '暂无可统计的已结束会话'}</Text>
+        <Text size="sm">{unknown ? t('暂无可判定样本') : since ? t('起点后暂无新会话结束') : t('暂无可统计的已结束会话')}</Text>
       )}
       {reasonRows(stats.failures)}
       {unknown ? (
         <Stack gap="xs">
           <Separator />
           <Row justify="between" align="center">
-            <Text size="sm" weight="semibold">存疑 · 不计入比例</Text>
-            <Text size="sm" weight="semibold">{`${unknown} 场`}</Text>
+            <Text size="sm" weight="semibold">{t('存疑 · 不计入比例')}</Text>
+            <Text size="sm" weight="semibold">{t('{0} 场', unknown)}</Text>
           </Row>
           {reasonRows(stats.uncertain)}
         </Stack>
       ) : null}
-      <Text size="xs" muted>只统计有模型证据的严格会话，每场归入一类。收录、豁免和判卷以 Pirten 官网为准。</Text>
+      <Text size="xs" muted>{t('只统计有模型证据的严格会话，每场归入一类。收录、豁免和判卷以 Pirten 官网为准。')}</Text>
       <Separator />
       {since ? (
         <Stack gap="xs">
-          <Text size="xs">{`仅统计 ${localTime(since)} 起新开的会话`}</Text>
-          {before || undated ? <Text size="xs" muted>{`起点前 ${before} 场 · 开始时间未知 ${undated} 场`}</Text> : null}
+          <Text size="xs">{t('仅统计 {0} 起新开的会话', localTime(since))}</Text>
+          {before || undated ? <Text size="xs" muted>{t('起点前 {0} 场 · 开始时间未知 {1} 场', before, undated)}</Text> : null}
         </Stack>
-      ) : <Text size="xs" muted>规则变更后，可从现在起只看新开的会话。</Text>}
+      ) : <Text size="xs" muted>{t('规则变更后，可从现在起只看新开的会话。')}</Text>}
       <Button size="sm" variant="outline" onPress={() => set(complianceSinceAtom, since ? 0 : Date.now())}>
-        {since ? '恢复默认统计' : '从现在起统计'}
+        {since ? t('恢复默认统计') : t('从现在起统计')}
       </Button>
       {metrics && strict !== null ? (
-        <Collapsible key="strict-history" title={`严格对照 · ${metrics.passed}/${metrics.total} 场 (${strict}%)`}
+        <Collapsible key="strict-history" title={t('严格对照 · {0}/{1} 场 ({2}%)', metrics.passed, metrics.total, strict)}
           open={read(strictOpenAtom)} onChange={(value) => set(strictOpenAtom, value)}>
           <Stack gap="xs">
-            <Text size="xs" muted>{`近 ${metrics.total} 场均按当前规则复核，含存疑场次，不受统计起点影响。`}</Text>
+            <Text size="xs" muted>{t('近 {0} 场均按当前规则复核，含存疑场次，不受统计起点影响。', metrics.total)}</Text>
             {reasonRows(metrics.failures)}
           </Stack>
         </Collapsible>
@@ -532,11 +545,11 @@ function overview(metrics: GuardSnapshot['metrics']) {
   const since = read(complianceSinceAtom)
   const stats = recentCompliance(metrics?.samples ?? [], since)
   const { percent, passed, counted, unknown } = stats
-  const scope = since ? `起点后 ${counted + unknown} 场` : `本地近 ${counted + unknown} 场`
-  const note = unknown ? `${unknown} 场存疑未计` : counted > 0 && counted < 5 ? '样本较少' : '按当前规则估算'
+  const scope = since ? t('起点后 {0} 场', counted + unknown) : t('本地近 {0} 场', counted + unknown)
+  const note = unknown ? t('{0} 场存疑未计', unknown) : counted > 0 && counted < 5 ? t('样本较少') : t('按当前规则估算')
   const columns = [
-    ['缓存命中', metrics?.cachePct == null ? '—' : metrics.cachePct + '%', '输入占比'],
-    ['平均输出', speed == null ? '—' : speed >= 10000 ? '≥10k' : speed.toFixed(speed >= 100 ? 0 : 1), 'tokens/s']
+    [t('缓存命中'), metrics?.cachePct == null ? '—' : metrics.cachePct + '%', t('输入占比')],
+    [t('平均输出'), speed == null ? '—' : speed >= 10000 ? '≥10k' : speed.toFixed(speed >= 100 ? 0 : 1), 'tokens/s']
   ]
   return (
     <Box padding="xs" gap="xs" border radius="md" background="card" minWidth={0}>
@@ -548,15 +561,15 @@ function overview(metrics: GuardSnapshot['metrics']) {
             <Text size="xs" muted>{detail}</Text>
           </Box>
         ))}
-        <List label={open ? '收起合规明细' : '展开合规明细'}>
+        <List label={open ? t('收起合规明细') : t('展开合规明细')}>
           <ListItem onPress={() => update(complianceOpenAtom, (value) => !value)}>
             <Box gap="none" align="center" minWidth={0} grow>
               <Row gap="none" align="center">
-                <Text size="xs" tone="accent">估算合规</Text>
+                <Text size="xs" tone="accent">{t('估算合规')}</Text>
                 <Text size="xs" tone="accent">{open ? '▴' : '▾'}</Text>
               </Row>
               <Text size="md" weight="semibold">{percent === null ? '—' : percent + '%'}</Text>
-              <Text size="xs" muted>{counted ? `${passed}/${counted} 场` : unknown ? '全部存疑' : since ? '等待新场次' : `近 ${RECENT_LIMIT} 场`}</Text>
+              <Text size="xs" muted>{counted ? t('{0}/{1} 场', passed, counted) : unknown ? t('全部存疑') : since ? t('等待新场次') : t('近 {0} 场', RECENT_LIMIT)}</Text>
             </Box>
           </ListItem>
         </List>
@@ -595,19 +608,26 @@ function windowTags(items: MonitoredSession[]) {
 function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings, busyKey: string | null) {
   const identity = windowIdentity(item)
   const open = read(expandedWindow) === identity
-  const review = windowReview(item)
+  const review = windowReview(item, settings.language)
   const risk = waterline(item, settings, review)
   const done = item.agentState === 'done'
   const meta = healthMeta(item.health)
-  const state = needsFollowUp(item) ? '待跟进' : stateShortLabel(item.agentState)
-  const status = review.hard ? '已达上限' : risk.intervention && risk.level >= 2 ? '需人工收尾'
-    : item.health !== 'normal' ? meta.label : item.runtime?.redline ? '严格告警'
-    : risk.label || (item.brakeUnavailable && item.agentState === 'working' ? '仅监控' : state)
+  const state = needsFollowUp(item) ? t('已结束 · 待跟进') : stateShortLabel(item)
+  const status = review.hard ? t('已达上限') : risk.intervention && risk.level >= 2 ? t('需人工收尾')
+    : item.health !== 'normal' ? meta.label : item.runtime?.redline ? t('严格告警')
+    : risk.label || (item.brakeUnavailable && item.agentState === 'working' ? t('仅监控') : state)
   const tone: Tone = review.urgent || item.health === 'interrupted' || (risk.intervention && risk.level >= 2)
-    ? 'danger' : risk.level || item.agentState === 'blocked' || review.issues.length ? 'warning'
+    ? 'danger' : risk.level || item.agentState === 'blocked' || review.compactIssues.length ? 'warning'
     : item.health !== 'normal' ? meta.tone : 'neutral'
-  const progress = review.unknown ? '进度待核对' :
-    `${item.binding === 'observed' ? '估算 ' : ''}${item.rounds} 轮 · ${Math.floor(item.contextTokens / 1000)}K`
+  const limits = windowLimits(item, settings)
+  const rounds = t('轮数 {0}/{1}', item.rounds, limits.warningRounds)
+  const context = item.contextTokens ? t('上下文 {0}K/{1}K', Math.floor(item.contextTokens / 1000), limits.warningTokensK) : t('上下文待同步')
+  const meter = (label: string, percent: number) => (
+    <Box minWidth={0} gap="none">
+      <Text size="xs" tone={metricTone(percent)}>{label}</Text>
+      <Progress label={tag + ' · ' + label} labelHidden value={Math.min(100, Math.max(0, percent))} />
+    </Box>
+  )
   return (
     <Box key={item.key} minWidth={0} gap="none" paddingY="xs">
       <Row gap="xs" align="center">
@@ -616,17 +636,17 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
         </Box>
         <Text size="xs" muted>{tag}</Text>
         {!open && !item.detached && (item.terminalId || item.sessionId) ? (
-          <IconButton label={`定位 ${item.project} ${tag}`} icon={item.terminalId ? 'terminal' : 'search'}
-            tooltip="核对并定位原窗口，不发送消息" variant="ghost" size="xs"
+          <IconButton label={t('定位 {0} {1}', item.project, tag)} icon={item.terminalId ? 'terminal' : 'search'}
+            tooltip={t('核对并定位原窗口，不发送消息')} variant="ghost" size="xs"
             disabled={!!busyKey} onPress={() => windowAction(item, 'locate')} />
         ) : null}
-        <IconButton label={`${open ? '收起' : '展开'}窗口 ${item.project} ${tag}`}
+        <IconButton label={t('{0}窗口 {1} {2}', open ? t('收起') : t('展开'), item.project, tag)}
           icon={open ? 'collapse' : 'expand'} variant="ghost" size="xs"
           onPress={() => set(expandedWindow, open ? null : identity)} />
       </Row>
       {open ? (
         <Stack gap="xs">
-          {review.issues.length && (item.missingTools || item.compacted || item.incomplete || item.priorAbnormal) ? (
+          {review.issues.length ? (
             <Text size="xs" tone={tone}>{review.issues.join(' · ')}</Text>
           ) : null}
           {renderSessionCard(item, settings, busyKey, tag)}
@@ -636,11 +656,19 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
           <Row align="center" gap="xs" wrap>
             <Text size="xs" tone={tone} weight="medium">{status}</Text>
             {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
-            <Text size="xs" muted>{progress}</Text>
+            {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
           </Row>
-          {review.issues.length ? <Text size="xs" tone={tone}>{review.issues.join(' · ')}</Text> : null}
+          {review.unknown || item.binding === 'unknown' ? <Text size="xs" muted>{t('进度待核对')}</Text> : (
+            <Box columns={2} gap="sm" minWidth={0} width="100%">
+              {meter(rounds, risk.rounds)}
+              {meter(context, risk.tokens)}
+            </Box>
+          )}
+          {(item.closing || item.health === 'stalled') && item.healthReason ? <Text size="xs" muted>{item.healthReason}</Text> : null}
+          {review.compactIssues.length ? <Text size="xs" tone={tone}>{review.compactIssues.join(' · ')}</Text> : null}
         </Stack>
       )}
+      <Separator />
     </Box>
   )
 }
@@ -652,10 +680,10 @@ function compactWindows(items: MonitoredSession[], settings: GuardSettings, busy
   const needle = query.trim().toLowerCase()
   const rows = items.sort((a, b) => compareWindows(a, b, settings)).map(item => {
     const tag = tags.get(item)!
-    const review = windowReview(item)
+    const review = windowReview(item, settings.language)
     const priority = windowPriority(item, settings, review)
     const high = priority <= 2
-    return { item, tag, high, attention: high || priority <= 4 || !!review.issues.length }
+    return { item, tag, high, attention: high || priority <= 4 || !!review.compactIssues.length }
   })
   const matches = rows.filter(({ item, tag, attention }) => {
     if (filter === 'attention' && !attention || filter === 'active' && item.agentState === 'done' ||
@@ -671,46 +699,45 @@ function compactWindows(items: MonitoredSession[], settings: GuardSettings, busy
   const follow = rows.filter(r => needsFollowUp(r.item)).length
   return (
     <Box gap="xs" minWidth={0}>
-      <Grid minItemWidth="xs" gap="xs">
-        <Select label="窗口筛选" labelHidden value={filter}
+      <Box direction="column" align="stretch" width="100%" minWidth={0} gap="xs">
+        <Select label={t('窗口筛选')} labelHidden value={filter}
           options={[
-            { value: 'all', label: `全部窗口 (${rows.length})` },
-            { value: 'attention', label: `待核对 (${rows.filter(r => r.attention).length})` },
-            { value: 'active', label: '未结束' }, { value: 'finished', label: '已结束' },
-            { value: 'follow', label: `待跟进 (${follow})` },
-            { value: 'chat', label: '原生 Chat' }, { value: 'cli', label: 'CLI 终端' }
+            { value: 'all', label: t('全部窗口 ({0})', rows.length) },
+            { value: 'attention', label: t('待核对 ({0})', rows.filter(r => r.attention).length) },
+            { value: 'active', label: t('未结束') }, { value: 'finished', label: t('已结束') },
+            { value: 'follow', label: t('待跟进 ({0})', follow) },
+            { value: 'chat', label: t('原生 Chat') }, { value: 'cli', label: t('CLI 终端') }
           ]} onChange={value => { set(windowFilter, value); set(windowPage, 0) }} />
-        <Input label="搜索窗口" labelHidden type="search" maxLength={80} placeholder="项目、标识或模型"
+        <Input label={t('搜索窗口')} labelHidden type="search" maxLength={80} placeholder={t('项目、标识或模型')}
           value={query} onChange={value => { set(windowQuery, value); set(windowPage, 0) }} />
-      </Grid>
+      </Box>
       {filter !== 'all' || query || hidden || pages > 1 ? (
         <Row align="center" justify="between" gap="xs" wrap>
-          <Text size="xs" tone={hidden ? 'danger' : 'neutral'}>
-            {hidden ? `未显示 ${hidden} 个高风险窗口` : `匹配 ${matches.length} / ${rows.length}`}
-          </Text>
-          {filter !== 'all' || query ? <Button size="xs" variant="outline" onPress={resetFilters}>清除筛选</Button> : null}
+          <Text size="xs" muted>{t('本页 {0} · 匹配 {1} / {2}', shown.length, matches.length, rows.length)}</Text>
+          {hidden ? <Text size="xs" tone="danger">{t('未显示 {0} 个高风险窗口', hidden)}</Text> : null}
+          {filter !== 'all' || query ? <Button size="xs" variant="outline" onPress={resetFilters}>{t('清除筛选')}</Button> : null}
         </Row>
       ) : null}
       {pages > 1 ? (
         <Row align="center" justify="between" gap="xs" wrap>
-          <Button size="xs" variant="ghost" disabled={!page} onPress={() => set(windowPage, page - 1)}>上一页</Button>
+          <Button size="xs" variant="ghost" disabled={!page} onPress={() => set(windowPage, page - 1)}>{t('上一页')}</Button>
           <Text size="xs">{`${page + 1} / ${pages}`}</Text>
-          <Button size="xs" variant="ghost" disabled={page + 1 >= pages} onPress={() => set(windowPage, page + 1)}>下一页</Button>
+          <Button size="xs" variant="ghost" disabled={page + 1 >= pages} onPress={() => set(windowPage, page + 1)}>{t('下一页')}</Button>
         </Row>
       ) : null}
-      {!shown.length ? <Text size="sm" muted>没有匹配的窗口</Text> : null}
+      {!shown.length ? <Text size="sm" muted>{t('没有匹配的窗口')}</Text> : null}
       {shown.map(({ item, tag }) => compactRow(item, tag, settings, busyKey))}
     </Box>
   )
 }
 
 function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: Map<MonitoredSession, string>) {
-  const cadence = windows.some(s => s.agentState !== 'done') ? `每 ${settings.pollIntervalSec} 秒` : '空闲时降频'
+  const cadence = windows.some(s => s.agentState !== 'done') ? t('每 {0} 秒', settings.pollIntervalSec) : t('空闲时降频')
   const rows = windows.map(item => {
-    const review = windowReview(item)
+    const review = windowReview(item, settings.language)
     const risk = waterline(item, settings)
     if (risk.intervention && risk.level < 4 && !item.defense) {
-      review.issues.unshift(risk.level >= 2 ? '需人工收尾' : '接近警戒线，请核对原窗口')
+      review.issues.unshift(risk.level >= 2 ? t('需人工收尾') : t('接近警戒线，请核对原窗口'))
       review.urgent ||= risk.level >= 2
       review.priority = -risk.level
     }
@@ -724,8 +751,8 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: 
   return (
     <Box padding="sm" gap="xs" border radius="md" background="card" minWidth={0}>
       <Row justify="between" align="center" wrap>
-        <Text size="sm" weight="semibold">{`待核对窗口 · ${rows.length}`}</Text>
-        <Text size="xs" muted>{`已结束 ${finished} · ${cadence}`}</Text>
+        <Text size="sm" weight="semibold">{t('待核对窗口 · {0}', rows.length)}</Text>
+        <Text size="xs" muted>{t('其中已结束 {0} · {1}', finished, cadence)}</Text>
       </Row>
       {(all ? rows : rows.slice(0, 3)).map(({ item, urgent, issues }) => (
         <Box key={item.key} gap="none" minWidth={0}>
@@ -736,22 +763,22 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: 
             <Text size="xs" muted>{tags.get(item)}</Text>
             {(item.terminalId || item.sessionId) && !item.detached ? (
               <IconButton icon={item.terminalId ? 'terminal' : 'search'} variant="ghost" size="xs"
-                label={`定位待核对窗口 ${item.project} ${tags.get(item)}`} tooltip="核对并定位原窗口，不发送消息"
+                label={t('定位待核对窗口 {0} {1}', item.project, tags.get(item))} tooltip={t('核对并定位原窗口，不发送消息')}
                 onPress={() => windowAction(item, 'locate')} />
             ) : null}
           </Row>
           <Text size="xs" tone={urgent ? 'danger' : 'warning'}>
-            {[stateShortLabel(item.agentState), ...(item.binding === 'observed' ? ['估算'] : []), ...issues].join(' · ')}
+            {[stateShortLabel(item), ...(item.binding === 'observed' ? [t('估算')] : []), ...issues].join(' · ')}
           </Text>
         </Box>
       ))}
       {rows.length > 3 ? (
         <Button size="xs" variant="outline" onPress={() => set(showAllReviews, !all)}>
-          {all ? '收起列表' : `查看全部 ${rows.length} 个窗口`}
+          {all ? t('收起列表') : t('查看全部 {0} 个窗口', rows.length)}
         </Button>
       ) : null}
       <Separator />
-      <Text size="xs" muted>只在有实际需求或验收反馈时沟通。刹车不代表本人追问，请勿凑轮或强行中断。</Text>
+      <Text size="xs" muted>{t('只在有实际需求或验收反馈时沟通。刹车不代表本人追问，请勿凑轮或强行中断。')}</Text>
     </Box>
   )
 }
@@ -766,20 +793,20 @@ function renderSessionCard(
   const meta = healthMeta(item.health)
   const known = item.roundStatus !== 'unknown'
   const runtime = item.runtime
-  const changes = runtimeIssues(runtime)
+  const changes = runtimeIssues(runtime, settings.language)
   const below = runtime?.rule !== 'general' && item.roundStatus === 'below_minimum'
-  const atLimit = !!windowReview(item).hard
+  const atLimit = !!windowReview(item, settings.language).hard
   const done = item.agentState === 'done'
   const risk = waterline(item, settings)
   const tone: Tone = risk.level >= 2 ? 'danger' : 'warning'
-  const badge = atLimit ? { tone: 'danger' as const, label: '已达上限' }
+  const badge = atLimit ? { tone: 'danger' as const, label: t('已达上限') }
     : item.health !== 'normal' ? meta
-    : runtime?.redline ? { tone: 'danger' as const, label: '严格规则告警' }
-    : changes.length && !risk.level ? { tone: 'warning' as const, label: '配置变更' }
-    : done ? { tone: 'neutral' as const, label: below ? '未达标' : '已结束' }
+    : runtime?.redline ? { tone: 'danger' as const, label: t('严格规则告警') }
+    : changes.length && !risk.level ? { tone: 'warning' as const, label: t('配置变更') }
+    : done ? { tone: 'neutral' as const, label: below ? t('未达标') : t('已结束') }
     : risk.level ? { tone, label: risk.label }
-    : item.brakeUnavailable || !item.sessionId || !settings.enabled ? { tone: 'neutral' as const, label: '仅监控' }
-    : below ? { tone: 'neutral' as const, label: '未达线' }
+    : item.brakeUnavailable || !item.sessionId || !settings.enabled ? { tone: 'neutral' as const, label: t('仅监控') }
+    : below ? { tone: 'neutral' as const, label: t('未达线') }
     : meta
   const roundsPct = Math.min(100, risk.rounds)
   const contextK = Math.floor(item.contextTokens / 1000)
@@ -796,9 +823,9 @@ function renderSessionCard(
     !item.managedByProjectRelay &&
     Boolean(item.sessionId && known) && item.health !== 'interrupted'
 
-  const reason = canBrake || done ? '' : isBusy ? '正在核对窗口' : item.brakeReason ||
-    (atLimit ? '已达上限，禁止续发' : item.warned ? '已发送过刹车提醒' :
-      item.healthReason || (item.agentState !== 'working' ? '正在等待输入或确认' : '尚未核实当前线程，仅监控'))
+  const reason = canBrake || done ? '' : isBusy ? t('正在核对窗口') : item.brakeReason ||
+    (atLimit ? t('已达上限，禁止续发') : item.warned ? t('已发送过刹车提醒') :
+      item.healthReason || (item.agentState !== 'working' ? t('正在等待输入或确认') : t('尚未核实当前线程，仅监控')))
   const canBind = item.canBind && !done && !atLimit
   return (
     <Box
@@ -827,68 +854,68 @@ function renderSessionCard(
 
       {runtime ? (
         <Stack gap="none">
-          <Text size="xs" weight="medium">{runtimeLabel(runtime)}</Text>
-          <Text size="xs" muted>{runtimeUsage(runtime)}</Text>
+          <Text size="xs" weight="medium">{runtimeLabel(runtime, settings.language)}</Text>
+          <Text size="xs" muted>{runtimeUsage(runtime, settings.language)}</Text>
           {runtime.expectedModel && (!runtime.model || runtime.modelMismatch || runtime.effortMismatch) ? (
-            <Text size="xs" muted>{['启动要求', runtime.expectedModel, runtime.expectedEffort].filter(Boolean).join(' · ')}</Text>
+            <Text size="xs" muted>{[t('启动要求'), runtime.expectedModel, runtime.expectedEffort].filter(Boolean).join(' · ')}</Text>
           ) : null}
           {changes.length ? <Text size="xs" tone={runtime.redline ? 'danger' : 'warning'}>{changes.join(' · ')}</Text> : null}
         </Stack>
       ) : null}
       {done && item.title && item.title !== 'Codex' ? (
-        <Text size="sm" truncate>{item.title.replace(/【Codex Relay Guard 启动标记[^】]*(】|$)/g, '接力任务')}</Text>
+        <Text size="sm" truncate>{item.title.replace(/【Codex Relay Guard (?:启动标记|Launch ID)[^】]*(】|$)/g, t('接力任务'))}</Text>
       ) : null}
       {known ? (
         <Stack gap="xs">
           <Stack gap="none">
             <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs" weight="medium">{`用户 ${item.userTurns} 轮`}</Text>
+              <Text size="xs" weight="medium">{t('用户 {0} 轮', item.userTurns)}</Text>
               <Text size="xs" weight="semibold" tone={metricTone(roundsPct)}>
-                {`助手 ${item.rounds} 轮`}
+                {t('助手 {0} 轮', item.rounds)}
               </Text>
-              <Text size="xs" muted>{`工具 ${item.toolCalls} 次`}</Text>
+              <Text size="xs" muted>{t('工具 {0} 次', item.toolCalls)}</Text>
             </Row>
-            <Progress label={`${item.project} 助手轮数相对 ${warningRounds} 轮警戒线`} labelHidden value={roundsPct} />
+            <Progress label={t('{0} 助手轮数相对 {1} 轮警戒线', item.project, warningRounds)} labelHidden value={roundsPct} />
           </Stack>
           <Stack gap="none">
             <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs" muted>上下文</Text>
+              <Text size="xs" muted>{t('上下文')}</Text>
               <Text size="xs" weight="medium" tone={metricTone(contextPct)}>
                 {`${contextK}K/${warningTokensK}K`}
               </Text>
             </Row>
-            <Progress label={`${item.project} 上下文进度`} labelHidden value={contextPct} />
+            <Progress label={t('{0} 上下文进度', item.project)} labelHidden value={contextPct} />
           </Stack>
         </Stack>
       ) : (
-        <Text size="xs" muted>等待匹配会话记录</Text>
+        <Text size="xs" muted>{t('等待匹配会话记录')}</Text>
       )}
 
       {atLimit ? (
         <Box padding="xs" radius="sm" background="danger">
           <Text size="xs" weight="semibold">
-            {item.contextTokens >= FINAL_LIMITS.hardTokens ? '已达 250K 上限，请勿继续发送。' :
-              item.pendingLimit ? '第 100 次响应待同步，请勿继续发送。' :
-              item.roundStatus === 'over_limit' ? '已超过 100 轮上限，请勿继续发送。' : '已达 100 轮上限，请勿继续发送。'}
+            {item.contextTokens >= FINAL_LIMITS.hardTokens ? t('已达 250K 上限，请勿继续发送。') :
+              item.pendingLimit ? t('第 100 次响应待同步，请勿继续发送。') :
+              item.roundStatus === 'over_limit' ? t('已超过 100 轮上限，请勿继续发送。') : t('已达 100 轮上限，请勿继续发送。')}
           </Text>
         </Box>
       ) : below && item.binding !== 'previous' && !item.incomplete ? (
         <Stack gap="none">
           <Text size="xs" muted>{shortfall(item)}</Text>
-          {done ? <Text size="xs" tone="warning">请核对原会话，仅在有真实开发任务时继续。</Text> : null}
+          {done ? <Text size="xs" tone="warning">{t('请核对原会话，仅在有真实开发任务时继续。')}</Text> : null}
         </Stack>
       ) : null}
 
       {known && item.userRoles !== undefined && runtime?.rule !== 'general' ?
-        <Text size="xs" muted>{`提交 ${Math.max(0,item.userTurns - (item.brakeTurns ?? 0))} · 用户角色 ${item.userRoles}（含指令 ${item.instructionRoles ?? 0}） · 编程工具 ${item.programTools ?? 0}`}</Text> : null}
-      {brakeCaution(item) ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
+        <Text size="xs" muted>{t('提交 {0} · 用户角色 {1}（含指令 {2}） · 编程工具 {3}', Math.max(0,item.userTurns - (item.brakeTurns ?? 0)), item.userRoles, item.instructionRoles ?? 0, item.programTools ?? 0)}</Text> : null}
+      {brakeCaution(item) ? <Text size="xs" tone="warning">{t('用户记录含 {0} 次刹车，不能据此确认真实交互。', item.brakeTurns)}</Text> : null}
       {chainControls(item, settings)}
-      {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? '已核验接力终端与启动标记' : '已核验 Chat 回执与线程'}</Text> : null}
+      {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? t('已核验接力终端与启动标记') : t('已核验 Chat 回执与线程')}</Text> : null}
       {item.binding === 'manual' || item.binding === 'event' ? (
-        <Text size="xs" muted>{item.binding === 'manual' ? '已人工核验本轮终端' : '已核验本轮终端事件'}</Text>
+        <Text size="xs" muted>{item.binding === 'manual' ? t('已人工核验本轮终端') : t('已核验本轮终端事件')}</Text>
       ) : null}
-      {item.binding === 'observed' ? <Text size="xs" muted>{'估算 · 日志 ' + (item.rolloutId?.slice(-6) || '待核对')}</Text> : null}
-      {item.detached && done ? <Text size="xs" tone="warning">原窗口未列出，请在 Orca 历史中按标题和会话标识查找。</Text> : null}
+      {item.binding === 'observed' ? <Text size="xs" muted>{t('估算 · 日志 ') + (item.rolloutId?.slice(-6) || t('待核对'))}</Text> : null}
+      {item.detached && done ? <Text size="xs" tone="warning">{t('原窗口未列出，请在 Orca 历史中按标题和会话标识查找。')}</Text> : null}
       {item.healthReason && item.healthReason !== reason ? (
         <Text
           size="xs"
@@ -901,35 +928,35 @@ function renderSessionCard(
 
       {risk.intervention && !atLimit ? (
         <Text size="sm" weight="semibold" tone={tone}>
-          {risk.level >= 2 ? '需人工收尾 · ' : '请提前核对 · '}
-          {settings.enabled ? '无法自动刹车' : '自动守护已暂停'}
+          {risk.level >= 2 ? t('需人工收尾 · ') : t('请提前核对 · ')}
+          {settings.enabled ? t('无法自动刹车') : t('自动守护已暂停')}
         </Text>
       ) : null}
-      {reason ? <Text size="xs" tone={risk.level ? tone : 'neutral'}>{'刹车不可用 · ' + reason}</Text> : null}
+      {reason ? <Text size="xs" tone={risk.level ? tone : 'neutral'}>{t('刹车不可用 · ') + reason}</Text> : null}
       {canBind && form?.identity === windowIdentity(item) ? (
         <Box gap="xs" padding="xs" border radius="sm">
-          <Text size="xs">请在刚定位的终端用 /status 查看 Session，2 分钟内贴入完整 ID。仅绑定本轮，达到警戒线时可能立即自动刹车。</Text>
-          <Input label="本轮会话 ID" maxLength={38} value={form.thread} placeholder="完整 UUID，不能只填末六位"
+          <Text size="xs">{t('请在刚定位的终端用 /status 查看 Session，2 分钟内贴入完整 ID。仅绑定本轮，达到警戒线时可能立即自动刹车。')}</Text>
+          <Input label={t('本轮会话 ID')} maxLength={38} value={form.thread} placeholder={t('完整 UUID，不能只填末六位')}
             onChange={thread => set(bindingAtom, { ...form, thread })} />
           <Row gap="xs" wrap>
             <Button size="xs" disabled={isBusy || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(form.thread.trim())}
-              onPress={() => windowAction(item, 'bind')}>确认绑定本轮</Button>
-            <Button size="xs" variant="ghost" onPress={() => set(bindingAtom, null)}>取消</Button>
+              onPress={() => windowAction(item, 'bind')}>{t('确认绑定本轮')}</Button>
+            <Button size="xs" variant="ghost" onPress={() => set(bindingAtom, null)}>{t('取消')}</Button>
           </Row>
         </Box>
       ) : canBind ? (
         <Button size="xs" variant="outline" disabled={isBusy}
-          onPress={() => windowAction(item, 'prepare')}>定位并核对会话</Button>
+          onPress={() => windowAction(item, 'prepare')}>{t('定位并核对会话')}</Button>
       ) : null}
       {!done && item.terminalId && !item.sessionId && !item.warned && !atLimit && !item.ignored &&
         !item.managedByProjectRelay && item.agentState === 'working' ? (
-        <Text size="xs" muted>无法绑定时，请核对原终端，等工具返回后手动收尾。只读任务仅在对话中汇报。请勿强停或重复发送。</Text>
+        <Text size="xs" muted>{t('无法绑定时，请核对原终端，等工具返回后手动收尾。只读任务仅在对话中汇报。请勿强停或重复发送。')}</Text>
       ) : null}
       {/* Let the action group wrap as a unit on narrow sidebars. */}
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center">
           <Text size="xs" muted>
-            {tag} · {stateShortLabel(item.agentState)}
+            {tag} · {stateShortLabel(item)}
             {item.chainCount > 0 ? ` · #${item.chainCount + 1}` : ''}
           </Text>
           {item.showActivityTime ? <RelativeTime at={item.lastEventAt} format="short" muted /> : null}
@@ -938,8 +965,8 @@ function renderSessionCard(
           {!done && !item.detached && (item.terminalId || item.sessionId) ? (
             <IconButton
               icon={item.terminalId ? 'terminal' : 'search'}
-              label={`定位 ${item.project} ${tag}`}
-              tooltip="核对并定位原窗口，不发送消息"
+              label={t('定位 {0} {1}', item.project, tag)}
+              tooltip={t('核对并定位原窗口，不发送消息')}
               size="xs"
               variant="ghost"
               onPress={() => windowAction(item, 'locate')}
@@ -948,8 +975,8 @@ function renderSessionCard(
           {item.hasHandoff ? (
             <IconButton
               icon="file-text"
-              label={`打开 ${item.project} HANDOFF.md`}
-              tooltip="打开 HANDOFF.md"
+              label={t('打开 {0} HANDOFF.md', item.project)}
+              tooltip={t('打开 HANDOFF.md')}
               size="xs"
               variant="ghost"
               onPress={() => openHandoffFile(item.workspaceId)}
@@ -957,39 +984,38 @@ function renderSessionCard(
           ) : null}
           {done && !item.detached ? (
             <Button size="xs" variant="outline" disabled={isBusy}
-              tooltip={item.terminalId ? '核对并聚焦原终端' : '在 Orca 工作区内核对并选择唯一的原 Chat 标签'}
-              onPress={() => windowAction(item, 'locate')}>{item.terminalId ? '定位终端' : '定位 Chat'}</Button>
+              tooltip={item.terminalId ? t('核对并聚焦原终端') : t('在 Orca 工作区内核对并选择唯一的原 Chat 标签')}
+              onPress={() => windowAction(item, 'locate')}>{item.terminalId ? t('定位终端') : t('定位 Chat')}</Button>
           ) : null}
           {item.followUp ? (
-            <Button size="xs" variant="ghost" disabled={isBusy} tooltip="仅移除此条跟进，不关闭会话"
-              onPress={() => windowAction(item, 'dismiss')}>清除跟进</Button>
+            <Button size="xs" variant="ghost" disabled={isBusy} tooltip={t('仅移除此条跟进，不关闭会话')}
+              onPress={() => windowAction(item, 'dismiss')}>{t('清除跟进')}</Button>
           ) : done && item.health === 'interrupted' ? (
             <Button
               size="xs"
               variant="outline"
-              tooltip="只移除此卡片，保留终端和工作区"
+              tooltip={t('只移除此卡片，保留终端和工作区')}
               disabled={isBusy}
               onPress={() => dismissInterrupted(item)}
             >
-              清除卡片
-            </Button>
+              {t('清除卡片')}</Button>
           ) : !done ? (
           <Button
             size="xs"
             variant="outline"
             tone={item.warned ? 'neutral' : 'warning'}
             icon="stop"
-            tooltip={reason || '提前提醒当前窗口收尾'}
+            tooltip={reason || t('提前提醒当前窗口收尾')}
             disabled={!canBrake}
             onPress={() => brakeWindow(item)}
           >
-            {item.warned ? '已刹车' : '刹车'}
+            {item.warned ? t('已刹车') : t('刹车')}
           </Button>
           ) : null}
           {!done ? <IconButton
             icon={item.ignored ? 'play' : 'pause'}
-            label={item.ignored ? `恢复监控 ${item.project}` : `忽略窗口 ${item.project}`}
-            tooltip={item.ignored ? '恢复监控' : '忽略此窗口'}
+            label={item.ignored ? t('恢复监控 {0}', item.project) : t('忽略窗口 {0}', item.project)}
+            tooltip={item.ignored ? t('恢复监控') : t('忽略此窗口')}
             size="xs"
             variant="ghost"
             disabled={isBusy}
@@ -1014,14 +1040,14 @@ function renderRecentRow(rec: RelayRecord) {
       </Row>
       <Row justify="between" align="center" gap="xs">
         <Text size="xs" muted>
-          {rec.surface === 'chat' ? 'Chat · ' : rec.fallback ? '降级 CLI · ' : ''}{rec.rounds}轮 · {ctxK}K{rec.chainCount > 0 ? ` · 第${rec.chainCount}次接力` : ''}
+          {rec.surface === 'chat' ? 'Chat · ' : rec.fallback ? t('降级 CLI · ') : ''}{rec.rounds}{t('轮 ·')}{ctxK}K{rec.chainCount > 0 ? t(' · 第{0}次接力', rec.chainCount) : ''}
         </Text>
         <Row gap="xs" align="center">
           <RelativeTime at={rec.completedAt} format="short" muted />
           <IconButton
             icon="file-text"
-            label={`查看 ${rec.project} 交接`}
-            tooltip="打开 HANDOFF.md"
+            label={t('查看 {0} 交接', rec.project)}
+            tooltip={t('打开 HANDOFF.md')}
             size="xs"
             variant="ghost"
             onPress={() => openHandoffFile(rec.workspaceId)}
@@ -1045,7 +1071,7 @@ function renderLogRow(entry: GuardLogEntry) {
     <Box key={entry.id} paddingX="xs" paddingY="xs" gap="none" border radius="sm">
       <Row justify="between" align="center" gap="xs">
         <Text size="xs" weight="medium" tone={tone} truncate>
-          {entry.project ?? '系统'}
+          {entry.project ?? t('系统')}
         </Text>
         <RelativeTime at={entry.at} format="short" muted />
       </Row>
@@ -1074,8 +1100,10 @@ export default function Panel() {
   const form = taskForm(settings)
   const active = snapshot?.active ?? []
   const finished = snapshot?.finished ?? []
-  const compact = active.length + finished.length >= COMPACT_AT
-  const tags = windowTags([...active, ...finished])
+  const windows = [...active, ...finished]
+  const { activeCount, finishedCount, ignoredCount } = windowCounts(windows)
+  const compact = windows.length >= COMPACT_AT
+  const tags = windowTags(windows)
   const pending = finished.filter(needsFollowUp)
   const notices = finished.filter(s => !needsFollowUp(s))
   const recent = snapshot?.recent ?? []
@@ -1088,29 +1116,28 @@ export default function Panel() {
     maxUsagePct: 0
   }
 
-  const ignoredCount = active.filter((s) => s.ignored).length
   const guardTone: Tone = !settings.enabled
     ? 'neutral'
     : summary.alertCount > 0
       ? 'danger'
       : summary.warningCount > 0
         ? 'warning'
-        : summary.activeCount > 0
+        : activeCount > 0
           ? 'success'
           : 'accent'
   const guardLabel = !settings.enabled
-    ? '已暂停'
-    : active.some(item => !item.ignored && windowReview(item).hard)
-    ? '已达上限'
+    ? t('已暂停')
+    : active.some(item => !item.ignored && windowReview(item, settings.language).hard)
+    ? t('已达上限')
     : active.some(item => {
       const risk = waterline(item, settings)
       return risk.level >= 2 && risk.intervention
-    }) ? '需人工收尾'
+    }) ? t('需人工收尾')
     : summary.alertCount > 0
-      ? `${summary.alertCount} 异常`
-      : summary.activeCount > 0
-        ? `最高 ${summary.maxUsagePct}%`
-        : '待命'
+      ? t('{0} 异常', summary.alertCount)
+      : activeCount > 0
+        ? t('最高 {0}%', summary.maxUsagePct)
+        : t('待命')
 
   const workspaceOptions = workspaces.map((w) => ({
     value: w.id,
@@ -1123,14 +1150,14 @@ export default function Panel() {
       <Box padding="sm" gap="xs" border radius="md" background="card" minWidth={0}>
         <Row justify="between" align="center" gap="xs" wrap>
           <Row gap="xs" align="center" wrap>
-            <Heading level={3}>Codex 守护</Heading>
+            <Heading level={3}>{t('Codex 守护')}</Heading>
             <Badge tone={guardTone}>{guardLabel}</Badge>
           </Row>
           <Row gap="xs" align="center">
             <IconButton
               icon="refresh"
-              label="立即刷新"
-              tooltip="刷新活跃窗口与本地会话"
+              label={t('立即刷新')}
+              tooltip={t('刷新活跃窗口与本地会话')}
               size="xs"
               variant="ghost"
               disabled={refreshing}
@@ -1138,8 +1165,8 @@ export default function Panel() {
             />
             <IconButton
               icon={showNewTask ? 'close' : 'add'}
-              label={showNewTask ? '关闭新建任务' : '新建接力任务'}
-              tooltip={showNewTask ? '收起新建表单' : '发起带接力规范的 Codex 任务'}
+              label={showNewTask ? t('关闭新建任务') : t('新建接力任务')}
+              tooltip={showNewTask ? t('收起新建表单') : t('发起带接力规范的 Codex 任务')}
               size="xs"
               variant={showNewTask ? 'outline' : 'ghost'}
               onPress={() => update(showNewTaskAtom, (v) => !v)}
@@ -1148,32 +1175,35 @@ export default function Panel() {
         </Row>
 
         <Box columns={1} width="100%" minWidth={0} align="stretch" gap="xs">
-          <Switch label="自动守护" checked={settings.enabled}
+          <Select label={t('语言 / Language')} value={settings.language}
+            options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'en', label: 'English' }]}
+            onChange={v => void changeOption('language', v === 'en' ? 'en' : 'zh-CN')} />
+          <Switch label={t('自动守护')} checked={settings.enabled}
             onChange={v => void toggleEnabled(v)} />
-          <Switch label="自动开窗接力" checked={settings.autoRelay} disabled={!settings.enabled}
+          <Switch label={t('自动开窗接力')} checked={settings.autoRelay} disabled={!settings.enabled}
             onChange={v => void changeOption('autoRelay', v)} />
-          <Switch label="优先原生 Chat" checked={settings.launchSurface === 'chat'}
+          <Switch label={t('优先原生 Chat')} checked={settings.launchSurface === 'chat'}
             onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
-          <Switch label="手机端窗口摘要" checked={settings.mobileReport}
+          <Switch label={t('手机端窗口摘要')} checked={settings.mobileReport}
             onChange={v => void changeOption('mobileReport', v)} />
         </Box>
-        {!settings.defaultModel ? <Text size="xs" tone="warning">默认模型 ID 无效</Text> : null}
-        {snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">Status.md 可用，请检查提醒或接力文件</Text> :
-          snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">手机摘要更新失败，请核对目录和文件</Text> :
-          snapshot?.mobile === 'missing' ? <Text size="xs" muted>手机摘要 · 尚未添加专用文件夹</Text> : null}
-        <Collapsible title="规则与路径" open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
+        {!settings.defaultModel ? <Text size="xs" tone="warning">{t('默认模型 ID 无效')}</Text> : null}
+        {snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">{t('Status.md 可用，请检查提醒或接力文件')}</Text> :
+          snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">{t('手机摘要更新失败，请核对目录和文件')}</Text> :
+          snapshot?.mobile === 'missing' ? <Text size="xs" muted>{t('手机摘要 · 尚未添加专用文件夹')}</Text> : null}
+        <Collapsible title={t('规则与路径')} open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
           <Stack gap="xs">
-            <Text size="xs">{`警戒线 · ${settings.warningRounds} 轮或 ${settings.warningTokensK}K · 每链最多 ${settings.maxRelaysPerChain} 次`}</Text>
-            <Text size="xs" muted>接力优先沿用原模型和档位。严格模型固定 xhigh。</Text>
-            <Text size="xs" muted>{settings.launchSurface === 'chat' ? '优先原生 Chat，手机可对话' : '新窗口用 CLI'}</Text>
-            <Text size="xs" muted>{`连续任务 · ${Math.min(65, settings.warningRounds)} 轮或 ${Math.min(150, settings.warningTokensK)}K 收尾，严格续窗至少 16 轮`}</Text>
-            <Text size="xs" muted>本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整</Text>
-            <Text size="xs" muted>严格会话续发 · 85 轮或 225K 仅再提醒一次</Text>
-            <Text size="xs" muted>通用模型无轮数限制。所有模型达到 250K 后停止投递。</Text>
+            <Text size="xs">{t('警戒线 · {0} 轮或 {1}K · 每链最多 {2} 次', settings.warningRounds, settings.warningTokensK, settings.maxRelaysPerChain)}</Text>
+            <Text size="xs" muted>{t('接力优先沿用原模型和档位。严格模型固定 xhigh。')}</Text>
+            <Text size="xs" muted>{settings.launchSurface === 'chat' ? t('优先原生 Chat，手机可对话') : t('新窗口用 CLI')}</Text>
+            <Text size="xs" muted>{t('连续任务 · {0} 轮或 {1}K 收尾，严格续窗至少 16 轮', Math.min(65, settings.warningRounds), Math.min(150, settings.warningTokensK))}</Text>
+            <Text size="xs" muted>{t('本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整')}</Text>
+            <Text size="xs" muted>{t('严格会话续发 · 85 轮或 225K 仅再提醒一次')}</Text>
+            <Text size="xs" muted>{t('通用模型无轮数限制。所有模型达到 250K 后停止投递。')}</Text>
             {snapshot?.mobile === 'ready' ? (
               <Stack gap="none">
-                <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text>
-                <Text size="xs" muted>提醒 Alerts.md · 接力 Relays.md</Text>
+                <Text size="xs" muted>{t('手机摘要 · Codex Relay Guard / Status.md')}</Text>
+                <Text size="xs" muted>{t('提醒 Alerts.md · 接力 Relays.md')}</Text>
               </Stack>
             ) : null}
           </Stack>
@@ -1185,46 +1215,46 @@ export default function Panel() {
 
       {/* Quick launch new relay-aware Codex task */}
       {showNewTask ? (
-        <Card title="新建接力任务" description="本次选择仅用于新窗口，实际模型和档位以运行日志为准。">
+        <Card title={t('新建接力任务')} description={t('本次选择仅用于新窗口，实际模型和档位以运行日志为准。')}>
           <Stack gap="xs">
             {settings.launchSurface === 'terminal' ? (
-              <Text size="xs" tone="warning">{CLI_BACKGROUND_NOTICE}</Text>
+              <Text size="xs" tone="warning">{t(CLI_BACKGROUND_NOTICE)}</Text>
             ) : null}
             <Select
-              label="目标工作区"
-              placeholder={workspaceOptions.length > 0 ? '选择工作区' : '暂无可用本地工作区'}
+              label={t('目标工作区')}
+              placeholder={workspaceOptions.length > 0 ? t('选择工作区') : t('暂无可用本地工作区')}
               options={workspaceOptions}
               value={selectedWorkspace}
               disabled={workspaceOptions.length === 0 || launching}
               onChange={(value) => { set(approvedPlan, false); set(selectedWorkspaceAtom, value) }}
             />
-            <Select label="任务预设" value={form.preset} disabled={launching}
-              options={TASK_PRESETS.map(({ value, label }) => ({ value, label }))}
+            <Select label={t('任务预设')} value={form.preset} disabled={launching}
+              options={taskPresets(settings.language).map(({ value, label }) => ({ value, label }))}
               onChange={value => { set(approvedPlan, false); set(presetAtom, value as TaskPreset) }} />
-            {form.preset !== 'audit' ? <Switch label="已确认方案，本次连续执行" checked={read(approvedPlan)}
+            {form.preset !== 'audit' ? <Switch label={t('已确认方案，本次连续执行')} checked={read(approvedPlan)}
               disabled={launching || !settings.enabled || !settings.autoRelay}
               onChange={value => set(approvedPlan, value)} /> : null}
-            <Textarea label="任务目标" placeholder="写下要完成的任务和验收要求"
+            <Textarea label={t('任务目标')} placeholder={t('写下要完成的任务和验收要求')}
               rows={4} maxLength={2000} value={form.taskPrompt} disabled={launching}
               onChange={value => update(draftsAtom, drafts => ({ ...drafts, [form.preset]: value }))} />
-            {form.needsGoal ? <Text size="xs" muted>请补充具体任务目标。</Text> : null}
+            {form.needsGoal ? <Text size="xs" muted>{t('请补充具体任务目标。')}</Text> : null}
             {form.preset === 'audit' ? (
-              <Text size="xs" tone="warning">只读审计仅在对话中汇报，不写文件，不自动续窗。此限制由提示词约定。</Text>
+              <Text size="xs" tone="warning">{t('只读审计仅在对话中汇报，不写文件，不自动续窗。此限制由提示词约定。')}</Text>
             ) : null}
-            <Input label="启动模型 ID" maxLength={64} value={form.model} invalid={!modelName(form.model)}
+            <Input label={t('启动模型 ID')} maxLength={64} value={form.model} invalid={!modelName(form.model)}
               disabled={launching} onChange={value => {
                 set(taskModelAtom, value)
                 set(taskEffortAtom, null)
               }} />
             {!modelName(form.model) ? (
-              <Text size="xs" tone="danger">请填写有效的模型 ID，例如 lab/model。不要填写密钥。</Text>
+              <Text size="xs" tone="danger">{t('请填写有效的模型 ID，例如 lab/model。不要填写密钥。')}</Text>
             ) : null}
-            <Select label="推理档位" value={form.effort} disabled={launching || form.strict}
-              options={[{ value: 'auto', label: '模型默认' }, ...LAUNCH_EFFORTS.map(value => ({ value, label: value }))]}
+            <Select label={t('推理档位')} value={form.effort} disabled={launching || form.strict}
+              options={[{ value: 'auto', label: t('模型默认') }, ...LAUNCH_EFFORTS.map(value => ({ value, label: value }))]}
               onChange={value => set(taskEffortAtom, launchEffort(value) ?? 'auto')} />
-            <Text size="xs" muted>{read(approvedPlan) ? planHint(form.taskPrompt, settings.maxRelaysPerChain) || `每行一个已确认阶段，直接执行。最多接力 ${settings.maxRelaysPerChain} 次或 12 小时，计划临时存于本机。` : form.strict
-              ? '严格保护固定 xhigh。首轮先对齐方案与验收范围，等你确认后继续。'
-              : '通用任务可直接推进。选「模型默认」时不传档位，请核对模型支持情况。'}</Text>
+            <Text size="xs" muted>{read(approvedPlan) ? fixedMessage(settings.language, planHint(form.taskPrompt, settings.maxRelaysPerChain)) || t('每行一个已确认阶段，直接执行。最多接力 {0} 次或 12 小时，计划临时存于本机。', settings.maxRelaysPerChain) : form.strict
+              ? t('严格保护固定 xhigh。首轮先对齐方案与验收范围，等你确认后继续。')
+              : t('通用任务可直接推进。选「模型默认」时不传档位，请核对模型支持情况。')}</Text>
             <Row justify="end" gap="xs">
               <Button
                 size="xs"
@@ -1232,8 +1262,7 @@ export default function Panel() {
                 disabled={launching}
                 onPress={() => set(showNewTaskAtom, false)}
               >
-                取消
-              </Button>
+                {t('取消')}</Button>
               <Button
                 size="xs"
                 variant="solid"
@@ -1242,7 +1271,7 @@ export default function Panel() {
                 disabled={launching || !selectedWorkspace || form.needsGoal || !modelName(form.model) || (read(approvedPlan) && (!settings.enabled || !settings.autoRelay || !!planHint(form.taskPrompt, settings.maxRelaysPerChain)))}
                 onPress={() => void submitQuickTask()}
               >
-                {launching ? '启动中...' : read(approvedPlan) ? '授权并启动' : '启动 Codex'}
+                {launching ? t('启动中...') : read(approvedPlan) ? t('授权并启动') : t('启动 Codex')}
               </Button>
             </Row>
           </Stack>
@@ -1251,7 +1280,7 @@ export default function Panel() {
 
       {/* Feedback callouts */}
       {actionError || monitorError ? (
-        <Callout tone="danger" title="监控提示" icon="error">
+        <Callout tone="danger" title={t('监控提示')} icon="error">
           <Text size="xs">{actionError ?? monitorError}</Text>
         </Callout>
       ) : null}
@@ -1262,7 +1291,7 @@ export default function Panel() {
             <Text size="xs">{actionNotice.message}</Text>
             <IconButton
               icon="close"
-              label="关闭提示"
+              label={t('关闭提示')}
               size="xs"
               variant="ghost"
               onPress={() => set(actionNoticeAtom, null)}
@@ -1274,23 +1303,23 @@ export default function Panel() {
       {/* Active Codex windows stream */}
       <Row justify="between" align="center" wrap>
         <Text size="xs" weight="semibold" muted>
-          活跃窗口 ({summary.activeCount})
+          {t('活跃 {0} · 已结束 {1}', activeCount, finishedCount)}
         </Text>
         <Text size="xs" muted>
-          {[ignoredCount ? `已忽略 ${ignoredCount}` : '', finished.length ? `已结束 ${finished.length}` : '',
-            `${settings.warningRounds} 轮 / ${settings.warningTokensK}K`].filter(Boolean).join(' · ')}
+          {[ignoredCount ? t('其中忽略 {0}', ignoredCount) : '',
+            t('{0} 轮 / {1}K', settings.warningRounds, settings.warningTokensK)].filter(Boolean).join(' · ')}
         </Text>
       </Row>
 
       {loading && !snapshot ? (
         <Box padding="md" align="center">
-          <Spinner label="正在加载 Codex 会话..." />
+          <Spinner label={t('正在加载 Codex 会话...')} />
         </Box>
       ) : active.length === 0 && finished.length === 0 ? (
         <EmptyState
           icon="bot"
-          title="暂无活跃 Codex 窗口"
-          description="运行中的本地 Codex 窗口会自动出现在此处，可实时追踪轮数、上下文与停滞状态。"
+          title={t('暂无活跃 Codex 窗口')}
+          description={t('运行中的本地 Codex 窗口会自动出现在此处，可实时追踪轮数、上下文与停滞状态。')}
         >
           <Button
             size="xs"
@@ -1298,10 +1327,9 @@ export default function Panel() {
             icon="add"
             onPress={() => set(showNewTaskAtom, true)}
           >
-            新建接力任务
-          </Button>
+            {t('新建接力任务')}</Button>
         </EmptyState>
-      ) : compact ? compactWindows([...active, ...finished], settings, busyKey, tags) : (
+      ) : compact ? compactWindows(windows, settings, busyKey, tags) : (
         <Stack gap="xs">
           {active.slice().sort((a, b) => compareWindows(a, b, settings)).map((item) =>
             renderSessionCard(item, settings, busyKey, tags.get(item))
@@ -1311,15 +1339,15 @@ export default function Panel() {
 
       {!compact && pending.length > 0 ? (
         <Stack gap="xs">
-          <Text size="sm" weight="semibold">{'待跟进 · 轮数未达标 (' + pending.length + ')'}</Text>
-          <Text size="xs" muted>有实际需求时再回原会话。达标后自动移出，清除只影响此列表。</Text>
+          <Text size="sm" weight="semibold">{t('待跟进 · 轮数未达标 (') + pending.length + ')'}</Text>
+          <Text size="xs" muted>{t('有实际需求时再回原会话。达标后自动移出，清除只影响此列表。')}</Text>
           {pending.map(item => renderSessionCard(item, settings, busyKey, tags.get(item)))}
         </Stack>
       ) : null}
       {!compact && notices.length > 0 ? (
         <Stack gap="xs">
-          <Text size="sm" weight="semibold">近期结束 · 状态记录</Text>
-          <Text size="xs" muted>曾中断或报错仅供核对，无需为此补轮数。</Text>
+          <Text size="sm" weight="semibold">{t('近期结束 · 状态记录')}</Text>
+          <Text size="xs" muted>{t('曾中断或报错仅供核对，无需为此补轮数。')}</Text>
           {notices.map((item) =>
             renderSessionCard(item, settings, busyKey, tags.get(item))
           )}
@@ -1330,35 +1358,32 @@ export default function Panel() {
 
       {/* Bottom collapsible sections: Recent relays & Key logs */}
       <Collapsible
-        title={`最近接力记录 (${recent.length})`}
+        title={t('最近接力记录 ({0})', recent.length)}
         open={recentOpen}
         onChange={(open) => set(recentOpenAtom, open)}
       >
         {recent.length === 0 ? (
           <Text size="xs" muted>
-            暂无自动接力或结束交接记录。
-          </Text>
+            {t('暂无自动接力或结束交接记录。')}</Text>
         ) : (
           <Stack gap="xs">
             {recent.slice(0, 8).map((rec) => renderRecentRow(rec))}
             <Row justify="end">
               <Button size="xs" variant="ghost" onPress={() => void clearHistory()}>
-                清空历史
-              </Button>
+                {t('清空历史')}</Button>
             </Row>
           </Stack>
         )}
       </Collapsible>
 
       <Collapsible
-        title={`关键事件日志 (${logs.length})`}
+        title={t('关键事件日志 ({0})', logs.length)}
         open={logsOpen}
         onChange={(open) => set(logsOpenAtom, open)}
       >
         {logs.length === 0 ? (
           <Text size="xs" muted>
-            尚无监控事件日志。
-          </Text>
+            {t('尚无监控事件日志。')}</Text>
         ) : (
           <Stack gap="xs">{logs.slice(0, 12).map((entry) => renderLogRow(entry))}</Stack>
         )}

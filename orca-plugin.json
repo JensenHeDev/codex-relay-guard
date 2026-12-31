@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "icon": "assets/icon.png",
-  "description": "守护本机 Codex 的轮数、上下文和模型，支持原生 Chat 授权、按阶段连续接力、CLI 交接、快捷任务和手机摘要。",
+  "description": "守护本机 Codex 的轮数、上下文和模型，支持原生 Chat 授权、按阶段连续接力、CLI 交接、快捷任务和手机摘要。 / Monitor local Codex windows, handoffs and authorized stages in Chat or CLI.",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -25,25 +25,25 @@
     "statusBarItems": [
       {
         "id": "guard-summary",
-        "text": "Codex 空闲",
+        "text": "Codex 空闲 / Idle",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "Codex Relay Guard — 点击打开右侧监控面板",
+        "tooltip": "Codex Relay Guard — 点击打开右侧监控面板 / Open sidebar",
         "command": "codex-relay-guard.openPanel"
       }
     ],
     "commands": [
       {
         "id": "codex-relay-guard.openPanel",
-        "title": "Codex Relay Guard: 打开监控侧边栏"
+        "title": "Codex Relay Guard: 打开监控侧边栏 / Open sidebar"
       },
       {
         "id": "codex-relay-guard.refresh",
-        "title": "Codex Relay Guard: 立即刷新监控"
+        "title": "Codex Relay Guard: 立即刷新监控 / Refresh"
       },
       {
         "id": "codex-relay-guard.toggleGuard",
-        "title": "Codex Relay Guard: 切换全局自动守护"
+        "title": "Codex Relay Guard: 切换全局自动守护 / Toggle protection"
       }
     ],
     "events": [
@@ -62,23 +62,38 @@
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "界面与指令语言 / Language",
+        "description": "切换侧栏、通知、摘要与新指令的语言。 / Change the sidebar, notifications, reports and new prompts.",
+        "type": "string",
+        "default": "zh-CN",
+        "enum": [
+          "zh-CN",
+          "en"
+        ],
+        "enumLabels": [
+          "简体中文",
+          "English"
+        ]
+      },
+      {
         "key": "enabled",
-        "title": "启用全局自动守护",
-        "description": "关闭后仅保留只读监控，不自动发送刹车指令或开新窗接力。",
+        "title": "启用全局自动守护 / Automatic protection",
+        "description": "关闭后仅保留只读监控，不自动发送刹车指令或开新窗接力。 / Turn off for read-only monitoring without automatic prompts or relays.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "autoRelay",
-        "title": "自动开新窗接力",
-        "description": "核实完成状态、交接和工具证据后续窗。连续任务需单独授权，支持自然完成和刹车交接。",
+        "title": "自动开新窗接力 / Open successor windows",
+        "description": "核实完成状态、交接和工具证据后续窗。连续任务需单独授权，支持自然完成和刹车交接。 / Check completion, handoff and tool evidence before opening. Stage plans need separate authorization.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "warningRounds",
-        "title": "自动刹车轮数阈值",
-        "description": "已核验的活动窗口达到该轮数时提醒收尾。只读审计仅在对话中汇报。",
+        "title": "自动刹车轮数阈值 / Round threshold",
+        "description": "已核验的活动窗口达到该轮数时提醒收尾。只读审计仅在对话中汇报。 / Request a handoff at this round count. Read-only audits report in chat.",
         "type": "integer",
         "default": 75,
         "minimum": 10,
@@ -86,8 +101,8 @@
       },
       {
         "key": "warningTokensK",
-        "title": "自动刹车上下文阈值 (K)",
-        "description": "峰值上下文 Token 占用达到该值（单位 K）时自动发送硬刹车提醒。",
+        "title": "自动刹车上下文阈值 (K) / Context threshold (K)",
+        "description": "峰值上下文 Token 占用达到该值（单位 K）时自动发送硬刹车提醒。 / Request a handoff at this peak context in thousands of tokens.",
         "type": "integer",
         "default": 150,
         "minimum": 40,
@@ -95,8 +110,8 @@
       },
       {
         "key": "stallMinutes",
-        "title": "疑似停滞判定时长 (分钟)",
-        "description": "运行中窗口超过该时长无新会话事件时标记为疑似停滞。",
+        "title": "疑似停滞判定时长 (分钟) / Stall threshold (minutes)",
+        "description": "运行中窗口超过该时长无新进展时标记为疑似停滞。连接重试不重置计时。 / Flag working windows after this many minutes without progress. Retries do not reset the timer.",
         "type": "integer",
         "default": 5,
         "minimum": 2,
@@ -104,8 +119,8 @@
       },
       {
         "key": "maxRelaysPerChain",
-        "title": "单链最大连续接力次数",
-        "description": "防止异常任务无限循环开窗，达到上限后自动暂停并通知。",
+        "title": "单链最大连续接力次数 / Relay limit per chain",
+        "description": "防止异常任务无限循环开窗，达到上限后自动暂停并通知。 / Pause the chain and notify you at this limit.",
         "type": "integer",
         "default": 24,
         "minimum": 1,
@@ -113,8 +128,8 @@
       },
       {
         "key": "pollIntervalSec",
-        "title": "监控轮询间隔 (秒)",
-        "description": "活动时的基础扫描间隔。连续空闲时逐步延长至最多 60 秒，任务事件和手动操作可唤醒。",
+        "title": "监控轮询间隔 (秒) / Scan interval (seconds)",
+        "description": "活动时的基础扫描间隔。连续空闲时逐步延长至最多 60 秒，任务事件和手动操作可唤醒。 / Idle scans slow to at most 60 seconds apart. Events and manual actions wake the monitor.",
         "type": "integer",
         "default": 5,
         "minimum": 3,
@@ -122,35 +137,49 @@
       },
       {
         "key": "notifyOnEvents",
-        "title": "关键事件桌面通知",
-        "description": "触发自动刹车、新窗接力、DONE/BLOCKED 或异常中断时发送桌面通知。",
+        "title": "关键事件桌面通知 / Desktop notifications",
+        "description": "触发自动刹车、新窗接力、DONE/BLOCKED 或异常中断时发送桌面通知。 / Notify on stop requests, relays, DONE, BLOCKED and interruptions.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "strictModelAliases",
-        "title": "附加严格模型",
-        "description": "GPT-6.3 系列始终严格保护。可填写其他完整模型 ID，用逗号或空格分隔，忽略大小写。严格模型固定使用 xhigh。",
+        "title": "附加严格模型 / Additional strict models",
+        "description": "GPT-6.3 系列始终严格保护。可填写其他完整模型 ID，用逗号或空格分隔，忽略大小写。严格模型固定使用 xhigh。 / Enter full IDs separated by commas or spaces. Matching ignores case. GPT-6.3 is always strict. Strict models use xhigh.",
         "type": "string",
         "default": "",
         "maxLength": 512
       },
       {
         "key": "defaultModel",
-        "title": "新窗口模型",
-        "description": "新建任务默认使用此模型。自动接力优先沿用已核实的模型，不更改当前窗口。",
+        "title": "新窗口模型 / New task model",
+        "description": "新建任务默认使用此模型。自动接力优先沿用已核实的模型，不更改当前窗口。 / New tasks use this model. Relays prefer the verified model. Existing windows stay unchanged.",
         "type": "string",
         "default": "gpt-6.3-astra",
         "maxLength": 64
       },
       {
         "key": "defaultEffort",
-        "title": "接力推理档位",
-        "description": "严格模型固定为 xhigh。通用模型可跟随模型默认值，自动接力优先沿用已核实且可用的档位。",
+        "title": "接力推理档位 / Reasoning effort",
+        "description": "严格模型固定为 xhigh。通用模型可跟随模型默认值，自动接力优先沿用已核实且可用的档位。 / Strict models use xhigh. Other models can use their defaults. Relays prefer verified, supported effort levels.",
         "type": "string",
         "default": "auto",
-        "enum": ["auto", "low", "medium", "high", "xhigh", "max"],
-        "enumLabels": ["模型默认", "low", "medium", "high", "xhigh", "max"]
+        "enum": [
+          "auto",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "enumLabels": [
+          "模型默认 / Model default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
       }
     ]
   },

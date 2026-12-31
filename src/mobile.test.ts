@@ -38,7 +38,7 @@ test('phone ranks by danger, then pressure, and leaves the complete list below t
   ]
   const { status, alerts, relays } = mobilePages(snapshot, cards, false)
   const [top, details] = status.split('## 当前窗口 · 7')
-  assert.ok(top.includes('运行 5 · 待确认 1 · 等输入 1'))
+  assert.ok(top.includes('运行 4 · 疑似停滞 1 · 待确认 1 · 等输入 1'))
   assert.ok(top.includes('关注 6 窗（已结束 1）') && top.includes('速览 · 前 6 窗'))
   const order = ['stop', 'stuck', 'confirm', 'full', 'near', 'idle']
   for (const [i, name] of order.entries()) {
@@ -48,6 +48,15 @@ test('phone ranks by danger, then pressure, and leaves the complete list below t
   assert.ok(alerts.includes('上次活动') && alerts.includes('异常待核对') && alerts.includes('勿续发'))
   assert.ok(!alerts.includes('idle') && !alerts.includes('busy') && !relays.includes('stop'))
   assert.equal(cards[0].project, 'idle')
+})
+
+test('a stalled window is not labeled as running in either language', () => {
+  for (const language of ['zh-CN', 'en'] as const) {
+    const { status, alerts } = mobilePages({ ...snapshot, settings: { ...DEFAULT_SETTINGS, language } },
+      [card('demo', { health: 'stalled' })], false)
+    assert.ok(status.includes(language === 'en' ? 'Possible stall 1' : '疑似停滞 1'))
+    assert.ok(!/运行中|Running ·/.test(status + alerts))
+  }
 })
 
 test('watermarks use each configured warning line, round down and expose overage without hiding absolute counts', () => {

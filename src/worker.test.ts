@@ -430,6 +430,9 @@ test('detects stalled and interrupted sessions, supports ignore, manual brake, a
   })
   assert.equal(afterIgnore.active.find((s) => s.key === 'term:term-stall')?.health, 'ignored')
 
+  assert.equal(afterIgnore.summary.activeCount, afterIgnore.active.length)
+  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('其中忽略 1'))
+
   // A stale working flag must not override an abort. Explicitly resume first.
   const refused = await worker.request('guard.brake', { key: 'term:term-abort' })
   assert.equal(refused.ok, false)
@@ -828,6 +831,28 @@ test('phone and launch choices persist separately across history clear and resta
   await again.deactivate()
 })
 
+test('switching language updates the three owned phone files immediately and preserves foreign files', async () => {
+  const f = await reportFixture()
+  const snap = await f.engine.refresh()
+  const alerts = join(f.path, 'Alerts.md')
+  const relays = join(f.path, 'Relays.md')
+  const english = { ...snap, settings: { ...snap.settings, language: 'en' as const } }
+  const cards = snap.active.map(s => ({ ...s, healthReason: 'private-message', closing: {
+    phase: 'background' as const, since: snap.updatedAt } }))
+  assert.equal(await f.mobile.sync(english, cards, [f.path], false), 'ready')
+  const pages = [f.file, alerts, relays].map(p => readFileSync(p, 'utf8'))
+  assert.ok(pages[0].includes('Background exit unverified'))
+  assert.ok(pages[1].startsWith('# Alerts\n') && pages[2].startsWith('# Relays\n'))
+  assert.ok(!pages.some(page => /private-message|\p{Script=Han}/u.test(page)))
+  assert.equal(await f.mobile.sync(snap, cards, [f.path], false), 'ready')
+  assert.ok(readFileSync(alerts, 'utf8').startsWith('# 关注提醒\n'))
+  writeFileSync(relays, '# Relays\nunrelated')
+  assert.equal(await f.mobile.sync(english, cards, [f.path], false), 'partial')
+  assert.equal(readFileSync(relays, 'utf8'), '# Relays\nunrelated')
+  f.engine.stop()
+  await f.worker.deactivate()
+})
+
 test('mobile report is opt-in by registered folder, throttled and isolated from delivery', async () => {
   const f = await reportFixture()
   const snap = f.engine.buildSnapshot()
@@ -1092,7 +1117,7 @@ test('first response wait gets a full observation interval, alerts once, then re
   f.tick(1)
   const stalled = await f.scan()
   assert.equal(stalled.active[0].health, 'stalled')
-  assert.equal(stalled.active[0].healthReason, '已持续 5 分钟无新会话事件')
+  assert.equal(stalled.active[0].healthReason, '已持续 5 分钟无新进展，请核对原窗口')
   assert.equal((await f.scan()).logs.length, 1)
   assert.equal(f.host.callsOf('notifications.show').length, 1)
   f.event('user_message')
@@ -1100,6 +1125,44 @@ test('first response wait gets a full observation interval, alerts once, then re
   f.tick(300_000)
   assert.equal((await f.scan()).active[0].health, 'stalled')
   assert.equal(f.host.callsOf('notifications.show').length, 2)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  await f.worker.deactivate()
+})
+
+test('a verified unanswered message can already be stalled on first scan', async () => {
+  const f = await stallFixture(0, 360_000)
+  f.event('user_message', f.agent.stateStartedAt)
+  f.event('stream_error')
+  const [row] = (await f.scan()).active
+  assert.equal(row.health, 'stalled')
+  assert.equal(row.lastEventAt, f.agent.stateStartedAt)
+  assert.equal(row.rounds, 0)
+  await f.worker.deactivate()
+})
+
+test('retry chatter and repeated usage do not mask an idle turn, real progress recovers', async () => {
+  const f = await stallFixture(3, 1000)
+  f.event('user_message')
+  assert.equal((await f.scan()).active[0].health, 'normal')
+  for (let i = 1; i <= 6; i++) {
+    f.tick(60_000)
+    f.event('stream_error')
+    f.event('warning')
+    appendFileSync(f.file, JSON.stringify({ timestamp: f.now(), type: 'event_msg',
+      payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 3000 } } } }) + '\n')
+    const [row] = (await f.scan()).active
+    assert.equal(row.health, i < 5 ? 'normal' : 'stalled')
+    assert.equal(row.rounds, 3)
+  }
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  for (const type of ['reasoning', 'function_call', 'function_call_output']) {
+    appendFileSync(f.file, JSON.stringify({ timestamp: f.now(), type: 'response_item',
+      payload: { type, call_id: 'demo' } }) + '\n')
+    assert.equal((await f.scan()).active[0].health, 'normal')
+    f.tick(290_000)
+  }
+  assert.equal((await f.scan()).active[0].health, 'normal')
   assert.equal(f.host.callsOf('terminal.sendText').length, 0)
   assert.equal(f.host.callsOf('agent.launch').length, 0)
   await f.worker.deactivate()
@@ -1207,8 +1270,12 @@ test('dismiss a recent done interruption once, persist across restart and show i
   const { host, agent } = makeFixture({ interrupted: true, ageMs: 480_000 })
   agent.state = 'done'
   const worker = await mountWorker(workerModule, { host })
-  const card = (await worker.request('guard.snapshot')).active[0]
+  const snap = await worker.request('guard.snapshot')
+  const card = snap.active[0]
   assert.equal(card.health, 'interrupted')
+  assert.equal(snap.summary.activeCount, 0)
+  assert.equal(snap.summary.alertCount, 1)
+  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('活跃 0 · 已结束 1'))
   const input = { key: card.key, lastEventAt: card.lastEventAt }
   const stale = await worker.request('guard.dismissInterrupted', { ...input, lastEventAt: 1 })
   assert.equal(stale.active.length, 1)
@@ -2191,12 +2258,13 @@ function savedChain(host: ReturnType<typeof mockHost>) {
   return Object.values(state.chains)[0]
 }
 
-for (const mode of ['late', 'timeout', 'restart', 'wrong-task', 'input', 'duplicate', 'foreign', 'lost',
+for (const mode of ['late', 'timeout', 'restart', 'wait-ok', 'wait-expired', 'wait-foreign', 'wrong-task', 'input', 'duplicate', 'foreign', 'lost',
   'enabled', 'autoRelay', 'ignore', 'stop', 'conflict', 'managed', 'changed-effort', 'no-check', 'empty-work']) {
   test('scoped Chat authority through the desktop adapter: ' + mode, async () => {
     const f = makeFixture({ rounds: 18, tokens: 11000 })
     f.agent.terminalId = null
     let time = Date.now(), sends = 0, launches = 0, prompt = ''
+    let pending = mode.startsWith('wait-')
     const file = f.addLog(cliThread, 18)
     appendModel(file, 'lab/general', 'medium', time)
     const place = { kind: 'chat', agent: 'codex', state: 'working', mainAgentState: 'working', hostId: 'local',
@@ -2204,6 +2272,8 @@ for (const mode of ['late', 'timeout', 'restart', 'wrong-task', 'input', 'duplic
     const run: CliRunner = async args => {
       if (args[1] === 'list') return { agents: [place], truncated: false }
       if (args[1] === 'show') return { kind: 'chat', orcaSessionId: successorChat, places: [place] }
+      if (args[1] === 'wait' && pending) return { status: 'timed_out', orcaSessionId: successorChat,
+        requestId: mode === 'wait-foreign' ? cliThread : cliInstance }
       if (args[1] === 'wait') return { status: 'done', outcome: 'success', orcaSessionId: successorChat, requestId: cliInstance }
       if (args[1] === 'launch') { launches++; throw Error() }
       if (args[1] !== 'send' || args.at(-1) !== '--now') throw Error()
@@ -2255,7 +2325,7 @@ for (const mode of ['late', 'timeout', 'restart', 'wrong-task', 'input', 'duplic
       if (mode === 'enabled' || mode === 'autoRelay') await engine.setSetting(mode, false)
       if (mode === 'ignore') await engine.toggleIgnore(card.key, true)
       if (mode === 'stop') await engine.stopChain(id)
-      if (mode === 'late' || mode === 'restart' || mode === 'empty-work' || mode === 'no-check') {
+      if (pending || mode === 'late' || mode === 'restart' || mode === 'empty-work' || mode === 'no-check') {
         await engine.refresh()
         assert.equal(savedChain(f.host).phase, 'running')
         time += 130000
@@ -2270,8 +2340,14 @@ for (const mode of ['late', 'timeout', 'restart', 'wrong-task', 'input', 'duplic
       }
     }
     await engine.refresh()
+    if (pending && mode !== 'wait-foreign') {
+      assert.equal(savedChain(f.host).phase, 'running')
+      pending = false
+      time += mode === 'wait-ok' ? 119999 : 120000
+      await engine.refresh()
+    }
     const chain = savedChain(f.host)
-    assert.equal(chain.phase, mode === 'late' || mode === 'restart' ? 'done' : 'paused', chain.issue)
+    assert.equal(chain.phase, mode === 'late' || mode === 'restart' || mode === 'wait-ok' ? 'done' : 'paused', chain.issue)
     assert.ok(!JSON.stringify(f.host.data().storage).includes(plan))
     assert.equal(sends, 1)
     assert.equal(launches, 0)
@@ -2561,7 +2637,8 @@ for (const mode of ['rounds', 'tokens', 'chat']) {
     assert.equal(high[0].active[0].defense, 'sent')
     assert.equal(f.messages().length, 2)
     assert.ok(f.messages()[1].includes('终极刹车'))
-    assert.ok(f.messages()[1].includes('等待已发出的工具全部返回'))
+    for (const rule of ['每次已发工具调用的对应回执', '禁止反复轮询', '不得报通过', '不强行中断'])
+      assert.ok(f.messages()[1].includes(rule))
     f.progress(90, 232_000)
     await f.scan()
     await f.worker.deactivate()
@@ -2785,6 +2862,7 @@ function nativeFixture(mode = 'ok', threshold = 150, rounds = 67) {
   const link = { threadId: f.agent.sessionId!, chatId: orcaSessionId, worktreeId: place.worktreeId, fence: 3, turnAt: 1000 }
   const commands: string[][] = []
   let lookups = 0
+  let pending = mode === 'pending'
   const run: CliRunner = async (args) => {
     commands.push(args)
     switch (args[1]) {
@@ -2797,6 +2875,8 @@ function nativeFixture(mode = 'ok', threshold = 150, rounds = 67) {
           receipt: { delivery: 'admitted_queued',
           requestId: mode === 'missing' ? '' : requestId, orcaSessionId: mode === 'foreign' ? requestId : orcaSessionId } }
       case 'wait':
+        if (pending)
+          return { status: 'timed_out', orcaSessionId, requestId }
         if (mode === 'resume-on-wait') f.agent.state = 'working'
         return { status: 'done', outcome: mode === 'failed' ? 'failure' : 'success', orcaSessionId,
           requestId: mode === 'wrong-request' ? orcaSessionId : requestId }
@@ -2804,7 +2884,7 @@ function nativeFixture(mode = 'ok', threshold = 150, rounds = 67) {
       default: throw Error('Unexpected command')
     }
   }
-  const module = { default: (orca: OrcaWorkerApi) => startWorker(orca, desktopActions(orca, run, () => {
+  const desktop = (orca: OrcaWorkerApi) => desktopActions(orca, run, () => {
     lookups++
     if (mode === 'clear' && lookups % 2 === 0) return [{ ...link, fence: 4 }]
     if (mode === 'fence-once' && lookups === 2) return [{ ...link, fence: 4 }]
@@ -2813,11 +2893,12 @@ function nativeFixture(mode = 'ok', threshold = 150, rounds = 67) {
     if (mode === 'ambiguous') return [link, link]
     if (mode === 'mismatch') return [{ ...link, threadId: requestId }]
     return [link]
-  })), deactivate }
+  })
+  const module = { default: (orca: OrcaWorkerApi) => startWorker(orca, desktop(orca)), deactivate }
   f.host.respond('terminal.list', () => ({ terminals: commands.some((c) => c[1] === 'launch')
     ? [{ id: 'next' }] : [], truncated: false }))
   const sends = () => commands.filter((c) => c[1] === 'send')
-  return { ...f, module, commands, sends, orcaSessionId, requestId }
+  return { ...f, module, desktop, commands, sends, orcaSessionId, requestId, complete: () => { pending = false } }
 }
 
 test('native Chat steers the mapped Orca address once at 150K, including after restart', async () => {
@@ -2967,6 +3048,146 @@ for (const mode of ['fence-once', 'turn-once', 'read-once']) {
     assert.equal(accepted.ok, true)
     assert.equal(f.sends().length, 1)
     await again.deactivate()
+  })
+}
+
+test('a previously verified CLI final reply is visible while working without authorizing further input', async () => {
+  const f = await launchFixture()
+  appendFileSync(f.file, usageEvent(f.at + 10, 2, 189_000))
+  const card = (await f.worker.request('guard.refresh')).active[0]
+  assert.ok(card.warned)
+  f.writeDoc(continueDoc(f.host, 'demo', cliTerminal))
+  appendFileSync(f.file, JSON.stringify({ type: 'response_item', payload: {
+    type: 'message', role: 'assistant', phase: 'final_answer' } }) + '\n')
+  const view = (await f.worker.request('guard.refresh')).active[0]
+  assert.equal(view.closing?.phase, 'host')
+  assert.ok(view.brakeUnavailable)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+  await f.worker.deactivate()
+})
+
+test('nine-minute command: a returned handle and a final answer show host wait without relaunch or polling the model', async () => {
+  const f = makeFixture({ rounds: 75, tokens: 158000, ageMs: 480000 })
+  const file = f.addLog(f.agent.sessionId!, 75)
+  let now = Date.now()
+  const item = (payload: object) => appendFileSync(file, JSON.stringify({ timestamp: now, type: 'response_item', payload }) + '\n')
+  item({ type: 'function_call', name: 'exec_command', call_id: 'slow', arguments: '{"cmd":"npm test"}' })
+  let engine!: GuardEngine
+  const w = await mountWorker({ default: orca => {
+    engine = new GuardEngine(orca, { now: () => now, desktop: {
+      openPanel: async () => {}, launch: async ({ workspaceId, prompt }) => {
+        const { terminalId } = await orca.host.call('agent.launch', { workspaceId, agent: 'codex', prompt })
+        return { terminalId, promptDelivered: true, terminalCreated: true }
+      }
+    } })
+  } }, { host: f.host })
+  const scan = async () => (await engine.refresh()).active[0]
+  assert.equal((await scan()).closing?.phase, 'tools')
+  const prompt = (f.host.callsOf('terminal.sendText') as { text: string }[])[0].text
+  assert.ok(prompt.includes('禁止反复轮询'))
+  item({ type: 'function_call_output', call_id: 'slow', output: 'Process running with session ID 7812\nOutput:\n1 passed' })
+  assert.equal((await scan()).closing?.phase, 'responding')
+  f.writeDoc()
+  assert.equal((await scan()).closing?.phase, 'handoff')
+  item({ type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed' })
+  const card = await scan()
+  assert.equal(card.closing?.phase, 'background')
+  assert.equal(card.missingTools, 0)
+  const snap = await engine.refresh()
+  assert.ok(mobileContent(snap, [{ ...card, healthReason: 'private-danger' }], false).includes('后台命令'))
+  assert.ok(!mobileContent(snap, [{ ...card, healthReason: 'private-danger' }], false).includes('private-danger'))
+  assert.ok(JSON.stringify(f.host.callsOf('statusBar.update')).includes('等待宿主'))
+  now += 60001
+  assert.ok((await scan()).healthReason?.includes('1 分钟'))
+  await scan()
+  assert.equal((await engine.refresh()).logs.filter(l => l.message.includes('后台命令')).length, 1)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+  assert.equal(f.host.callsOf('terminal.close').length, 0)
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  item({ type: 'function_call', name: 'write_stdin', arguments: '{"session_id":7812}', call_id: 'last' })
+  assert.equal((await scan()).closing?.phase, 'tools')
+  item({ type: 'function_call_output', call_id: 'last', output: 'Process exited with code 0' })
+  item({ type: 'message', role: 'assistant', phase: 'final_answer' })
+  assert.equal((await scan()).closing?.phase, 'host')
+  appendFileSync(file, logEvent('task_complete', now, { turn_id: '1' }))
+  assert.equal((await scan()).closing?.phase, 'host')
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  f.agent.state = 'done'
+  f.agent.stateStartedAt = now
+  await engine.refresh()
+  await engine.refresh()
+  assert.equal(f.host.callsOf('agent.launch').length, 1)
+  await w.deactivate()
+})
+
+for (const delay of [119999, 120000]) {
+  test('ordinary Chat accepts the original receipt strictly before two minutes: ' + delay, async () => {
+    const f = nativeFixture('pending')
+    let now = Date.now(), engine!: GuardEngine
+    const w = await mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => now, desktop: f.desktop(orca) })
+    } }, { host: f.host })
+    await engine.refresh()
+    const marker = f.sends()[0][3].match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+    f.writeDoc(['# demo 1/1 CONTINUE', marker, '## 当前进度', 'a', '## 已改文件', 'b',
+      '## 验证结果', 'c', '## 下一步清单', 'd'].join('\n'))
+    appendFileSync(f.addLog(cliThread, 67), logEvent('task_complete', now, { turn_id: '1' }))
+    f.agent.state = 'done'
+    assert.equal((await engine.refresh()).active[0].closing?.phase, 'verifying')
+    now += delay
+    f.complete()
+    await engine.refresh()
+    await engine.refresh()
+    assert.equal(f.commands.filter(a => a[1] === 'launch').length, Number(delay < 120000))
+    assert.equal(f.sends().length, 1)
+    engine.stop()
+    await w.deactivate()
+  })
+}
+
+for (const mode of ['late', 'resumed', 'changed', 'restart', 'input', 'ignored', 'conflict', 'late-log', 'late-tool']) {
+  test('a timed-out Chat wait pins the same completed turn and handoff: ' + mode, async () => {
+    const f = nativeFixture('pending')
+    let w = await mountWorker(f.module, { host: f.host })
+    await w.request('guard.snapshot')
+    const file = f.addLog(f.agent.sessionId!, 67)
+    const marker = f.sends()[0][3].match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+    const doc = ['# demo 1/1 CONTINUE', marker, '## 当前进度', 'a', '## 已改文件', 'b',
+      '## 验证结果', 'c', '## 下一步清单', 'd'].join('\n')
+    f.writeDoc(doc)
+    const item = (type: string) => JSON.stringify({ type: 'response_item', payload: { type, call_id: 'late' } }) + '\n'
+    if (mode === 'late-tool') appendFileSync(file, item('function_call'))
+    const done = logEvent('task_complete', Date.now(), { turn_id: '1' })
+    if (mode !== 'late-log') appendFileSync(file, done)
+    f.agent.state = 'done'
+    const first = await w.request('guard.refresh')
+    assert.equal(first.active[0]?.closing?.phase, 'verifying')
+    assert.equal(f.commands.filter(a => a[1] === 'launch').length, 0)
+    assert.ok(f.commands.filter(a => a[1] === 'wait').every(a => a[2] === f.requestId))
+    if (mode === 'late-log' || mode === 'late-tool') {
+      assert.equal(f.commands.filter(a => a[1] === 'wait').length, 0)
+      appendFileSync(file, mode === 'late-log' ? done : item('function_call_output'))
+    }
+    if (mode === 'input') appendFileSync(file, inputEvent('new request', Date.now()))
+    if (mode === 'conflict') f.agents.push({ ...f.agent, sessionId: successorThread, state: 'working' })
+    if (mode === 'ignored') {
+      const key = first.active[0].key
+      await w.request('guard.toggleIgnore', { key, ignored: true })
+      await w.request('guard.toggleIgnore', { key, ignored: false })
+    }
+    f.complete()
+    if (mode === 'resumed') f.agent.state = 'working'
+    if (mode === 'changed') f.writeDoc(doc + ' different')
+    if (mode === 'restart') {
+      await w.deactivate()
+      w = await mountWorker(f.module, { host: f.host })
+    }
+    await w.request('guard.refresh')
+    f.agent.state = 'done'
+    await w.request('guard.refresh')
+    assert.equal(f.sends().length, 1)
+    assert.equal(f.commands.filter(a => a[1] === 'launch').length, +['late', 'restart', 'late-log', 'late-tool'].includes(mode))
+    await w.deactivate()
   })
 }
 
@@ -3459,8 +3680,12 @@ test('a strict switch and drift stay visible and notify once per issue across re
   const first = (await w.request('guard.snapshot')).active[0]
   assert.equal(first.runtime?.redline, true)
   assert.equal(f.host.callsOf('notifications.show').length, 1)
+  const changed = await w.request('guard.setSetting', { key: 'language', value: 'en' })
+  assert.equal(changed.settings.language, 'en')
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
   appendModel(file, 'general', 'xhigh')
   const switched = await w.request('guard.refresh')
+  assert.ok(JSON.stringify(f.host.callsOf('notifications.show')).includes('Model switched'))
   assert.equal(switched.active[0].runtime?.rule, 'strict')
   assert.equal(switched.summary.alertCount, 1)
   assert.equal(f.host.callsOf('notifications.show').length, 2)
@@ -3869,6 +4094,7 @@ test('clearing a shortfall is durable, stale-safe and does not ignore the next t
   const ref = windowRef(c)
   assert.equal((await w.request('guard.dismissFollowUp', { ...ref, lastEventAt: 1 })).finished.length, 1)
   assert.equal((await w.request('guard.dismissFollowUp', ref)).finished.length, 0)
+  assert.ok(JSON.stringify(f.host.callsOf('statusBar.update').slice(-1)).includes('活跃 0 · 已结束 0'))
   let partial = true
   f.host.respond('workspace.list', () => ({
     workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',

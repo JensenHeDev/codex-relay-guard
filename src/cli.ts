@@ -2,7 +2,7 @@
 import { uuid } from './chat'
 import { normalizePath } from './rollout'
 import { completeRollout, type RolloutCacheEntry } from './scanner'
-import type { AgentRunState } from './protocol'
+import type { AgentRunState, Language } from './protocol'
 
 export interface CliLaunch {
   marker: string
@@ -23,7 +23,8 @@ export interface CliBinding {
   started: number
 }
 
-export function markedPrompt(marker: string, prompt: string) {
+export function markedPrompt(marker: string, prompt: string, language: Language = 'zh-CN') {
+  if (language === 'en') return `【Codex Relay Guard Launch ID｜${marker}】\n${prompt}`
   return `【Codex Relay Guard 启动标记｜${marker}】\n${prompt}`
 }
 

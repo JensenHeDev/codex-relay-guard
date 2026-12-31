@@ -1,3 +1,4 @@
+import { translator } from './messages'
 // Shared panel <-> worker contract and domain models for Codex Relay Guard.
 
 import { runtimeIssues, type ModelRule, type RuntimeSummary } from './runtime'
@@ -36,11 +37,15 @@ export function roundStatus(userTurns: number, rounds: number, rule?: ModelRule)
 }
 
 export type AgentRunState = 'working' | 'blocked' | 'waiting' | 'done'
+export type ClosingPhase = 'responding' | 'tools' | 'handoff' | 'reply' | 'background' | 'host' | 'document' | 'verifying'
 export type HandoffStatus = 'CONTINUE' | 'DONE' | 'BLOCKED' | 'NONE'
 export type RelayOutcome = 'relayed' | 'needs_review' | 'done' | 'blocked' | 'chain_limit' | 'manual_stop'
 export type LogLevel = 'info' | 'warning' | 'danger' | 'success'
 
+export type Language = 'zh-CN' | 'en'
+
 export interface GuardSettings {
+  language: Language
   enabled: boolean
   autoRelay: boolean
   launchSurface: 'chat' | 'terminal'
@@ -77,6 +82,7 @@ export interface MonitoredSession {
   agentState: AgentRunState
   health: HealthStatus
   healthReason: string | null
+  closing?: { phase: ClosingPhase; since: number }
   userTurns: number
   userRoles?: number
   instructionRoles?: number
@@ -117,29 +123,34 @@ export function brakeCaution(s: MonitoredSession) {
   return s.runtime?.rule !== 'general' && !!s.brakeTurns && s.userTurns - s.brakeTurns < 2 && roleEvidence(s) < 2
 }
 
-export function windowReview(s: MonitoredSession) {
+export function windowReview(s: MonitoredSession, language: Language = 'zh-CN') {
+  const t = translator(language)
   const issues: string[] = []
   const unknown = s.roundStatus === 'unknown' || s.binding === 'previous' || s.incomplete
   const limits = protection(s.runtime?.rule, s.rounds, s.contextTokens)
   const { guarded, high } = limits
   const hard = limits.hard || (guarded && !!s.pendingLimit)
-  if (hard) issues.push(s.contextTokens >= FINAL_LIMITS.hardTokens ? '已达 250K，勿续发' :
-    s.rounds > PIRTEN_LIMITS.maxRounds ? '超过 100 轮，勿续发' : '已到 100 轮边界，勿续发')
-  else if (high && s.agentState !== 'done') issues.push(s.defense === 'sent' ? '终极刹车已发' : '高水位，请自然收尾')
-  issues.push(...runtimeIssues(s.runtime))
-  if (guarded && s.compacted) issues.push('已压缩')
-  if (s.missingTools) issues.push(`缺 ${s.missingTools} 个工具返回`)
-  if (s.health === 'interrupted') issues.push('异常待核对')
-  else if (s.priorAbnormal) issues.push('曾中断或报错')
-  if (unknown) issues.push(s.incomplete ? '日志不完整' : s.binding === 'previous' ? '等待本轮日志' : '尚未匹配')
-  else if (guarded) {
-    if (roleEvidence(s) < PIRTEN_LIMITS.minUsers) issues.push(brakeCaution(s) ? '含刹车，需核对用户轮' : '用户角色证据不足')
-    if (s.agentState === 'done' && s.programTools === 0) issues.push(s.toolCalls ? '编程工具待核对' : '无工具调用')
-    if (s.rounds === PIRTEN_LIMITS.minRounds) issues.push('15 轮临界，历史待核对')
-    if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(`助手差 ${PIRTEN_LIMITS.minRounds - s.rounds} 轮`)
+  if (hard) issues.push(s.contextTokens >= FINAL_LIMITS.hardTokens ? t('已达 250K，勿续发') :
+    s.rounds > PIRTEN_LIMITS.maxRounds ? t('超过 100 轮，勿续发') : t('已到 100 轮边界，勿续发'))
+  else if (high && s.agentState !== 'done') issues.push(s.defense === 'sent' ? t('终极刹车已发') : t('高水位，请自然收尾'))
+  issues.push(...runtimeIssues(s.runtime, language))
+  if (guarded && s.compacted) issues.push(t('已压缩'))
+  if (s.missingTools) issues.push(t('缺 {0} 个工具返回', s.missingTools))
+  if (s.health === 'interrupted') issues.push(t('异常待核对'))
+  else if (s.priorAbnormal) issues.push(t('曾中断或报错'))
+  if (unknown) issues.push(s.incomplete ? t('日志不完整') : s.binding === 'previous' ? t('等待本轮日志') : t('尚未匹配'))
+  // In a live row, an early shortfall is useful detail, not a warning.
+  const liveIssues = issues.length
+  if (!unknown && guarded) {
+    if (roleEvidence(s) < PIRTEN_LIMITS.minUsers) issues.push(brakeCaution(s) ? t('含刹车，需核对用户轮') : t('用户角色证据不足'))
+    if (s.agentState === 'done' && s.programTools === 0) issues.push(s.toolCalls ? t('编程工具待核对') : t('无工具调用'))
+    if (s.rounds === PIRTEN_LIMITS.minRounds) issues.push(t('15 轮临界，历史待核对'))
+    if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(t('助手差 {0} 轮', PIRTEN_LIMITS.minRounds - s.rounds))
   }
   const urgent = !!(hard || s.runtime?.redline || (guarded && s.compacted) || s.missingTools || (guarded && s.agentState === 'done' && s.toolCalls === 0) || (high && s.agentState !== 'done'))
-  return { issues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+  const compactIssues = s.agentState === 'working' && s.rounds < PIRTEN_LIMITS.minRounds
+    ? issues.slice(0, liveIssues) : issues
+  return { issues, compactIssues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
 }
 
 export function windowLimits(s: MonitoredSession, cfg: GuardSettings) {
@@ -150,7 +161,7 @@ export function windowLimits(s: MonitoredSession, cfg: GuardSettings) {
 
 // Use raw counts for decisions. Rounding 179,999 up to 180K would
 // contradict the delivery threshold and the phone's percentages.
-export function waterline(s: MonitoredSession, cfg: GuardSettings, review = windowReview(s)) {
+export function waterline(s: MonitoredSession, cfg: GuardSettings, review = windowReview(s, cfg.language)) {
   const limits = windowLimits(s, cfg)
   const rounds = Math.floor(s.rounds * 100 / Math.max(1, limits.warningRounds))
   const tokens = Math.floor(s.contextTokens * 100 / Math.max(1000, limits.warningTokensK * 1000))
@@ -160,8 +171,9 @@ export function waterline(s: MonitoredSession, cfg: GuardSettings, review = wind
   const level = hard ? 4 : !current ? 0 : high ? 3 : peak >= 100 ? 2 : peak >= 80 ? 1 : 0
   const intervention = level > 0 && !s.ignored && !s.managedByProjectRelay &&
     !s.warned && s.health !== 'braked' && (s.brakeUnavailable || !cfg.enabled || !!s.brakeReason)
-  const label = hard ? '已达上限' : level === 3 ? '高水位' : level === 2 ? '已到警戒线' :
-    level === 1 ? '接近警戒线' : ''
+  const t = translator(cfg.language)
+  const label = hard ? t('已达上限') : level === 3 ? t('高水位') : level === 2 ? t('已到警戒线') :
+    level === 1 ? t('接近警戒线') : ''
   return { rounds, tokens, peak, current, level, intervention, label }
 }
 
@@ -245,6 +257,18 @@ export interface WorkspaceOption {
   branch: string | null
 }
 
+// The worker retains some ended cards in its action queue (e.g. dismissible
+// interruptions). Counts and filters describe the cards, not queue membership.
+export function windowCounts(items: readonly MonitoredSession[]) {
+  let finishedCount = 0
+  let ignoredCount = 0
+  for (const item of items) {
+    if (item.agentState === 'done') finishedCount++
+    else if (item.ignored) ignoredCount++
+  }
+  return { activeCount: items.length - finishedCount, finishedCount, ignoredCount }
+}
+
 export interface GuardSummary {
   activeCount: number
   warningCount: number
@@ -312,6 +336,7 @@ export interface GuardSnapshot {
 }
 
 export const DEFAULT_SETTINGS: GuardSettings = {
+  language: 'zh-CN',
   enabled: true,
   autoRelay: true,
   launchSurface: 'chat',

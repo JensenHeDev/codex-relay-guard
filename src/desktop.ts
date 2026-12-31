@@ -29,7 +29,7 @@ export interface DesktopActions {
   submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>): Promise<string | null>
   resolveChat?(path: string, threadId: string, done?: boolean): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
-  completed?(chatId: string, requestId: string): Promise<boolean>
+  completed?(chatId: string, requestId: string): Promise<boolean | 'pending'>
 }
 
 type LaunchFields = {
@@ -94,6 +94,12 @@ const runLocal: CliRunner = (args) => new Promise((resolve, reject) => {
     windowsHide: true, shell: false, timeout: 15_000, encoding: 'utf8'
   }, (err, stdout) => {
     // Child-process errors can contain the entire prompt. Never expose them in logs.
+    // agent wait uses exit 2 for an explicit "still running" receipt. Never
+    // generalize this exception to sends, launches or ambiguous CLI failures.
+    if (args[0] === 'agent' && args[1] === 'wait' && (err as { code?: number } | null)?.code === 2) {
+      const wait = parseCliResult(stdout)
+      if (wait?.status === 'timed_out') return resolve(wait)
+    }
     const result = !err && parseCliResult(stdout)
     if (result) return resolve(result)
     reject(new Error('Orca CLI 未确认操作结果，请检查窗口和 CLI 配置，避免重复启动'))
@@ -212,6 +218,8 @@ export function desktopActions(
     async completed(chatId, requestId) {
       if (!canChat() || !uuid(chatId) || !uuid(requestId)) return false
       const result = await run(['agent', 'wait', requestId, '--timeout', '1'])
+      if (result.status === 'timed_out' && (result.requestId === undefined || result.requestId === requestId) &&
+          (result.orcaSessionId === undefined || result.orcaSessionId === chatId) && !result.outcome) return 'pending'
       return result.status === 'done' && result.outcome === 'success' && result.orcaSessionId === chatId &&
         (result.requestId === undefined || result.requestId === requestId)
     },

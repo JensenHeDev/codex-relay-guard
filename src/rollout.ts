@@ -1,11 +1,14 @@
 // Read-only local Codex session JSONL parser, rollout matcher, project-relay avoidance,
 // HANDOFF.md classifier, and Pirten-compliant prompt builders.
+import { observeShell, unfinishedCommand, type ShellHints } from './background'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { GuardSettings, HandoffStatus } from './protocol'
 import { isStrictModel, observeRuntime, type ModelRule, type RuntimeFacts } from './runtime'
 import { targetLabel, taskTarget, type LaunchTarget, type TaskPreset } from './launch'
+
+import { AUDIT_EN, SECTIONS_EN, englishBrake, englishLaunch } from './english-prompts'
 
 const AUDIT_HEADER = '【Codex Relay Guard 只读审计】'
 
@@ -51,7 +54,7 @@ export interface HandoffEvaluation {
   marker: string | null
 }
 
-const REQUIRED_SECTIONS = ['当前进度', '已改文件', '验证结果', '下一步清单'] as const
+const SECTION_SETS = [['当前进度', '已改文件', '验证结果', '下一步清单'], SECTIONS_EN] as const
 
 export function normalizePath(input: string): string {
   if (!input) return ''
@@ -100,6 +103,7 @@ function classifyTurnFailure(error: unknown): 'filtered' | 'error' {
 // A task spans many API responses. Incremental scans must preserve response boundaries.
 export interface RolloutCursor extends RolloutMeter {
   counting: {
+    shell?: ShellHints
     pending: Map<string, number>
     userSources: Set<'task' | 'item' | 'event'>
     lastTaskId?: string
@@ -112,6 +116,9 @@ export interface RolloutCursor extends RolloutMeter {
     launchTask?: string
     // Only derived facts from matching calls made after the current grant.
     work?: { pending: Record<string, 'edit' | 'check' | 'read'>; paired: number; changed: boolean; verified?: boolean }
+    // Unlike lastEventAt, this excludes reconnects, repeated usage and metadata.
+    progressAt?: number
+    inputAt?: number
     taskAt?: number
     completedAt?: number
     launchId?: string
@@ -167,7 +174,7 @@ function firstText(content: unknown): string {
 }
 
 function brakeInput(text: string) {
-  return /^【Codex Relay Guard (?:自动|手动|终极)刹车｜[^\r\n]+】/.test(text) ||
+  return /^【Codex Relay Guard (?:(?:自动|手动|终极)刹车|Automatic stop|Manual stop|Final stop)｜[^\r\n]+】/.test(text) ||
     /^(?:接近本窗口交接预算|用户要求暂停接力)。请立即收尾，完成当前验证/.test(text)
 }
 
@@ -206,7 +213,7 @@ function workKind(payload: Record<string, unknown>): 'edit' | 'check' | 'read' {
 // An unfamiliar result cannot attest a successful check.
 function successfulResult(output: unknown) {
   const text = typeof output === 'string' ? output.slice(0, 16384) : ''
-  if (!text || /(?:exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|\b[1-9]\d* (?:failed|errors?)\b|"isError"\s*:\s*true|^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]|"ok"\s*:\s*false)/im.test(text)) return false
+  if (unfinishedCommand(text) || !text || /(?:exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|\b[1-9]\d* (?:failed|errors?)\b|"isError"\s*:\s*true|^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]|"ok"\s*:\s*false)/im.test(text)) return false
   if (/exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*0\b/i.test(text)) return true
   if (typeof output !== 'string' || output.length > text.length) return false
   const summary = /(?:Checks:\s*)?(\d+)\/(\d+) passed\b/i.exec(text)
@@ -254,8 +261,14 @@ function startResponse(meter: RolloutCursor, timestamp: number): void {
   c.replyAt = c.returnedAt = undefined
 }
 
+function markProgress(meter: RolloutCursor, at: number) {
+  if (Number.isFinite(at) && at > (meter.counting.progressAt ?? 0)) meter.counting.progressAt = at
+}
+
 function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event', timestamp: number, content?: unknown): void {
   const c = meter.counting
+  markProgress(meter, timestamp)
+  if (source !== 'task' && Number.isFinite(timestamp) && timestamp > 0) c.inputAt = timestamp
   // A submission can appear in three streams. Pair only adjacent representations,
   // so a missing stream in a later turn cannot hide a real follow-up.
   if (c.userSources.has(source)) c.userSources.clear()
@@ -272,16 +285,16 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
       // Only a standalone Guard header in the first real submission can
       // identify a launch. Never search assistant text, tool output or quotes.
       if (!c.firstInputSeen && meter.userTurns === 1) {
-        c.launchId = /^【Codex Relay Guard 启动标记｜([\da-f-]{36})】\r?\n【[^\r\n]+(?:自动接力窗口|接力规范任务)｜Codex Relay Guard】\r?\n/.exec(text)?.[1]
+        c.launchId = /^【Codex Relay Guard (?:启动标记|Launch ID)｜([\da-f-]{36})】\r?\n【[^\r\n]+(?:自动接力窗口|接力规范任务|Relay window|Guarded task)｜Codex Relay Guard】\r?\n/.exec(text)?.[1]
         // This header can only restrict writing. It never grants delivery authority.
         if (c.launchId) {
           c.launchTurn = meter.userTurns
           c.launchTask = c.lastTaskId
           c.work = { pending: {}, paired: 0, changed: false }
         }
-        if (c.launchId && text.split(/\r?\n/, 3)[2] === AUDIT_HEADER) c.readOnlyAudit = true
+        if (c.launchId && [AUDIT_HEADER, AUDIT_EN].includes(text.split(/\r?\n/, 3)[2])) c.readOnlyAudit = true
       }
-      const grant = /^【Codex Relay Guard 本次授权｜([\da-f-]{36})】\r?\n/.exec(text)?.[1]
+      const grant = /^【Codex Relay Guard (?:本次授权|Authorization)｜([\da-f-]{36})】\r?\n/.exec(text)?.[1]
       if (grant) {
         if (!c.grantMarker) {
           c.grantMarker = grant
@@ -291,7 +304,7 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
           c.work = { pending: {}, paired: 0, changed: false }
         } else if (c.grantMarker !== grant || c.grantTurn !== meter.userTurns) c.unauthorizedInput = true
       } else if ((c.launchId || c.grantMarker) && c.firstInputSeen && !brakeInput(text.trimStart()) &&
-          !(c.launchTurn === meter.userTurns && text.startsWith('【Codex Relay Guard 启动标记｜' + c.launchId + '】')))
+          !(c.launchTurn === meter.userTurns && ['启动标记', 'Launch ID'].some(label => text.startsWith('【Codex Relay Guard ' + label + '｜' + c.launchId + '】'))))
         c.unauthorizedInput = true
       if (brakeInput(text.trimStart())) {
         if (!c.brakeCounted) meter.brakeTurns++
@@ -358,6 +371,7 @@ function observeRecord(meter: RolloutCursor, payload: Record<string, unknown>, t
   const tokens = payload.usage as TokenUsage | undefined
   if (!positiveCount(tokens?.output_tokens) || (id && id === c.recordId)) return
   if (positiveCount(total) && total <= Math.max(c.recordTotal ?? 0, c.cumulative ?? 0)) return
+  markProgress(meter, timestamp)
   c.recordTotal = positiveCount(total) ? total : undefined
   c.recordId = id
   c.awaitingSnapshot = true
@@ -382,6 +396,7 @@ function observeUsage(meter: RolloutCursor, info: unknown, timestamp: number): v
     if (total === c.cumulative) return
     c.cumulative = total
   }
+  markProgress(meter, timestamp)
   c.userSources.clear()
   meter.rounds = c.usageSeen ? meter.rounds + 1 : 1
   c.usageSeen = true
@@ -447,6 +462,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       const kind = String(itemType).replace(/_output$/, '')
       const key = kind + ':' + (typeof payload.call_id === 'string' ? payload.call_id : '')
       const pending = c.pending.get(key) ?? 0
+      c.shell = observeShell(c.shell, payload, key, call, pending)
       recordWork(c, payload, key, call, pending)
       if (call) {
         meter.toolCalls++
@@ -459,6 +475,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
         else c.pending.set(key, pending - 1)
       }
     }
+    if (assistant || tool || result || itemType === 'reasoning') markProgress(meter, ts)
     if (assistant || tool || itemType === 'reasoning') meter.ended = false
     if (assistant || tool) {
       c.userSources.clear()
@@ -500,6 +517,9 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
     if (msgType === 'task_started' || msgType === 'task_complete' || msgType === 'turn_aborted') {
       meter.runtime = observeRuntime(meter.runtime, msgType, payload, ts)
     }
+    if (msgType === 'agent_message' || msgType === 'agent_reasoning' ||
+        msgType === 'exec_command_begin' || msgType === 'exec_command_end' ||
+        msgType === 'patch_apply_end' || msgType === 'mcp_tool_call_end') markProgress(meter, ts)
     if (msgType === 'token_count') {
       observeUsage(meter, payload.info, ts)
     }
@@ -509,6 +529,7 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
     if (msgType === 'task_started') {
       const id = typeof payload.turn_id === 'string' ? payload.turn_id : undefined
       if (!id || id !== meter.counting.lastTaskId) {
+        meter.counting.shell = undefined
         meter.counting.followupTo = undefined
         meter.counting.followupAt = undefined
         observeUserTurn(meter, 'task', ts)
@@ -615,7 +636,10 @@ export function evaluateHandoffText(text: string): HandoffEvaluation {
   const markers = lines.map((line) => /^<!-- codex-relay-guard: ([\da-f-]+) -->$/.exec(line.trim()))
     .filter((match) => match !== null)
   const sectionsFound: string[] = []
-  for (const heading of REQUIRED_SECTIONS) {
+  const headers = lines.map(x => x.trim()).filter(x => /^##\s/.test(x))
+  const required = SECTION_SETS.find(set => headers.length === set.length &&
+    set.every((heading, i) => headers[i] === '## ' + heading))
+  for (const heading of required ?? []) {
     const at = lines.findIndex((line) => line.trim() === `## ${heading}`)
     if (at < 0) continue
     const body = lines.slice(at + 1).find((line) => line.trim() && !line.trim().startsWith('<!--'))
@@ -633,6 +657,8 @@ export function evaluateHandoffText(text: string): HandoffEvaluation {
   }
 }
 
+export const CLOSE_TOOLS = '先取得每次已发工具调用的对应回执，不强行中断。已返回后台运行标识的命令无需等到退出，禁止反复轮询或重跑。短命令至多再做一次短时确认。未见最终结果要注明验证待核实、后续核对方法和并发风险，不得报通过或写 DONE。可能继续修改工作区且无法安全接续时标为 BLOCKED。'
+
 export function buildBrakePrompt(
   rounds: number,
   contextTokens: number,
@@ -640,9 +666,11 @@ export function buildBrakePrompt(
   reason: 'auto' | 'manual' | 'final',
   marker?: string,
   rule: ModelRule = 'unknown',
-  readOnlyAudit = false
+  readOnlyAudit = false,
+  language: GuardSettings['language'] = 'zh-CN'
 ): string {
   const contextK = Math.round(contextTokens / 1000)
+  if (language === 'en') return englishBrake(rounds, contextK, project, reason, marker, rule, readOnlyAudit)
   const header =
     reason === 'final'
       ? `【Codex Relay Guard 终极刹车｜${project}】续发后已达最后防线（${rounds} 轮 / ${contextK}K）。`
@@ -651,7 +679,7 @@ export function buildBrakePrompt(
       : `【Codex Relay Guard 自动刹车｜${project}】当前窗口已达到安全阈值（${rounds} 轮 / ${contextK}K 上下文）。`
   const stop = [
     header,
-    '先等待已发出的工具全部返回，不要打断执行。本提醒只用于安全收尾，不代表用户追加需求。',
+    CLOSE_TOOLS + '本提醒只用于安全收尾，不代表用户追加需求。',
     '立即停止开发、新增测试或重复编译。' + (rule === 'general' ? '' : '请勿执行 /compact 或切换模型。')
   ]
   if (readOnlyAudit) return [...stop,
@@ -683,15 +711,16 @@ function launchGuidance(settings: GuardSettings, target: LaunchTarget, audit: bo
 }
 
 function closeGuidance(project: string, settings: GuardSettings, audit = false): string {
-  const threshold = `刹车优先。收到刹车指令或接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文时，停止新工作，等工具返回，`
+  const threshold = `刹车优先。收到刹车指令或接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文时，停止新工作。${CLOSE_TOOLS}`
   return threshold + (audit ? '仅在对话中汇报后结束，不写交接文件，不自行开窗。' :
     `更新根目录 HANDOFF.md 后简短汇报并结束。首行写 # ${project} 1/1 CONTINUE、DONE 或 BLOCKED，包含「当前进度 / 已改文件 / 验证结果 / 下一步清单」四节，记录已确认决定和待确认事项。`)
 }
 
 export function buildRelayLaunchPrompt(project: string, settings: GuardSettings, target = taskTarget(settings)): string {
+  if (settings.language === 'en') return englishLaunch(project, settings, target)
   return [
     `【${project} 自动接力窗口｜Codex Relay Guard】`,
-    '先读取根目录 HANDOFF.md 和当前工作区未提交改动，核对状态，接续「下一步清单」。',
+    '先读取根目录 HANDOFF.md 和当前工作区未提交改动。先核对遗留后台任务的实际结果，避免重复启动和并发写入，再接续「下一步清单」。',
     ...launchGuidance(settings, target, false),
     closeGuidance(project, settings)
   ].join('\n')
@@ -700,6 +729,7 @@ export function buildRelayLaunchPrompt(project: string, settings: GuardSettings,
 export function buildQuickTaskPrompt(
   project: string, taskPrompt: string, settings: GuardSettings, target = taskTarget(settings), preset: TaskPreset = 'feature'
 ): string {
+  if (settings.language === 'en') return englishLaunch(project, settings, target, { goal: taskPrompt, preset })
   const audit = preset === 'audit'
   return [
     `【${project} 接力规范任务｜Codex Relay Guard】`,

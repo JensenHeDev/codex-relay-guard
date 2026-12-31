@@ -1,8 +1,8 @@
 // Native components panel tests using orca/testing mount + mockHost.
-import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
 import { Box } from 'orca'
 import * as panelModule from './panel'
-import { chainCard, manyWindows } from './panel.check'
+import { chainCard, manyWindows, sixWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -31,6 +31,34 @@ function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
     ...overrides
   }
 }
+
+test('language changes preserve drafts, effort locks and the selected workspace', async () => {
+  const draft = '保留原文 {1} and exact IDs'
+  let snap = makeSnapshot()
+  const calls: string[] = []
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.setSetting': ({ key, value }) => {
+      assert.equal(key, 'language')
+      calls.push(String(value))
+      snap = { ...snap, settings: { ...snap.settings, language: value === 'en' ? 'en' : 'zh-CN' }, updatedAt: snap.updatedAt + 1 }
+      return snap
+    }
+  } }) })
+  await view.press({ text: '新建接力任务' })
+  await view.type({ label: '任务目标' }, draft, { replace: true })
+  await view.select({ label: '语言 / Language' }, 'en')
+  assert.equal(view.find({ label: 'Task goal' })!.props.value, draft)
+  assert.equal(view.find({ label: 'Reasoning effort' })!.props.value, 'xhigh')
+  assert.equal(view.find({ label: 'Workspace' })!.props.value, 'ws-1')
+  await view.select({ label: 'Task preset' }, 'audit')
+  assert.ok(String(view.find({ label: 'Task goal' })!.props.value).startsWith('Audit'))
+  await view.select({ label: 'Language' }, 'zh-CN')
+  await view.select({ label: '任务预设' }, 'feature')
+  assert.equal(view.find({ label: '任务目标' })!.props.value, draft)
+  assert.deepEqual(calls, ['en', 'zh-CN'])
+  assert.deepEqual(view.errors, [])
+})
 
 test('renders empty state and launches a new relay-norm Codex task', async () => {
   let launchedPrompt = ''
@@ -401,7 +429,7 @@ test('window review groups finished and active risks, expands, locates and clear
   } })
   view = await mount(panelModule, { host })
   assert.ok(view.find({ text: '待核对窗口 · 4' }))
-  assert.ok(view.find({ text: '已结束 1 · 每 5 秒' }))
+  assert.ok(view.find({ text: '其中已结束 1 · 每 5 秒' }))
   assert.ok(view.find({ text: '运行中 · 估算 · 用户角色证据不足 · 助手差 5 轮' }))
   assert.ok(view.find({ text: '已结束 · 缺 1 个工具返回 · 用户角色证据不足 · 助手差 1 轮' }))
   assert.ok(view.find({ text: '运行中 · 终极刹车已发 · 含刹车，需核对用户轮' }))
@@ -519,7 +547,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
         {
           ...activeSnap.active[0],
           health: 'stalled',
-          healthReason: '已持续 6 分钟无新会话事件'
+          healthReason: '已持续 6 分钟无新进展，请核对原窗口'
         }
       ],
       summary: { activeCount: 1, warningCount: 1, alertCount: 0, maxUsagePct: 76 }
@@ -625,6 +653,89 @@ test('local overview and native manual brake use the exact displayed thread and 
   assert.deepEqual(view.warnings, [])
 })
 
+test('window totals count ended action cards and ignored live rows consistently with filters', async () => {
+  const snap = manyWindows(6)
+  Object.assign(snap.active[0], { agentState: 'done', health: 'interrupted' })
+  const ended = snap.active.pop()!
+  snap.finished = [{ ...ended, agentState: 'done', roundStatus: 'below_minimum' }]
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  assert.ok(view.find({ text: '活跃 4 · 已结束 2' }))
+  assert.ok(view.find({ text: /其中忽略 1/ }))
+  for (const [filter, count] of [['active', 4], ['finished', 2]] as const) {
+    await view.select({ label: '窗口筛选' }, filter)
+    assert.equal(view.findAll({ label: /^展开窗口 / }).length, count)
+    assert.ok(view.find({ text: '本页 ' + count + ' · 匹配 ' + count + ' / 6' }))
+    assert.ok(view.find({ text: '活跃 4 · 已结束 2' }))
+  }
+  await view.type({ label: '搜索窗口' }, 'missing')
+  assert.ok(view.find({ text: '本页 0 · 匹配 0 / 6' }))
+  assert.ok(view.find({ text: /未显示.*高风险/ }))
+})
+
+test('stalled windows never say running in review, detail or compact view', async () => {
+  const snap = sixWindows()
+  const item = { ...snap.active[0], health: 'stalled' as const, healthReason: '已持续 6 分钟无新进展，请核对原窗口' }
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => makeSnapshot({ active: [item] }) } }) })
+  assert.ok(!JSON.stringify(view.tree()).includes('运行中'))
+  await view.post('guard.updated', { ...snap, active: snap.active.map(s => ({ ...s, health: item.health,
+    healthReason: item.healthReason })) })
+  assert.equal(view.findAll({ text: item.healthReason }).length, 6)
+  await view.press({ label: view.findAll({ label: /^展开窗口 / })[0].label! })
+  assert.ok(!JSON.stringify(view.tree()).includes('运行中'))
+})
+
+for (const width of [280, 320, 340, 400]) {
+  for (const language of ['zh-CN', 'en'] as const) for (const theme of ['light', 'dark'] as const) {
+    test('six starting windows and mixed risks · ' + [width, language, theme].join(' / '), async () => {
+      const snap = sixWindows(false, language)
+      view = await mount({
+        setup: panelModule.setup,
+        default: () => <Box width={width} minWidth={0}>{panelModule.default()}</Box>
+      }, { theme, host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+      const en = language === 'en'
+      const filter = en ? 'Filter windows' : '窗口筛选'
+      const expand = en ? /^Expand window / : /^展开窗口 /
+      const controls = nestedBoxes(view.tree()).find(b => (b.children?.[0] as TreeSnapshot)?.props?.label === filter)
+      assert.equal(controls?.props?.direction, 'column')
+      assert.equal(controls?.props?.width, '100%')
+      assert.equal(controls?.props?.align, 'stretch')
+      assert.equal(view.findAll({ label: expand }).length, 6)
+      assert.equal(view.findAll({ type: 'Progress' }).length, 12)
+      assert.equal(view.findAll({ type: 'Progress' }).filter(p => p.props.value === 100).length, 0)
+      assert.ok(view.findAll({ type: 'Separator' }).length >= 6)
+      const shortage = en ? /more assistant rounds|Insufficient user roles/ : /助手差|用户角色证据不足/
+      assert.ok(!shortage.test(JSON.stringify(view.tree())))
+      assert.ok(view.findAll({ text: en ? 'Running' : '运行中' }).every(s => s.props.tone === 'neutral'))
+      await view.select({ label: filter }, 'attention')
+      assert.ok(view.find({ text: en ? 'No matching windows' : '没有匹配的窗口' }))
+      await view.select({ label: filter }, 'all')
+      await view.press({ label: view.findAll({ label: expand })[0].label! })
+      assert.ok(shortage.test(JSON.stringify(view.tree())))
+      await view.press({ label: en ? /^Collapse window / : /^收起窗口 / })
+      await view.post('guard.updated', sixWindows(true, language))
+      assert.ok(view.findAll({ label: expand })[0].label!.endsWith('000005'))
+      assert.ok(view.find({ text: en ? /250K reached/ : /已达 250K/ }))
+      assert.ok(view.find({ text: en ? /Missing tool results/ : /缺 1 个工具返回/ }))
+      assert.ok(view.find({ text: en ? /Waiting for host/ : /等待宿主结束/ }))
+      assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+    })
+  }
+}
+
+for (const count of [1, 4, 5]) test('compact mode starts at five windows · ' + count, async () => {
+  const snap = manyWindows(count)
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, count < 5 ? 0 : count)
+  assert.equal(!!view.find({ label: '搜索窗口' }), count >= 5)
+  assert.equal(view.findAll({ type: 'Progress' }).length, count * 2)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+function nestedBoxes(node: TreeSnapshot | string | null): TreeSnapshot[] {
+  if (!node || typeof node === 'string') return []
+  return [...(node.type === 'Box' ? [node] : []), ...(node.children ?? []).flatMap(nestedBoxes)]
+}
+
 for (const count of [16, 32]) {
   test('compact windows stay distinguishable and risk-first at ' + count, async () => {
     const snap = manyWindows(count)
@@ -639,13 +750,20 @@ for (const count of [16, 32]) {
     } }) })
     const root = view.tree()
     assert.ok(root && typeof root !== 'string' && root.type === 'Box' && root.props?.width === width)
-    assert.ok(view.findAll({ type: 'Grid' }).some(g => g.props.minItemWidth === 'xs'))
+    const controls = nestedBoxes(root).find(g => g.props?.direction === 'column' && g.props.width === '100%' &&
+      (g.children?.[0] as TreeSnapshot)?.type === 'Select')
+    assert.ok(controls)
+    const fields = (controls.children ?? []).filter((b): b is TreeSnapshot => typeof b !== 'string')
+    assert.equal(controls.props?.align, 'stretch')
+    assert.equal(controls.props?.minWidth, 0)
+    assert.deepEqual(fields.map(b => b.type), ['Select', 'Input'])
     const labels = () => view!.findAll({ type: 'IconButton', label: /^展开窗口 / }).map(b => b.label!)
     const initial = labels()
     assert.equal(new Set(initial).size, count)
     assert.ok(initial.slice(0, 2).every(label => /000012|000016/.test(label)))
     assert.equal(view.find({ text: /待核对窗口 ·/ }), null)
-    assert.equal(view.findAll({ type: 'Progress' }).length, 0)
+    const meterCount = 2 * (count - 1) // the pending log has no verified readings
+    assert.equal(view.findAll({ type: 'Progress' }).length, meterCount)
     for (const issue of ['已达 250K，勿续发', '曾偏离 xhigh', '缺 2 个工具返回', '需人工收尾', '疑似停滞'])
       assert.ok(JSON.stringify(view.tree()).includes(issue), issue)
     const reversed = snap.active.slice().reverse().map(s => ({ ...s, contextTokens: s.contextTokens + 5 }))
@@ -655,7 +773,8 @@ for (const count of [16, 32]) {
     assert.ok(view.find({ text: '严格 · gpt-6.3-astra · xhigh' }))
     assert.ok(view.find({ text: '累计 7 分 · 缓存 83%' }))
     await view.press({ label: /^展开窗口 .*CLI · 000006$/ })
-    assert.equal(view.findAll({ type: 'Progress' }).length, 2)
+    assert.equal(view.findAll({ type: 'Progress' }).length, meterCount)
+    assert.equal(view.findAll({ label: /上下文进度$/ }).length, 1)
     assert.ok(view.find({ text: '通用 · local/sample · medium' }))
     assert.equal(view.find({ text: '累计 7 分 · 缓存 83%' }), null)
     await view.press({ label: /^定位 .*CLI · 000006$/ })

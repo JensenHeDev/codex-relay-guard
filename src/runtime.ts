@@ -1,3 +1,5 @@
+import { translator } from './messages'
+import type { Language } from './protocol'
 // Only explicit structured rollout fields are evidence. Never infer a model
 // from prompt text, the workspace, or a provider's name.
 export type ModelRule = 'strict' | 'general' | 'unknown'
@@ -92,29 +94,40 @@ export function runtimeSummary(meter: { runtime?: RuntimeFacts; input: number; c
 
 // Shared copy is deliberately fixed. Even a malformed restored card cannot
 // insert free-form labels, command arguments or paths into a phone alert.
-export function runtimeIssues(r?: RuntimeSummary): string[] {
-  if (!r) return []
-  const issues: string[] = []
-  if (r.switched) issues.push('曾切换模型')
-  if (r.modelMismatch) issues.push('曾偏离启动模型')
-  if (r.effortMismatch) issues.push(r.rule === 'strict' ? '曾偏离 xhigh' : '曾偏离启动档位')
-  else if (r.effortChanged && r.rule === 'general') issues.push('推理档位已变更')
-  return issues
+const issueLabels = {
+  switched: '曾切换模型', model: '曾偏离启动模型', strictEffort: '曾偏离 xhigh',
+  effort: '曾偏离启动档位', changed: '推理档位已变更'
+} as const
+
+export function runtimeNotices(r: RuntimeSummary, language: Language) {
+  const keys: (keyof typeof issueLabels)[] = []
+  if (r.switched) keys.push('switched')
+  if (r.modelMismatch) keys.push('model')
+  if (r.effortMismatch) keys.push(r.rule === 'strict' ? 'strictEffort' : 'effort')
+  else if (r.effortChanged && r.rule === 'general') keys.push('changed')
+  const t = translator(language)
+  return keys.map(key => ({ code: r.rule + '/' + key, legacy: r.rule + '/' + issueLabels[key], label: t(issueLabels[key]) }))
 }
 
-export function runtimeLabel(r: RuntimeSummary) {
-  const rule = r.rule === 'strict' ? '严格' : r.rule === 'general' ? '通用' : '暂按严格保护'
-  return [rule, modelName(r.model) ?? '模型未核实', runtimeEffort(r.effort) ?? '档位未知'].join(' · ')
+export function runtimeIssues(r?: RuntimeSummary, language: Language = 'zh-CN'): string[] {
+  return r ? runtimeNotices(r, language).map(n => n.label) : []
 }
 
-export function runtimeUsage(r: RuntimeSummary) {
+export function runtimeLabel(r: RuntimeSummary, language: Language = 'zh-CN') {
+  const t = translator(language)
+  const rule = r.rule === 'strict' ? t('严格') : r.rule === 'general' ? t('通用') : t('暂按严格保护')
+  return [rule, modelName(r.model) ?? t('模型未核实'), runtimeEffort(r.effort) ?? t('档位未知')].join(' · ')
+}
+
+export function runtimeUsage(r: RuntimeSummary, language: Language = 'zh-CN') {
+  const t = translator(language)
   const seconds = r.elapsedMs != null && Number.isFinite(r.elapsedMs) && r.elapsedMs >= 0
     ? Math.floor(r.elapsedMs / 1000) : null
-  const elapsed = seconds === null ? '—' : seconds < 60 ? seconds + ' 秒' : seconds < 3600
-    ? Math.floor(seconds / 60) + ' 分' : Math.floor(seconds / 3600) + ' 时 ' + Math.floor(seconds % 3600 / 60) + ' 分'
+  const elapsed = seconds === null ? '—' : seconds < 60 ? seconds + t(' 秒') : seconds < 3600
+    ? Math.floor(seconds / 60) + t(' 分') : Math.floor(seconds / 3600) + t(' 时 ') + Math.floor(seconds % 3600 / 60) + t(' 分')
   const cache = r.cachePct != null && Number.isInteger(r.cachePct) && r.cachePct >= 0 && r.cachePct <= 100
     ? r.cachePct + '%' : '—'
-  return '累计 ' + elapsed + ' · 缓存 ' + cache
+  return t('累计 ') + elapsed + t(' · 缓存 ') + cache
 }
 
 // The cursor and the last published snapshot may share the same facts.

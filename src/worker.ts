@@ -1,3 +1,4 @@
+import { translator } from './messages'
 // Orca plugin worker entry for Codex Relay Guard.
 // Runs in Orca's isolated Node worker, monitors local Codex rollouts read-only,
 // and coordinates brake/relay actions strictly via official Orca Host APIs.
@@ -18,10 +19,11 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
   deactivate()
   const engine = new GuardEngine(orca, { desktop })
   activeEngine = engine
+  const messages = () => translator(engine.getSettings().language)
   const poller = new GuardPoller(async () => {
     await engine.refresh()
     return engine.canPollSlowly()
-  }, () => engine.getSettings().pollIntervalSec, () => orca.log('监控扫描失败，将按正常间隔重试'), schedule)
+  }, () => engine.getSettings().pollIntervalSec, () => orca.log(messages()('监控扫描失败，将按正常间隔重试')), schedule)
   activePoller = poller
 
   function wake() {
@@ -65,17 +67,17 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     orca.commands.register('codex-relay-guard.openPanel', async () => {
       poller.wake()
       await desktop.openPanel()
-      return '已打开 Codex 监控面板'
+      return messages()('已打开 Codex 监控面板')
     }),
     orca.commands.register('codex-relay-guard.refresh', async () => {
       const snap = await wake().refresh(true)
-      return `已刷新：${snap.summary.activeCount} 个活跃 Codex 窗口`
+      return messages()('已刷新：{0} 个活跃 Codex 窗口', snap.summary.activeCount)
     }),
     orca.commands.register('codex-relay-guard.toggleGuard', async () => {
       await wake().ensureLoaded()
       const next = !engine.getSettings().enabled
       await engine.setSetting('enabled', next)
-      return next ? '已恢复 Codex 全局自动守护' : '已暂停 Codex 全局自动守护'
+      return next ? messages()('已恢复 Codex 全局自动守护') : messages()('已暂停 Codex 全局自动守护')
     }),
 
     orca.events.on('agent.status.changed', async (payload) => {
