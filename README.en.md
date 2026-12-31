@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="docs/en/QUICKSTART.md"><strong>Quick start · Essentials</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0"><strong>Download v0.12.0</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0"><strong>Download v0.13.0</strong></a> &nbsp;·&nbsp;
   <a href="docs/en/README.md">User guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
@@ -32,6 +32,12 @@ Monitor local Codex Chat and CLI windows from the Orca sidebar. See which task n
 [Install, update and roll back](docs/en/INSTALL.md) · [Sidebar and settings](docs/en/PANEL.md) · [Choose a relay mode](docs/en/RELAY.md) · [Stage verification](docs/en/CHECKS.md) · [Status and recovery](docs/en/STATUS.md) · [Phone reports](docs/en/MOBILE.md)
 
 **New installs monitor only.** Open **Codex** in the status bar and verify your windows before enabling protection and relays.
+
+## Check the destination before sending
+
+Choose **Smart dispatch** and paste a task that names a project or folder. Check the workspace path, then confirm a new window or an eligible original Chat. If the match is ambiguous or missing, select the workspace yourself. Check the original window before retrying an uncertain delivery.
+
+The default stop request comes at **75 responses or 180K context tokens**. At 33 responses and 152K, Guard only shows a warning. Relay chains respect lower custom thresholds. [See unlock and relay conditions](docs/en/RELAY.md)
 
 ## Three relay modes
 
@@ -66,15 +72,15 @@ A version tag tracks newer tags. A branch follows its latest commit and a commit
 
 Use Orca Desktop with plugins enabled. The manifest requires **Orca 1.4.300 or later**. This version was checked on Windows with **1.4.329**. Native Chat verification depends on a local Windows index. Remote and WSL workspaces are outside the supported scope.
 
-1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0). Compare the hash, then extract the archive into an empty folder.
+1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0). Compare the hash, then extract the archive into an empty folder.
 2. From the folder containing `orca-plugin.json`, inspect the version, publisher and [eight permissions](SECURITY.md). Run the install command only if you trust the source.
 3. If Orca returns `approval_required`, review the grants and use the exact command from **that install response**. Confirm that `local.codex-relay-guard` is running. No dependency install is needed for the ZIP.
 
 ```powershell
-Get-FileHash ./codex-relay-guard-0.12.0.zip -Algorithm SHA256
-Get-Content ./codex-relay-guard-0.12.0.zip.sha256
-Expand-Archive ./codex-relay-guard-0.12.0.zip -DestinationPath ./guard-0.12.0
-Set-Location ./guard-0.12.0
+Get-FileHash ./codex-relay-guard-0.13.0.zip -Algorithm SHA256
+Get-Content ./codex-relay-guard-0.13.0.zip.sha256
+Expand-Archive ./codex-relay-guard-0.13.0.zip -DestinationPath ./guard-0.13.0
+Set-Location ./guard-0.13.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -86,7 +92,7 @@ orca plugin install . --json
 - Click the Codex status item. Open **守护设置 / Settings** and choose **English** under **语言 / Language**. The same section contains the four switches, protection rules and report paths. Pause and error notices stay visible when it closes.
 - The two latest relay outcomes appear above the windows. Choose **Show all** for up to 30 records and their handoff links. Select the metrics row to inspect compliance.
 - Expand a window for its model, usage and actions. **Full cards** is available for one to four windows. With five or more, choose **Filter** for the full-width filter and search fields. **Locate** sends no input.
-- The default stop thresholds are **75 responses or 150K context tokens**. Reconnect messages alone no longer hide a possible stall. A stall alert never restarts a task.
+- Finished cards leave the main list after about three minutes. Unresolved alerts stay in **Pending reviews**. Reconnect messages alone no longer hide a possible stall. A stall alert never restarts a task.
 - For one approved plan, authorize an eligible native Chat or start a new staged task. Give each stage an outcome and a check. The default model is `gpt-6.3-astra` with `xhigh` locked for strict models. Read-only audits report in chat.
 - During closing, distinguish a background receipt from an exit result. Pending evidence may take up to about two minutes to reconcile. Check the original window before taking any manual action.
 

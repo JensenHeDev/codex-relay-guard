@@ -1,6 +1,6 @@
 # 工作原理与权限
 
-[说明书目录](README.md) · [English](../en/INTERNALS.md) · [首页](../../README.md) · v0.12.0
+[说明书目录](README.md) · [English](../en/INTERNALS.md) · [首页](../../README.md) · v0.13.0
 
 ## 从日志到操作
 
@@ -27,7 +27,7 @@ Windows 默认配置下，插件先通过本地 `agent list --worktree path:…`
 
 - 普通 `agent send` 会在当前回合后排队。刹车使用 `agent send orca_session_id:… <提醒> --now` 引导当前回合，发送前再次核对线程、运行代次及当前回合时间。回执须为 `accepted`，含匹配的 Chat ID、有效请求 ID 和 `admitted_queued` 引导入队记录。原窗授权已结束的 Chat 时，先重新核对位置和回合，普通提交要求 `admitted_submitted`，只接受新的任务 ID。接收不代表已读。CLI 没有把绑定检查和发送合并为同一原子操作，仍应避免在投递瞬间清空对话。
 - Chat 自动接力额外要求本地日志正常收尾，以及 `agent wait` 对同一请求返回匹配会话的 `done/success`。明确超时可进入限时补核。超过时限、回执丢失、标识冲突或来源不明均留待人工处理。等待回执和读取终端列表后会再次核对原窗口、日志及交接文件状态，原窗口恢复工作时取消启动。接力目标默认请求原生 Chat。
-- 插件只使用现有 8 项权限，调用本地 CLI 时强制指定 `--environment local`。原生 Chat 依赖上述 Windows 本机环境，CLI 终端仍走 Host API。请在更新前核对所有活跃会话。已设置的阈值继续生效，默认仍为 75 轮或 150K。
+- 插件只使用现有 8 项权限，调用本地 CLI 时强制指定 `--environment local`。原生 Chat 依赖上述 Windows 本机环境，CLI 终端仍走 Host API。请在更新前核对所有活跃会话。已设置的阈值继续生效，默认调整为 75 轮或 180K。
 
 ## 启动方式与权限
 

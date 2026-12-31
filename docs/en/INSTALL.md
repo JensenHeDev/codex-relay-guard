@@ -1,6 +1,6 @@
 # Install, upgrade and roll back
 
-[Manual](README.md) · [简体中文](../zh-CN/INSTALL.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/INSTALL.md) · [Home](../../README.en.md) · v0.13.0
 
 The manifest targets Orca 1.4.300 and newer. This guide describes Windows desktop 1.4.329. Native Chat verification needs the local Windows index and a runtime with built-in SQLite. Keep the application and CLI on the same host. A local folder or worktree and readable Codex session logs are required. The plugin does not control WSL or remote workspaces.
 
@@ -27,14 +27,14 @@ A version tag tracks newer tags. A branch follows its latest commit and a commit
 
 ## Local ZIP or source
 
-Download both the ZIP and its checksum from [v0.12.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0). Check the source first. Run this from the download directory. For clean source use only the last two commands. No development dependencies are needed.
+Download both the ZIP and its checksum from [v0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0). Check the source first. Run this from the download directory. For clean source use only the last two commands. No development dependencies are needed.
 
 ```powershell
-$zip = 'codex-relay-guard-0.12.0.zip'
+$zip = 'codex-relay-guard-0.13.0.zip'
 $expected = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
-Expand-Archive $zip -DestinationPath ./guard-0.12.0
-Set-Location ./guard-0.12.0
+Expand-Archive $zip -DestinationPath ./guard-0.13.0
+Set-Location ./guard-0.13.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -43,13 +43,15 @@ Code plugins usually return `approval_required` and exit 3 before installation. 
 
 ## Upgrades and rollback
 
-Let all relays, closing turns and deliveries finish. Turn off mobile reports and check the disabled notices on all three pages. Record explicit settings. Keep the [original v0.11.0 archive](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0) and checksum. Rolling back code does not restore earlier data. Clearing history does not restore settings.
+Version 0.13.0 uses 75 responses and 180K context by default. An explicitly saved 150K setting still applies. To use the new default, set `warningTokensK` to 180 in Orca. A running relay always uses the lower of each configured value and its cap.
+
+Let all relays, closing turns and deliveries finish. Turn off mobile reports and check the disabled notices on all three pages. Record explicit settings. Keep the [original v0.12.0 archive](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0) and checksum. Rolling back code does not restore earlier data. Clearing history does not restore settings.
 
 - Local installs use the same steps for upgrades or rollback. Replace every version in the ZIP example, use an empty directory and install over the same local key.
 - GitHub users can reinstall the tag below. For catalog installs prefer an earlier catalog version when available. Otherwise confirm the exact key and repository before using the Git tag. This can change the update source. If the keys differ, disable the old copy first. Data stays with its key.
 
 ```powershell
-orca plugin install JensenHeDev/codex-relay-guard@v0.11.0 --json
+orca plugin install JensenHeDev/codex-relay-guard@v0.12.0 --json
 ```
 
 Run `orca plugin list --json`. Verify version, source, one running worker and no development override. Review settings, windows and history before restoring reports. On `approval_stale`, review the new response. If installation fails, check the list before trying again.

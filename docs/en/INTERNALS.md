@@ -1,6 +1,6 @@
 # How it works and permissions
 
-[Manual](README.md) · [简体中文](../zh-CN/INTERNALS.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/INTERNALS.md) · [Home](../../README.en.md) · v0.13.0
 
 ## From logs to actions
 

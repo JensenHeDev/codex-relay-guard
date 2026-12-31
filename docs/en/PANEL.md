@@ -1,6 +1,6 @@
 # Sidebar and settings
 
-[Manual](README.md) · [简体中文](../zh-CN/PANEL.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/PANEL.md) · [Home](../../README.en.md) · v0.13.0
 
 Open the sidebar from **Codex** in the status bar or the command palette. Palette commands can also refresh the monitor or toggle protection.
 
@@ -16,7 +16,7 @@ The first setting in Orca is **界面与指令语言 / Language**. These are the
 | `enabled` | off | Enables automatic stop requests and relays |
 | `autoRelay` | off | Allows verified successor launches |
 | `warningRounds` | 75 | Response threshold, 10–95 |
-| `warningTokensK` | 150 | Peak context threshold, 40–240 thousand tokens |
+| `warningTokensK` | 180 | Peak context threshold, 40–240 thousand tokens |
 | `stallMinutes` | 5 | Flag no progress after 2–60 minutes |
 | `maxRelaysPerChain` | 24 | 1–48 successor launches, excluding the initial window |
 | `pollIntervalSec` | 5 | Active scan cadence, 3–60 seconds |
@@ -47,7 +47,7 @@ Smart dispatch and New task default to Run directly for new sessions. Review pla
 
 Windows start in a compact, risk-first list. Expand one row for details. With one to four windows, **Full cards** restores the review strip and detailed cards. **Compact** returns to the list. This preference is remembered. At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
 
-Each compact row shows separate meters for assistant responses and context. A typical new task keeps initial target shortfalls inside the details. At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 150K threshold, 149,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
+Each compact row shows separate meters for assistant responses and context. A typical new task keeps initial target shortfalls inside the details. At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 180K threshold, 179,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
 
 - **Locate Chat** verifies the workspace and session, then opens only the workspace. Orca 1.4.329 has no Host API to select a specific Chat tab. Another tab may still be active. Select the tab yourself and check the identifier and last task before pasting. **Locate terminal** requests focus for a verified terminal. Neither action sends input. Results show the action, time, project and short identifier on the originating row. Dismiss them manually or wait five seconds for a focused terminal and ten for other outcomes.
 - **Ignore** suspends automatic handling for the selected window. **Dismiss** removes a specific finished notice or follow-up. Neither closes a terminal. A fresh event or resumed task can change the card again.

@@ -1,6 +1,6 @@
 # 安装、升级与回退
 
-[说明书目录](README.md) · [English](../en/INSTALL.md) · [首页](../../README.md) · v0.12.0
+[说明书目录](README.md) · [English](../en/INSTALL.md) · [首页](../../README.md) · v0.13.0
 
 Windows 本机 Orca 桌面版，清单最低 1.4.300，本版核对环境 1.4.329。开启设置中的插件系统，使用同机 CLI、本地工作区和可读 Codex 日志。原生 Chat 核验依赖 Windows 索引与内置 SQLite。远程和 WSL 工作区不受接管。
 
@@ -26,14 +26,14 @@ orca plugin update "<pluginKey>" --json
 按版本标签安装可跟随新标签，指定分支则跟随分支，固定提交不会自动前进。更新后核对版本，确保只有一个守护 Worker 在运行。社区插件商店的收录与同步可能滞后，请核对来源及版本。通过目录源安装的副本跟随该目录提供的版本，避免再次直装。
 ## 本地 ZIP 与源码
 
-从 [v0.12.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0) 同时下载 ZIP 和同名校验文件。确认下载来源可信，再在下载目录中执行。源码安装只对干净目录执行最后两行。无需安装开发依赖。
+从 [v0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0) 同时下载 ZIP 和同名校验文件。确认下载来源可信，再在下载目录中执行。源码安装只对干净目录执行最后两行。无需安装开发依赖。
 
 ```powershell
-$zip = 'codex-relay-guard-0.12.0.zip'
+$zip = 'codex-relay-guard-0.13.0.zip'
 $expected = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
-Expand-Archive $zip -DestinationPath ./guard-0.12.0
-Set-Location ./guard-0.12.0
+Expand-Archive $zip -DestinationPath ./guard-0.13.0
+Set-Location ./guard-0.13.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -49,13 +49,15 @@ orca plugin open local.codex-relay-guard --panel codex-relay-guard --json
 
 ## 升级与回退
 
-先等所有接力、收尾和投递结束，关闭手机摘要并确认三个文件都已替换为关闭提示，记录显式设置。保留 [v0.11.0 原件](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0) 及校验文件。回退代码不会还原旧数据，别把清空历史当成恢复设置。
+0.13.0 默认使用 75 轮和 180K 上下文。若曾显式保存 150K，升级后仍按 150K 执行。要采用新默认值，请在 Orca 设置中将 `warningTokensK` 调为 180。接力链按每项设置与对应上限的较低值执行。
+
+先等所有接力、收尾和投递结束，关闭手机摘要并确认三个文件都已替换为关闭提示，记录显式设置。保留 [v0.12.0 原件](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0) 及校验文件。回退代码不会还原旧数据，别把清空历史当成恢复设置。
 
 - 本地版升级或回退都用相同流程，在空目录重新解压，将示例中的版本全部替换为目标版本，再覆盖同一个本地键。
 - GitHub 版回退使用下方标签。目录源优先使用商店可用的旧版本。没有历史版本选择时，先确认来源和键完全一致，了解切换来源可能改变更新轨道，再使用对应 Git 标签。键不同则先停用原副本，设置不会迁移。
 
 ```powershell
-orca plugin install JensenHeDev/codex-relay-guard@v0.11.0 --json
+orca plugin install JensenHeDev/codex-relay-guard@v0.12.0 --json
 ```
 
 最后运行 `orca plugin list --json` 核对版本、来源、运行状态、无开发覆盖，且仅一份 Worker 启用。打开侧栏核对设置、原窗口和历史后再恢复摘要。若返回 `approval_stale`，用最新响应重新核对授权。安装失败时先看列表，避免重复安装。

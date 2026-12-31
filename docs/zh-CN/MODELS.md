@@ -1,6 +1,6 @@
 # 模型、档位和保护阈值
 
-[说明书目录](README.md) · [English](../en/MODELS.md) · [首页](../../README.md) · v0.12.0
+[说明书目录](README.md) · [English](../en/MODELS.md) · [首页](../../README.md) · v0.13.0
 
 ### Pirten 严格保护与本地计数
 

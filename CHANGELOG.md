@@ -1,5 +1,25 @@
 # Changelog · 版本变更
 
+## [0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0)
+
+### 智能派发、暂停恢复与接力警戒线
+
+- **智能派发**在本机匹配项目和目录。没有唯一目标时手动选择，确认后再次核验工作区和窗口。可新开会话，或续接符合条件的短 Chat。投递结果不明时不自动重试。
+- 新窗默认**直接执行**，可选**先对齐方案**。单任务只授权后继，多阶段计划从原 Chat 开始。授权期间允许原任务继续产生进度，输入、身份或权限变化仍会阻止提交。
+- 已结束卡片约 3 分钟后退出主列表，待核对记录单独保留。卡片分开显示实际提交次数和本地用户记录，并标明计入的项目指令。
+- 可核实的运行中窗口暂停后，可在 2 分钟内二次确认解锁，再于 10 分钟内重新授权。解锁不发送指令，也不恢复旧计划。
+- 默认警戒线和接力链上限统一为 **75 轮或 180K**，按两项设置分别取低值。默认 **60 轮或 144K** 起不再允许解锁。保留严格窗口的 85 轮 / 225K 终极提醒、100 轮上限及所有模型的 250K 投递上限。
+- 沿用原有八项权限。新安装默认关闭自动守护和自动接力，升级保留显式设置。
+
+### Smart dispatch, recovery and relay thresholds
+
+- **Smart dispatch** matches projects and folders locally. Choose the workspace when the match is missing or ambiguous. Guard rechecks the destination after confirmation, then opens a session or follows up in an eligible short Chat. It never retries an uncertain delivery automatically.
+- New tasks default to **Run directly**, with **Review plan first** available. A single task authorizes successors only. A stage plan starts in the original Chat. Ordinary progress can continue during authorization, while changed input, identity or permissions block the grant.
+- Finished cards leave the main list after about three minutes. Pending reviews remain available. Cards distinguish submissions from local user records and identify included project instructions.
+- Eligible paused windows that are still working support a two-minute unlock confirmation and a ten-minute window to grant permission again. Unlocking sends nothing and leaves the old plan paused.
+- Default stop thresholds and relay caps are **75 responses or 180K tokens**. Lower settings apply independently. Unlocking closes at **60 responses or 144K** by default. Protected sessions keep the 85-response / 225K final reminder and 100-response limit. The 250K delivery limit still applies to all models.
+- The eight capabilities are unchanged. Both automatic switches stay off for new installations. Upgrades keep explicit settings.
+
 ## [0.12.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0)
 
 ### Verified relays and the community listing

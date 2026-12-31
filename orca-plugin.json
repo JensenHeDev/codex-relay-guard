@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "icon": "assets/icon.png",
   "description": "非官方社区插件，不隶属于 OpenAI，也未获得 OpenAI 认可。监控本机 Codex，可选开启守护与接力。 / Unofficial community plugin, not affiliated with or endorsed by OpenAI. Monitor Codex with optional protection and relays.",
   "author": {
@@ -19,14 +19,14 @@
     {
       "path": "assets/store/relay-dark.png",
       "theme": "dark",
-      "alt": "Orca 原生侧栏，显示合成任务的接力预算和窗口状态 / Native Orca panels showing relay budgets and window status with sample data.",
-      "caption": "深色 · 异常和阶段记录 / Dark · Alerts and stage history"
+      "alt": "Orca 原生侧栏，显示合成任务的收尾状态和暂停后解锁入口 / Native Orca panels showing stop requests and unlock review with sample data.",
+      "caption": "深色 · 多窗口收尾与暂停解锁 / Dark · Alerts and unlock review"
     },
     {
       "path": "assets/store/relay-light.png",
       "theme": "light",
       "alt": "Orca 原生侧栏，显示合成任务的接力预算和窗口状态 / Native Orca panels showing relay budgets and window status with sample data.",
-      "caption": "浅色 · 多窗口进度和收尾 / Light · Window progress and closing"
+      "caption": "浅色 · 接力进度和收尾 / Light · Relay progress and closing"
     }
   ],
   "license": "MIT",
@@ -128,7 +128,7 @@
         "title": "自动刹车上下文阈值 (K) / Context threshold (K)",
         "description": "峰值上下文 Token 占用达到该值（单位 K）时自动发送硬刹车提醒。 / Request a handoff at this peak context in thousands of tokens.",
         "type": "integer",
-        "default": 150,
+        "default": 180,
         "minimum": 40,
         "maximum": 240
       },

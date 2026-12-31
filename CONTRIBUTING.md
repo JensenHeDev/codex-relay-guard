@@ -62,7 +62,7 @@ From the Git checkout, review and stage release files, including any new source 
 
 ```powershell
 python scripts/package-release.py
-Get-FileHash .orca/releases/codex-relay-guard-0.12.0.zip -Algorithm SHA256
+Get-FileHash .orca/releases/codex-relay-guard-0.13.0.zip -Algorithm SHA256
 ```
 
 Extract into an empty directory and repeat the type, validate, inspect, test and check steps there. Verify the same eight capabilities and all documentation links. For installation, extract the ZIP a second time without adding dependencies or generated types. Review the exact installation response. Keep previous tags, archives and checksums unchanged.

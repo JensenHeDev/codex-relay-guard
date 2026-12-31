@@ -1,6 +1,6 @@
 # Status and recovery
 
-[Manual](README.md) · [简体中文](../zh-CN/STATUS.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/STATUS.md) · [Home](../../README.en.md) · v0.13.0
 
 ## Check the original window first
 

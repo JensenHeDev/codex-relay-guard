@@ -1,6 +1,6 @@
 # Stage verification
 
-[Manual](README.md) · [简体中文](../zh-CN/CHECKS.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/CHECKS.md) · [Home](../../README.en.md) · v0.13.0
 
 **Why would a passing suite pause a stage?** Staged `DONE` needs evidence of this grant, coding work, an actual check and a valid handoff. Guard reads local tool records. It cannot run your tests or decide whether they cover the requirements. Regular `CONTINUE` follows [different rules](RELAY.md).
 

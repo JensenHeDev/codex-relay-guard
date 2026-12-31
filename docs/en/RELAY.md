@@ -1,6 +1,12 @@
 # Choose a relay mode
 
-[Manual](README.md) · [简体中文](../zh-CN/RELAY.md) · [Home](../../README.en.md) · v0.12.0
+[Manual](README.md) · [简体中文](../zh-CN/RELAY.md) · [Home](../../README.en.md) · v0.13.0
+
+## When a stop request fires
+
+With the defaults, 33 responses and 152K context put the context meter at 84%. Guard shows a warning. At **75 responses or 180K**, Auto guard asks an eligible window to finish. Upgrades preserve lower thresholds you explicitly saved.
+
+A protected window that accepts new work after a verified stop can receive one final reminder at **85 responses or 225K**. Guard withholds further stop prompts at 100 responses for protected windows or 250K for any model. [See protection rules](MODELS.md)
 
 ## Three relay modes
 
@@ -17,7 +23,7 @@ For example, enter “Fix truncated Unicode export filenames and preserve the AP
 - **Availability** requires a unique deliverable working task, verified model and effort, no competing work or grant for that directory, and headroom under the warning and hard limits. Read-only audits and settled or uncertain windows are excluded. Recheck the task if the form closes.
 - **Scope** stays on the same workspace, directory, branch, model and effort. The source is bound to its thread, log identity, task, input counts and Chat or terminal instance. Each child needs the local launch receipt, first input marker, thread and file. Its prompt requires a review of the handoff, local changes and background results, and a pause for new risks, destructive actions or approvals. Guard cannot assess the risk of every command.
 - **Continuation** requires a manual or automatic Guard stop, host completion, matching task completion, paired tools and a fresh handoff. Use `# project-name 1/1 CONTINUE`, the unique marker, all four sections and an actionable next step. Repeated progress and next steps, extra input, conflicting evidence or exhausted limits halt the chain. A natural finish, `DONE` or `BLOCKED` opens no window. This mode has no stages. A reported `DONE` is a statement from the source.
-- **Lifetime** is at most 12 hours. Existing relays count against the lower of the original and current limits. Each stop threshold is capped independently at 65 responses and 150K. Select **Stop chain**, ignore the window or disable either switch. In-flight tools and submitted requests may finish. Only a verified grant can resume after a restart. Uncertain deliveries pause without retry.
+- **Lifetime** is at most 12 hours. Existing relays count against the lower of the original and current limits. Each stop threshold is capped independently at 75 responses and 180K. Select **Stop chain**, ignore the window or disable either switch. In-flight tools and submitted requests may finish. Only a verified grant can resume after a restart. Uncertain deliveries pause without retry.
 
 ## Grant permission again after a pause
 
@@ -29,7 +35,7 @@ New input or a request for human intervention can pause a grant. Resolve outstan
 
 Review and unlock state live only in worker memory. New input, identity changes, expiry or a worker restart invalidate them. An explicit stop, a Guard brake, a read-only audit, a finished task, an invalid log, uncertain delivery, other active work in the directory or an exhausted budget prevents unlocking. **Mark reviewed** only dismisses a notice.
 
-**Unlock limits** are 80% of each stage warning threshold. Guard caps the configured thresholds at 65 responses and 150K context tokens before applying the percentage. By default, reaching **52 responses or 120K** blocks unlocking. Pending usage counts too. Finish the current work and check the handoff.
+**Unlock limits** are 80% of each stage warning threshold. Guard caps the configured thresholds at 75 responses and 180K context tokens before applying the percentage. By default, reaching **60 responses or 144K** blocks unlocking. Pending usage counts too. Finish the current work and check the handoff.
 
 ## Authorized stages
 
@@ -40,7 +46,7 @@ Implement the configuration parser and run valid and invalid input tests.
 Connect the parser to the command line and verify exit codes with integration tests.
 ```
 
-The first window takes the first stage. The stop threshold is the lower of the configured limits and 65 responses or 150K tokens, applied independently. The chain lasts up to 12 hours, with at most five windows per stage. The initial window is free of the relay count. The default is 24 relays and the maximum is 48. Keep the desktop awake and the workspace available for overnight work.
+The first window takes the first stage. The stop threshold is the lower of the configured limits and 75 responses or 180K tokens, applied independently. The chain lasts up to 12 hours, with at most five windows per stage. The initial window is free of the relay count. The default is 24 relays and the maximum is 48. Keep the desktop awake and the workspace available for overnight work.
 
 A stage may finish naturally or after a stop request. The worker checks the local task, source file, authorization, model, work evidence and current workspace. It rejects duplicate stages, conflicting work, unexpected input, ambiguous delivery and stale handoffs. Stopping the chain, ignoring the window or disabling protection or relay ends the authorization. In-flight tools may finish normally. Re-enabling a switch does not revive the old plan.
 

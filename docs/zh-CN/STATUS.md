@@ -1,6 +1,6 @@
 # 状态与处理办法
 
-[说明书目录](README.md) · [English](../en/STATUS.md) · [首页](../../README.md) · v0.12.0
+[说明书目录](README.md) · [English](../en/STATUS.md) · [首页](../../README.md) · v0.13.0
 
 ## 先核对原窗口
 

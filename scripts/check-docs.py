@@ -12,7 +12,9 @@ assert len(settings)==12 and len(manifest['capabilities'])==8
 assert {s['key']:s['default'] for s in settings if s['key'] in ('enabled','autoRelay')} == {'enabled':False,'autoRelay':False}
 assert 'not affiliated with or endorsed by OpenAI' in manifest['description']
 assert settings[0]['key']=='language' and settings[0]['default']=='zh-CN'
-assert json.loads((root/'package.json').read_text('utf-8'))['version']==manifest['version']=='0.12.0'
+assert json.loads((root/'package.json').read_text('utf-8'))['version']==manifest['version']=='0.13.0'
+defaults = {s['key']: s['default'] for s in settings}
+assert (defaults['warningRounds'], defaults['warningTokensK']) == (75, 180)
 md=MarkdownIt('commonmark',{'html':True}).enable('table')
 links=[]
 chapters = set("README QUICKSTART INSTALL PANEL RELAY CHECKS STATUS MODELS MOBILE INTERNALS".split())
@@ -31,10 +33,14 @@ for lang in ("en", "zh-CN"):
     assert "SECURITY.md" in index and "CONTRIBUTING.md" in index
     panel = (directory / "PANEL.md").read_text("utf-8")
     assert all("`"+s["key"]+"`" in panel for s in settings)
+    for key in ('warningRounds', 'warningTokensK'):
+        assert f"| `{key}` | {defaults[key]} |" in panel, (lang, key)
+    relay = (directory / "RELAY.md").read_text("utf-8")
+    assert all(term in relay for term in ("75", "180K", "60", "144K", "85", "225K", "100", "250K")), lang
     for c in chapters:
         body = (directory / (c+".md")).read_text("utf-8")
         other = "zh-CN" if lang == "en" else "en"
-        assert "](../"+other+"/"+c+".md)" in body and "v0.12.0" in body, (lang, c)
+        assert "](../"+other+"/"+c+".md)" in body and "v0.13.0" in body, (lang, c)
         assert c == "README" or "](README.md)" in body, (lang, c)
         assert body.count("```") % 2 == 0, (lang, c)
 assert {s["theme"] for s in manifest["screenshots"]} == {"dark", "light"}
@@ -67,7 +73,7 @@ for doc in list(root.glob('*.md'))+list((root/'docs').glob('*/*.md')):
     if doc.name=='QUICKSTART.md':
         other='en' if doc.parent.name=='zh-CN' else 'zh-CN'
         assert f'](../{other}/QUICKSTART.md)' in content and '](README.md)' in content,doc
-        assert all(term in content for term in ('HANDOFF.md','75','65','150K','Chat')),doc
+        assert all(term in content for term in ('HANDOFF.md','75','180K','Chat')),doc
     if doc.name=='SECURITY.md':
         assert all('`'+s['kind']+'`' in content for s in manifest['capabilities'])
     rendered=md.render(content)

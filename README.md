@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="docs/zh-CN/QUICKSTART.md"><strong>核心必读 · 快速上手</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0"><strong>下载 v0.12.0</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0"><strong>下载 v0.13.0</strong></a> &nbsp;·&nbsp;
   <a href="docs/zh-CN/README.md">详细指南</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">版本变更</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">安全与权限</a> &nbsp;·&nbsp;
@@ -32,6 +32,12 @@
 [安装、升级与回退](docs/zh-CN/INSTALL.md) · [看懂侧栏和设置](docs/zh-CN/PANEL.md) · [选择接力方式](docs/zh-CN/RELAY.md) · [阶段验收与命令识别](docs/zh-CN/CHECKS.md) · [状态与处理办法](docs/zh-CN/STATUS.md) · [在手机查看进度](docs/zh-CN/MOBILE.md)
 
 **新装只监控。** 在底部点 **Codex** 展开侧栏，核对窗口后再开启自动守护和接力。
+
+## 先核对派发目标
+
+点 **智能派发**，粘贴包含项目名或目录名的任务。先核对工作区路径，再确认新开窗口或续接符合条件的原 Chat。没有唯一匹配时需要手动选择。投递结果不明时，请先检查原窗。
+
+默认在 **75 轮或 180K 上下文**时请求收尾。33 轮、152K 时只显示接近警戒线。接力链会遵守更低的自定义设置。[查看解锁余量与接力条件](docs/zh-CN/RELAY.md)
 
 ## 三种接力方式
 
@@ -66,15 +72,15 @@ orca plugin update "<pluginKey>" --json
 
 需要启用插件的 Orca 桌面版。清单最低版本为 **1.4.300**，本版在 Windows 上使用 **1.4.329** 验证。原生 Chat 核验依赖 Windows 本机只读索引，远程与 WSL 工作区不在支持范围内。
 
-1. 从 [v0.12.0 发布页](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.12.0) 下载 ZIP 和 SHA-256 文件。比对哈希，确认一致后解压到空目录。
+1. 从 [v0.13.0 发布页](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0) 下载 ZIP 和 SHA-256 文件。比对哈希，确认一致后解压到空目录。
 2. 进入含 `orca-plugin.json` 的目录，核对来源、版本与 [8 项权限](SECURITY.md)，确认可信后安装。发行版无需安装开发依赖。
 3. 如返回 `approval_required`，核对授权内容后使用**本次安装响应**给出的完整命令。确认 `local.codex-relay-guard` 已运行。
 
 ```powershell
-Get-FileHash ./codex-relay-guard-0.12.0.zip -Algorithm SHA256
-Get-Content ./codex-relay-guard-0.12.0.zip.sha256
-Expand-Archive ./codex-relay-guard-0.12.0.zip -DestinationPath ./guard-0.12.0
-Set-Location ./guard-0.12.0
+Get-FileHash ./codex-relay-guard-0.13.0.zip -Algorithm SHA256
+Get-Content ./codex-relay-guard-0.13.0.zip.sha256
+Expand-Archive ./codex-relay-guard-0.13.0.zip -DestinationPath ./guard-0.13.0
+Set-Location ./guard-0.13.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -86,7 +92,7 @@ orca plugin install . --json
 - 点击底部 Codex 状态栏项。展开 **守护设置 / Settings** 可切换语言、调整四个开关，或查看“规则与路径”。暂停状态和异常提醒在收起设置后仍可见。
 - 在窗口列表上方查看最近两条接力结果。点 **全部记录** 查看最多 30 条历史及交接文件，点统计摘要查看合规明细。
 - 窗口按风险排序。展开单项查看模型、进度和操作。1～4 个窗口可切换到完整卡片，5 个及以上点 **筛选** 打开筛选与搜索。定位不发送消息。
-- 默认在 **75 个助手响应或 150K 上下文**时提醒收尾。连接重试不会掩盖无进展超时，疑似停滞只提示核对原窗口。
+- 正常结束的卡片约 3 分钟后收起，未处理的异常保留在 **待核对记录**。连接重试不会掩盖无进展超时，疑似停滞只提示核对原窗口。
 - 已确认阶段和验收目标时，可授权已有 Chat 或新建连续任务。默认模型为 `gpt-6.3-astra`，严格模型固定 `xhigh`。只读审计在对话中汇报。
 - 收尾时区分工具回执和后台进程退出结果。完成证据迟到时，可限时补核约两分钟。请先核对原窗口，避免重复启动。
 
