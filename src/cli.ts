@@ -13,6 +13,16 @@ export interface CliLaunch {
   doneTask?: string
 }
 
+// A shell may retain its incarnation while Codex switches threads.
+export interface CliBinding {
+  source: 'event' | 'manual'
+  thread: string
+  instance: string
+  fileIdentity: string
+  task: string
+  started: number
+}
+
 export function markedPrompt(marker: string, prompt: string) {
   return `【Codex Relay Guard 启动标记｜${marker}】\n${prompt}`
 }
@@ -70,5 +80,23 @@ export function provenCli(rows: Row[], proof: CliLaunch, run: Run): Row | null {
     if (rows.some((r) => r !== row && !r.cursor.counting.closed &&
         r.meter.lastEventAt >= run.stateStartedAt - 15_000)) return null
   } else if (run.state !== 'done' || !row.meter.ended || !c.closed) return null
+  return row
+}
+
+// The caller separately verifies a host event or a user-confirmed thread
+// and the live PTY. A time match alone never grants authority.
+export function boundCli(rows: Row[], thread: string, run: Run, proof?: CliBinding): Row | null {
+  if (!uuid(thread)) return null
+  const matches = rows.filter(r => r.meter.meta?.id === thread || r.meter.meta?.sessionId === thread)
+  if (matches.length !== 1) return null
+  const row = matches[0], meta = row.meter.meta, c = row.cursor.counting
+  if (!completeRollout(row) || meta?.source !== 'cli' || meta.subagent || meta.otherProvider ||
+      meta.id !== thread || (meta.sessionId && meta.sessionId !== thread) ||
+      !row.name.endsWith('-' + thread + '.jsonl') || !c.lastTaskId || !c.taskAt || !nearTurn(row, run) ||
+      row.meter.lastEventAt < c.taskAt || (proof && (proof.thread !== thread ||
+        proof.fileIdentity !== row.identity || proof.task !== c.lastTaskId))) return null
+  if (run.state === 'working') {
+    if (c.closed || row.meter.ended || (proof && proof.started !== run.stateStartedAt)) return null
+  } else if (!proof || run.state !== 'done' || !row.meter.ended || !c.closed) return null
   return row
 }

@@ -188,7 +188,7 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
   await view.post('guard.updated', makeSnapshot({
     finished: [{ ...item, userTurns: 2, rounds: 14, agentState: 'done' }]
   }))
-  assert.ok(view.find({ text: '刚结束 · 请核对轮数' }))
+  assert.ok(view.find({ text: '待跟进 · 轮数未达标 (1)' }))
   assert.ok(view.find({ text: '助手 14 轮' }))
   assert.ok(view.find({ text: '距合格线还差助手 1 轮' }))
   assert.ok(view.find(confirm))
@@ -471,4 +471,76 @@ test('local overview and native manual brake use the exact displayed thread and 
   await view.press({ text: '刹车' })
   assert.equal(pressed, true)
   assert.deepEqual(view.warnings, [])
+})
+
+const unbound: GuardSnapshot['active'][number] = {
+  key: 'term:one', workspaceId: 'ws-1', workspacePath: '/demo', project: 'demo',
+  branch: 'main', terminalId: 'terminal-000001', sessionId: null, title: 'test tab',
+  agentState: 'working', health: 'normal', healthReason: '缺少当前线程绑定，仅监控',
+  userTurns: 2, rounds: 52, toolCalls: 12, roundStatus: 'in_range', contextTokens: 155_000,
+  lastEventAt: NOW, stateStartedAt: NOW, warned: false, warnedAt: null, manualBrake: false,
+  ignored: false, managedByProjectRelay: false, hasHandoff: false, chainCount: 0, compacted: false,
+  binding: 'observed', brakeUnavailable: true, canBind: true
+}
+
+test('monitor-only cards explain disabled controls and escalate 155K and 83 rounds without a green badge', async () => {
+  const settings = { ...DEFAULT_SETTINGS, warningTokensK: 180 }
+  const snap = makeSnapshot({ settings, active: [unbound] })
+  const thread = '11111111-1111-4111-8111-000000000001'
+  let bound = false
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.prepareCli': () => ({ ticket: 'one-use' }),
+    'guard.bindCli': input => {
+      assert.equal(input.ticket, 'one-use')
+      assert.equal(input.thread, thread)
+      bound = true
+      return makeSnapshot({ settings, active: [{ ...unbound, binding: 'manual', sessionId: thread,
+        canBind: false, healthReason: null, brakeUnavailable: false }] })
+    }
+  } })
+  view = await mount(panelModule, { host })
+  assert.ok(view.find({ text: '接近警戒线' }))
+  assert.ok(view.find({ text: '刹车不可用 · 缺少当前线程绑定，仅监控' }))
+  assert.equal(view.find({ text: '正常' }), null)
+  assert.ok(view.find({ text: '刹车' })?.props.disabled)
+  await view.press({ text: '定位并核对会话' })
+  await view.type({ label: '本轮会话 ID' }, '000001')
+  assert.ok(view.find({ text: '确认绑定本轮' })?.props.disabled)
+  await view.type({ label: '本轮会话 ID' }, thread, { replace: true })
+  await view.press({ text: '确认绑定本轮' })
+  assert.ok(bound)
+  assert.ok(view.find({ text: '已人工核验本轮终端' }))
+  await view.post('guard.updated', { ...snap, active: [{ ...unbound, rounds: 83, contextTokens: 188_000 }] })
+  assert.ok(view.find({ text: '已到警戒线' }))
+  assert.ok(JSON.stringify(view.tree()).includes('需人工收尾'))
+  assert.equal(view.find({ text: '正常' }), null)
+  await view.post('guard.updated', { ...snap, active: [{ ...unbound, rounds: 100 }] })
+  assert.equal(view.find({ text: '定位并核对会话' }), null)
+  assert.equal(view.find({ text: '本轮会话 ID' }), null)
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.errors, [])
+})
+
+test('follow-up controls separate original Chat from information-only past interruptions', async () => {
+  const ended = { ...unbound, agentState: 'done' as const, binding: 'host' as const, canBind: false,
+    healthReason: null, terminalId: null, sessionId: 'chat', rolloutId: 'chat', userTurns: 1,
+    roundStatus: 'below_minimum' as const, followUp: true }
+  const info = { ...ended, key: 'old', followUp: false, userTurns: 2, priorAbnormal: true,
+    roundStatus: 'in_range' as const, detached: true }
+  const calls: string[] = []
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => makeSnapshot({ finished: [ended, info] }),
+    'guard.locate': ref => { calls.push(ref.rolloutId!); return { focused: true, message: '已定位' } },
+    'guard.dismissFollowUp': ref => { calls.push(ref.key); return makeSnapshot({ finished: [info] }) }
+  } })
+  view = await mount(panelModule, { host })
+  assert.ok(view.find({ text: '待跟进 · 轮数未达标 (1)' }))
+  assert.ok(view.find({ text: '近期结束 · 状态记录' }))
+  await view.press({ text: '定位 Chat' })
+  await view.press({ text: '清除跟进' })
+  assert.deepEqual(calls, ['chat', ended.key])
+  assert.equal(view.find({ text: '清除跟进' }), null)
+  assert.ok(view.find({ text: '近期结束 · 状态记录' }))
+  assert.deepEqual(view.errors, [])
 })

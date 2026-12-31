@@ -49,6 +49,10 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions): void 
     }),
     orca.panels.handle('guard.brake', async ({ key, sessionId, stateStartedAt }) =>
       engine.manualBrake(key, sessionId, stateStartedAt)),
+    orca.panels.handle('guard.prepareCli', ({ key, stateStartedAt }) => engine.prepareCli(key, stateStartedAt)),
+    orca.panels.handle('guard.bindCli', ({ ticket, thread }) => engine.bindCli(ticket, thread)),
+    orca.panels.handle('guard.locate', (ref) => engine.locate(ref)),
+    orca.panels.handle('guard.dismissFollowUp', (ref) => engine.dismissFollowUp(ref)),
     orca.panels.handle('guard.dismissInterrupted', async ({ key, lastEventAt }) =>
       engine.dismissInterrupted(key, lastEventAt)
     ),

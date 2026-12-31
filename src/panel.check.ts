@@ -279,6 +279,34 @@ const pausedSnapshot: GuardSnapshot = {
 }
 
 export default defineCheck({
+  cli_attention: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        settings: { ...DEFAULT_SETTINGS, warningTokensK: 180 },
+        active: [83, 54].map((rounds, i) => ({
+          ...activeSnapshot.active[3], key: 'term:sample' + i, terminalId: 'terminal-00000' + i, sessionId: null,
+          binding: 'observed', userTurns: 2, roundStatus: 'in_range', rounds, contextTokens: i ? 155_000 : 188_000,
+          brakeUnavailable: true, canBind: true, healthReason: 'CLI 进度估算 · 缺少当前线程绑定，仅监控'
+        })),
+        summary: { activeCount: 2, warningCount: 1, alertCount: 1, maxUsagePct: 100 }
+      })
+    }
+  },
+  follow_ups: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        finished: [
+          { ...activeSnapshot.active[3], agentState: 'done', title: '继续核对回归测试', followUp: true },
+          { ...activeSnapshot.active[3], key: 'sess:chat', terminalId: null, agentState: 'done',
+            title: '完成发布检查', followUp: true, userTurns: 2, rounds: 8 },
+          { ...activeSnapshot.active[3], key: 'sess:record', terminalId: null, agentState: 'done',
+            userTurns: 2, roundStatus: 'in_range', priorAbnormal: true }
+        ]
+      })
+    }
+  },
   window_review: {
     requests: {
       'guard.snapshot': (): GuardSnapshot => ({

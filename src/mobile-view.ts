@@ -1,6 +1,6 @@
 // Static Files previews must also be readable as plain text. Only allowlisted
 // labels, counts and fixed copy cross this boundary, never messages or links.
-import { windowReview, type GuardSettings, type GuardSnapshot, type MonitoredSession, type RelayRecord } from './protocol'
+import { waterline, windowReview, type GuardSettings, type GuardSnapshot, type MonitoredSession, type RelayRecord } from './protocol'
 
 const state = { working: '运行中', done: '已结束', blocked: '待确认', waiting: '等待输入' }
 const health = { normal: '', braked: '已刹车', interrupted: '异常待核对', stalled: '疑似停滞',
@@ -52,10 +52,8 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
   const tag = (s.terminalId ? 'CLI ' : 'Chat ') + id
   const known = s.roundStatus !== 'unknown' && s.binding !== 'unknown'
   const current = known && !review.unknown
-  // Floor both values. 149,999 / 150K must never read as a crossed threshold.
-  const rounds = current ? Math.floor(s.rounds * 100 / cfg.warningRounds) : 0
-  const tokens = current && s.contextTokens ? Math.floor(s.contextTokens * 100 / (cfg.warningTokensK * 1000)) : 0
-  const peak = Math.max(rounds, tokens)
+  const { rounds, tokens, intervention, level } = waterline(s, cfg)
+  const peak = current ? Math.max(rounds, tokens) : 0
   const pressure = !done && peak >= 100 ? '已到警戒线' : !done && peak >= 80 ? '接近警戒线' : ''
   const quality = s.binding === 'previous' ? '上次进度' : s.binding === 'observed' ? '估算' : ''
   const activity = !done && s.health === 'stalled' && s.showActivityTime && s.lastEventAt > 0
@@ -63,6 +61,7 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
   const pct = current ? '轮次 ' + rounds + '% · 峰值 ' + (s.contextTokens ? tokens + '%' : '—') : ''
   const info = new Set([health[s.health], ...review.issues])
   if (s.agentState === 'working' && s.brakeUnavailable && !s.warned && s.health === 'normal') info.add('仅监控')
+  if (intervention && !review.hard) info.add(level >= 2 ? '需人工收尾，请核对原窗口' : '请提前核对原窗口')
   if (s.warned) info.add('已刹车')
   if (s.brakeTurns) info.add('含刹车输入 ' + number(s.brakeTurns))
   if (s.defense === 'unconfirmed') info.add('终极回执不明')
@@ -70,7 +69,7 @@ function row(s: MonitoredSession, cfg: GuardSettings) {
   if (s.defense === 'armed') info.add('刹车后续发')
   if (s.defense === 'alert') info.add('终极保护仅提醒')
   const urgent = review.hard || s.defense === 'unconfirmed'
-  const problem = review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||
+  const problem = (intervention && level >= 2) || review.urgent || s.health === 'interrupted' || s.health === 'stalled' ||
     s.agentState === 'blocked' || s.incomplete || s.priorAbnormal
   const watch = s.health === 'braked' || (!done && (pressure || s.warned || s.defense))
   const priority = urgent ? 0 : problem ? 1 : watch ? 2 : 3

@@ -12,6 +12,7 @@ import {
   Heading,
   Grid,
   IconButton,
+  Input,
   List,
   ListItem,
   plugin,
@@ -36,6 +37,9 @@ import {
   PIRTEN_LIMITS,
   FINAL_LIMITS,
   windowReview,
+  waterline,
+  needsFollowUp,
+  type GuardSettings,
   recentCompliance,
   RECENT_LIMIT,
   type ComplianceReason,
@@ -55,6 +59,7 @@ const actionErrorAtom = atom<string | null>(null)
 const snapshotErrorAtom = atom<string | null>(null)
 const actionNoticeAtom = atom<{ message: string; warning?: boolean } | null>(null)
 const busyKeyAtom = atom<string | null>(null)
+const bindingAtom = atom<{ key: string; started: number; ticket: string; thread: string } | null>(null)
 
 const showNewTaskAtom = atom('showNewTask', false, { persist: 'plugin' })
 const selectedWorkspaceAtom = atom('selectedWorkspace', '')
@@ -70,6 +75,9 @@ const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
 function applySnapshot(snap: GuardSnapshot): void {
   set(snapshotErrorAtom, null)
+  const form = read(bindingAtom)
+  if (form && !snap.active.some(s => s.key === form.key && s.canBind && s.stateStartedAt === form.started))
+    set(bindingAtom, null)
   set(snapshotAtom, snap)
   set(loadingAtom, false)
   const currentWs = read(selectedWorkspaceAtom)
@@ -114,6 +122,35 @@ async function changeOption(key: 'autoRelay' | 'launchSurface' | 'mobileReport',
   } catch (err) {
     set(actionErrorAtom, err instanceof Error ? err.message : String(err))
   }
+}
+
+async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' | 'locate' | 'dismiss') {
+  if (read(busyKeyAtom)) return
+  const { key, stateStartedAt, lastEventAt } = item
+  const ref = { key, stateStartedAt, lastEventAt, rolloutId: item.rolloutId ?? null }
+  set(busyKeyAtom, key)
+  set(actionErrorAtom, null)
+  set(actionNoticeAtom, null)
+  try {
+    if (action === 'prepare') {
+      const { ticket } = await plugin.request('guard.prepareCli', { key, stateStartedAt })
+      set(bindingAtom, { key, started: stateStartedAt, ticket, thread: '' })
+    } else if (action === 'bind') {
+      const form = read(bindingAtom)
+      if (!form || form.key !== key || form.started !== stateStartedAt) return
+      set(bindingAtom, null)
+      const snap = await plugin.request('guard.bindCli', { ticket: form.ticket, thread: form.thread.trim() })
+      applySnapshot(snap)
+      set(actionNoticeAtom, { message: '已核验本轮任务，请查看当前刹车状态' })
+    } else if (action === 'locate') {
+      const result = await plugin.request('guard.locate', ref)
+      set(actionNoticeAtom, { message: result.message, warning: !result.focused })
+    } else {
+      applySnapshot(await plugin.request('guard.dismissFollowUp', ref))
+    }
+  } catch (err) {
+    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally { set(busyKeyAtom, null) }
 }
 
 async function brakeWindow(item: MonitoredSession): Promise<void> {
@@ -272,7 +309,7 @@ function outcomeMeta(outcome: RelayOutcome): { label: string; tone: Tone } {
 }
 
 function metricTone(pct: number): Tone {
-  if (pct >= 95) return 'danger'
+  if (pct >= 100) return 'danger'
   if (pct >= 80) return 'warning'
   return 'neutral'
 }
@@ -412,8 +449,18 @@ function windowTag(item: MonitoredSession) {
   return (item.terminalId ? 'CLI' : 'Chat') + (short ? ' · ' + short : '')
 }
 
-function reviewList(windows: MonitoredSession[], poll: number) {
-  const rows = windows.map((item) => ({ item, ...windowReview(item) }))
+function reviewList(windows: MonitoredSession[], settings: GuardSettings) {
+  const poll = settings.pollIntervalSec
+  const rows = windows.map(item => {
+    const review = windowReview(item)
+    const risk = waterline(item, settings)
+    if (risk.intervention && risk.level < 4 && !item.defense) {
+      review.issues.unshift(risk.level >= 2 ? '需人工收尾' : '接近警戒线，请核对原窗口')
+      review.urgent = risk.level >= 2
+      review.priority = -risk.level
+    }
+    return { item, ...review }
+  })
     .filter((r) => r.issues.length)
     .sort((a, b) => a.priority - b.priority || b.item.lastEventAt - a.item.lastEventAt)
   if (!rows.length) return null
@@ -432,10 +479,10 @@ function reviewList(windows: MonitoredSession[], poll: number) {
               <Text size="sm" weight="medium" truncate>{item.project}{item.branch ? ' / ' + item.branch : ''}</Text>
             </Box>
             <Text size="xs" muted>{windowTag(item)}</Text>
-            {item.terminalId ? (
+            {item.terminalId && !item.detached ? (
               <IconButton icon="terminal" variant="ghost" size="xs"
                 label={`定位待核对窗口 ${item.project} ${windowTag(item)}`} tooltip="定位终端"
-                onPress={() => focusWindow(item.terminalId!)} />
+                onPress={() => item.agentState === 'done' ? windowAction(item, 'locate') : focusWindow(item.terminalId!)} />
             ) : null}
           </Row>
           <Text size="xs" tone={urgent ? 'danger' : 'warning'}>
@@ -456,27 +503,28 @@ function reviewList(windows: MonitoredSession[], poll: number) {
 
 function renderSessionCard(
   item: MonitoredSession,
-  warningRounds: number,
-  warningTokensK: number,
+  settings: GuardSettings,
   busyKey: string | null
 ) {
+  const { warningRounds, warningTokensK } = settings
   const meta = healthMeta(item.health)
   const known = item.roundStatus !== 'unknown'
   const below = item.roundStatus === 'below_minimum'
-  const atLimit = item.rounds >= PIRTEN_LIMITS.maxRounds || item.pendingLimit ||
-    item.contextTokens >= FINAL_LIMITS.hardTokens
+  const atLimit = !!windowReview(item).hard
   const done = item.agentState === 'done'
-  const badge = item.health !== 'normal' ? meta
-    : atLimit ? { tone: 'danger' as const, label: '已达上限' }
-    : done ? { tone: 'neutral' as const, label: '已结束' }
+  const risk = waterline(item, settings)
+  const tone: Tone = risk.level >= 2 ? 'danger' : 'warning'
+  const badge = atLimit ? { tone: 'danger' as const, label: '已达上限' }
+    : item.health !== 'normal' ? meta
+    : done ? { tone: 'neutral' as const, label: below ? '未达标' : '已结束' }
+    : risk.level ? { tone, label: risk.label }
+    : item.brakeUnavailable || !item.sessionId || !settings.enabled ? { tone: 'neutral' as const, label: '仅监控' }
     : below ? { tone: 'neutral' as const, label: '未达线' }
     : meta
-  const roundsPct = Math.min(100, Math.round((item.rounds / Math.max(1, warningRounds)) * 100))
-  const contextK = Math.round(item.contextTokens / 1000)
-  const contextPct = Math.min(
-    100,
-    Math.round((item.contextTokens / Math.max(1000, warningTokensK * 1000)) * 100)
-  )
+  const roundsPct = Math.min(100, risk.rounds)
+  const contextK = Math.floor(item.contextTokens / 1000)
+  const contextPct = Math.min(100, risk.tokens)
+  const form = read(bindingAtom)
   const isBusy = busyKey === item.key
   const canBrake =
     !isBusy &&
@@ -488,12 +536,16 @@ function renderSessionCard(
     !item.managedByProjectRelay &&
     Boolean(item.sessionId && known) && item.health !== 'interrupted'
 
+  const reason = canBrake || done ? '' : isBusy ? '正在核对窗口' : item.brakeReason ||
+    (atLimit ? '已达上限，禁止续发' : item.warned ? '已发送过刹车提醒' :
+      item.healthReason || (item.agentState !== 'working' ? '正在等待输入或确认' : '尚未核实当前线程，仅监控'))
+  const canBind = item.canBind && !done && !atLimit
   return (
     <Box
       key={item.key}
       padding="sm"
       gap="xs"
-      border={atLimit ? 'danger' : meta.border}
+      border={risk.level && item.health === 'normal' || atLimit ? tone : meta.border}
       minWidth={0}
       radius="md"
       background="card"
@@ -513,6 +565,9 @@ function renderSessionCard(
         <Badge tone={badge.tone}>{badge.label}</Badge>
       </Row>
 
+      {done && item.title && item.title !== 'Codex' ? (
+        <Text size="sm" truncate>{item.title.replace(/【Codex Relay Guard 启动标记[^】]*(】|$)/g, '接力任务')}</Text>
+      ) : null}
       {known ? (
         <Stack gap="xs">
           <Stack gap="none">
@@ -556,7 +611,12 @@ function renderSessionCard(
 
       {item.brakeTurns ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
       {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? '已核验接力终端与启动标记' : '已核验 Chat 回执与线程'}</Text> : null}
-      {item.healthReason ? (
+      {item.binding === 'manual' || item.binding === 'event' ? (
+        <Text size="xs" muted>{item.binding === 'manual' ? '已人工核验本轮终端' : '已核验本轮终端事件'}</Text>
+      ) : null}
+      {item.binding === 'observed' ? <Text size="xs" muted>{'估算 · 日志 ' + (item.rolloutId?.slice(-6) || '待核对')}</Text> : null}
+      {item.detached && done ? <Text size="xs" tone="warning">原窗口未列出，请在 Orca 历史中按标题和会话标识查找。</Text> : null}
+      {item.healthReason && item.healthReason !== reason ? (
         <Text
           size="xs"
           tone={item.health === 'interrupted' ? 'danger' : item.health === 'stalled' || item.health === 'braked' ? 'warning' : 'neutral'}
@@ -566,6 +626,32 @@ function renderSessionCard(
         </Text>
       ) : null}
 
+      {risk.intervention && !atLimit ? (
+        <Text size="sm" weight="semibold" tone={tone}>
+          {risk.level >= 2 ? '需人工收尾 · ' : '请提前核对 · '}
+          {settings.enabled ? '无法自动刹车' : '自动守护已暂停'}
+        </Text>
+      ) : null}
+      {reason ? <Text size="xs" tone={risk.level ? tone : 'neutral'}>{'刹车不可用 · ' + reason}</Text> : null}
+      {canBind && form?.key === item.key && form.started === item.stateStartedAt ? (
+        <Box gap="xs" padding="xs" border radius="sm">
+          <Text size="xs">请在刚定位的终端用 /status 查看 Session，2 分钟内贴入完整 ID。仅绑定本轮，达到警戒线时可能立即自动刹车。</Text>
+          <Input label="本轮会话 ID" maxLength={38} value={form.thread} placeholder="完整 UUID，不能只填末六位"
+            onChange={thread => set(bindingAtom, { ...form, thread })} />
+          <Row gap="xs" wrap>
+            <Button size="xs" disabled={isBusy || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(form.thread.trim())}
+              onPress={() => windowAction(item, 'bind')}>确认绑定本轮</Button>
+            <Button size="xs" variant="ghost" onPress={() => set(bindingAtom, null)}>取消</Button>
+          </Row>
+        </Box>
+      ) : canBind ? (
+        <Button size="xs" variant="outline" disabled={isBusy}
+          onPress={() => windowAction(item, 'prepare')}>定位并核对会话</Button>
+      ) : null}
+      {!done && item.terminalId && !item.sessionId && !item.warned && !atLimit && !item.ignored &&
+        !item.managedByProjectRelay && item.agentState === 'working' ? (
+        <Text size="xs" muted>无法绑定时，核对原终端后手动要求“等工具返回，更新 HANDOFF.md 并收尾”。请勿强停或重复发送。</Text>
+      ) : null}
       {/* Let the action group wrap as a unit on narrow sidebars. */}
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center">
@@ -576,7 +662,7 @@ function renderSessionCard(
           {item.showActivityTime ? <RelativeTime at={item.lastEventAt} format="short" muted /> : null}
         </Row>
         <Row gap="xs" align="center">
-          {item.terminalId ? (
+          {item.terminalId && !done && !item.detached ? (
             <IconButton
               icon="terminal"
               label={`定位 ${item.project} 终端`}
@@ -596,7 +682,15 @@ function renderSessionCard(
               onPress={() => openHandoffFile(item.workspaceId)}
             />
           ) : null}
-          {done && item.health === 'interrupted' ? (
+          {done && !item.detached ? (
+            <Button size="xs" variant="outline" disabled={isBusy}
+              tooltip={item.terminalId ? '核对并聚焦原终端' : '在 Orca 工作区内核对并选择唯一的原 Chat 标签'}
+              onPress={() => windowAction(item, 'locate')}>{item.terminalId ? '定位终端' : '定位 Chat'}</Button>
+          ) : null}
+          {item.followUp ? (
+            <Button size="xs" variant="ghost" disabled={isBusy} tooltip="仅移除此条跟进，不关闭会话"
+              onPress={() => windowAction(item, 'dismiss')}>清除跟进</Button>
+          ) : done && item.health === 'interrupted' ? (
             <Button
               size="xs"
               variant="outline"
@@ -612,7 +706,7 @@ function renderSessionCard(
             variant="outline"
             tone={item.warned ? 'neutral' : 'warning'}
             icon="stop"
-            tooltip={item.warned ? '已发送过刹车提醒' : '提前发送硬刹车写入 HANDOFF.md'}
+            tooltip={reason || '提前发送硬刹车写入 HANDOFF.md'}
             disabled={!canBrake}
             onPress={() => brakeWindow(item)}
           >
@@ -707,6 +801,8 @@ export default function Panel() {
   const settings = snapshot?.settings ?? DEFAULT_SETTINGS
   const active = snapshot?.active ?? []
   const finished = snapshot?.finished ?? []
+  const pending = finished.filter(needsFollowUp)
+  const notices = finished.filter(s => !needsFollowUp(s))
   const recent = snapshot?.recent ?? []
   const logs = snapshot?.logs ?? []
   const workspaces = snapshot?.workspaces ?? []
@@ -729,8 +825,12 @@ export default function Panel() {
           : 'accent'
   const guardLabel = !settings.enabled
     ? '已暂停'
-    : active.some((item) => !item.ignored && item.rounds >= PIRTEN_LIMITS.maxRounds)
+    : active.some(item => !item.ignored && windowReview(item).hard)
     ? '已达上限'
+    : active.some(item => {
+      const risk = waterline(item, settings)
+      return risk.level >= 2 && risk.intervention
+    }) ? '需人工收尾'
     : summary.alertCount > 0
       ? `${summary.alertCount} 异常`
       : summary.activeCount > 0
@@ -814,7 +914,7 @@ export default function Panel() {
       </Box>
 
       {overview(snapshot?.metrics)}
-      {reviewList([...active, ...finished], settings.pollIntervalSec)}
+      {reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings)}
 
       {/* Quick launch new relay-aware Codex task */}
       {showNewTask ? (
@@ -919,16 +1019,24 @@ export default function Panel() {
       ) : (
         <Stack gap="xs">
           {active.map((item) =>
-            renderSessionCard(item, settings.warningRounds, settings.warningTokensK, busyKey)
+            renderSessionCard(item, settings, busyKey)
           )}
         </Stack>
       )}
 
-      {finished.length > 0 ? (
+      {pending.length > 0 ? (
         <Stack gap="xs">
-          <Text size="xs" weight="semibold" muted>刚结束 · 请核对轮数</Text>
-          {finished.map((item) =>
-            renderSessionCard(item, settings.warningRounds, settings.warningTokensK, busyKey)
+          <Text size="sm" weight="semibold">{'待跟进 · 轮数未达标 (' + pending.length + ')'}</Text>
+          <Text size="xs" muted>有实际需求时再回原会话。达标后自动移出，清除只影响此列表。</Text>
+          {pending.map(item => renderSessionCard(item, settings, busyKey))}
+        </Stack>
+      ) : null}
+      {notices.length > 0 ? (
+        <Stack gap="xs">
+          <Text size="sm" weight="semibold">近期结束 · 状态记录</Text>
+          <Text size="xs" muted>曾中断或报错仅供核对，无需为此补轮数。</Text>
+          {notices.map((item) =>
+            renderSessionCard(item, settings, busyKey)
           )}
         </Stack>
       ) : null}

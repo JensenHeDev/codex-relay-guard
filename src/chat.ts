@@ -51,6 +51,7 @@ export function readLocalLinks(ids: string[], includeSettled = false): ChatLink[
 }
 
 interface Place {
+  title?: string
   kind?: string
   agent?: string
   hostId?: string

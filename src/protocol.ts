@@ -48,6 +48,13 @@ export interface MonitoredSession {
   branch: string | null
   terminalId: string | null
   sessionId: string | null
+  // Local rollout identity is useful when a CLI pane has no host thread ID.
+  // It is display-only until the terminal binding is independently verified.
+  rolloutId?: string | null
+  canBind?: boolean
+  detached?: boolean
+  brakeReason?: string
+  followUp?: boolean
   title: string
   agentState: AgentRunState
   health: HealthStatus
@@ -69,7 +76,7 @@ export interface MonitoredSession {
   hasHandoff: boolean
   chainCount: number
   compacted: boolean
-  binding?: 'host' | 'launch' | 'observed' | 'previous' | 'unknown'
+  binding?: 'host' | 'launch' | 'event' | 'manual' | 'observed' | 'previous' | 'unknown'
   brakeTurns?: number
   missingTools?: number
   priorAbnormal?: boolean
@@ -100,6 +107,35 @@ export function windowReview(s: MonitoredSession) {
   }
   const urgent = !!(hard || s.compacted || s.missingTools || (high && s.agentState !== 'done'))
   return { issues, urgent, hard, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+}
+
+// Use raw counts for decisions. Rounding 179,999 up to 180K would
+// contradict the delivery threshold and the phone's percentages.
+export function waterline(s: MonitoredSession, cfg: GuardSettings) {
+  const rounds = Math.floor(s.rounds * 100 / Math.max(1, cfg.warningRounds))
+  const tokens = Math.floor(s.contextTokens * 100 / Math.max(1000, cfg.warningTokensK * 1000))
+  const peak = Math.max(rounds, tokens)
+  const { hard, unknown } = windowReview(s)
+  const current = !unknown && s.binding !== 'unknown' && s.agentState !== 'done'
+  const final = s.rounds >= FINAL_LIMITS.rounds || s.contextTokens >= FINAL_LIMITS.tokens
+  const level = hard ? 4 : !current ? 0 : final ? 3 : peak >= 100 ? 2 : peak >= 80 ? 1 : 0
+  const intervention = level > 0 && !s.ignored && !s.managedByProjectRelay &&
+    !s.warned && s.health !== 'braked' && (s.brakeUnavailable || !cfg.enabled || !!s.brakeReason)
+  const label = hard ? '已达上限' : level === 3 ? '高水位' : level === 2 ? '已到警戒线' :
+    level === 1 ? '接近警戒线' : ''
+  return { rounds, tokens, peak, current, level, intervention, label }
+}
+
+export function needsFollowUp(s: MonitoredSession) {
+  return s.agentState === 'done' && s.roundStatus === 'below_minimum' && !s.ignored &&
+    !s.incomplete && s.binding !== 'previous' && s.binding !== 'unknown' && !windowReview(s).hard
+}
+
+export interface WindowRef {
+  key: string
+  stateStartedAt: number
+  lastEventAt: number
+  rolloutId: string | null
 }
 
 export interface LaunchReceipt {
@@ -240,6 +276,22 @@ declare module 'orca' {
     'guard.brake': {
       input: { key: string; sessionId?: string | null; stateStartedAt?: number }
       output: { ok: boolean; message: string; snapshot: GuardSnapshot }
+    }
+    'guard.prepareCli': {
+      input: { key: string; stateStartedAt: number }
+      output: { ticket: string }
+    }
+    'guard.bindCli': {
+      input: { ticket: string; thread: string }
+      output: GuardSnapshot
+    }
+    'guard.locate': {
+      input: WindowRef
+      output: { focused: boolean; message: string }
+    }
+    'guard.dismissFollowUp': {
+      input: WindowRef
+      output: GuardSnapshot
     }
     'guard.dismissInterrupted': {
       input: { key: string; lastEventAt: number }

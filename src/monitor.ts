@@ -1,7 +1,7 @@
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { uuid } from './chat'
 import { MobileReport } from './mobile'
-import { markedPrompt, observeCli, provenCli, sameDirectory, type CliLaunch } from './cli'
+import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliBinding, type CliLaunch } from './cli'
 import type { ChatLink } from './chat'
 import { RolloutIndex, completeRollout, matchRolloutForWorkspaceAgent, unchanged, type RolloutCacheEntry } from './scanner'
 import { basename } from 'node:path'
@@ -14,6 +14,9 @@ import {
   PIRTEN_LIMITS,
   roundStatus,
   windowReview,
+  waterline,
+  needsFollowUp,
+  type WindowRef,
   type AgentRunState,
   type EffortLevel,
   type GuardLogEntry,
@@ -64,11 +67,12 @@ interface PersistedSessionState {
   warnedAt: number | null
   marker?: string
   cliLaunch?: CliLaunch
+  cliBinding?: CliBinding
   chatLaunchMarker?: string
   observedId?: string
   viaLaunch?: boolean
   warnedUsers?: 'early' | 'done'
-  highAlert?: boolean
+  waterAlert?: { id: string; level: number }
   brakePending?: boolean
   brakeError?: string
   chatId?: string
@@ -130,6 +134,7 @@ interface PersistedStore {
   defenses: Record<string, Defense>
   deliveries: Record<string, true>
   sessions: Record<string, PersistedSessionState>
+  followUps: Record<string, { card: MonitoredSession; dismissed?: boolean }>
   ignoredKeys: string[]
   recent: StoredRelay[]
   logs: GuardLogEntry[]
@@ -169,10 +174,44 @@ function emptyStore(): PersistedStore {
     defenses: {},
     deliveries: {},
     sessions: {},
+    followUps: {},
     ignoredKeys: [],
     recent: [],
     logs: []
   }
+}
+
+function incompleteList(value: unknown): boolean {
+  // Orca 1.4.328 does not advertise a truncated field for agents.list.
+  return !value || typeof value !== 'object' || !('agents' in value) || !Array.isArray(value.agents) ||
+    ('truncated' in value && value.truncated !== false)
+}
+
+function validSessionRecord(key: string, value: unknown): value is PersistedSessionState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Partial<PersistedSessionState>
+  return rec.key === key && typeof rec.workspaceId === 'string' && rec.workspaceId.length > 0 &&
+    typeof rec.workspacePath === 'string' && rec.workspacePath.length > 0 &&
+    typeof rec.project === 'string' && (rec.branch === null || typeof rec.branch === 'string') &&
+    (rec.terminalId === null || typeof rec.terminalId === 'string') &&
+    (rec.sessionId === null || typeof rec.sessionId === 'string') && typeof rec.title === 'string' &&
+    typeof rec.warned === 'boolean' && (rec.warnedAt === null || Number.isFinite(rec.warnedAt)) &&
+    typeof rec.manualBrake === 'boolean' && Number.isFinite(rec.handoffMtimeBeforeWarn) &&
+    typeof rec.relayed === 'boolean' && typeof rec.ignored === 'boolean' &&
+    typeof rec.chainCount === 'number' && Number.isSafeInteger(rec.chainCount) && rec.chainCount >= 0 &&
+    typeof rec.rounds === 'number' && Number.isSafeInteger(rec.rounds) && rec.rounds >= 0 &&
+    typeof rec.contextTokens === 'number' && Number.isSafeInteger(rec.contextTokens) && rec.contextTokens >= 0 &&
+    Number.isFinite(rec.lastEventAt) && Number.isFinite(rec.stateStartedAt) &&
+    ['working', 'blocked', 'waiting', 'done'].includes(rec.lastState as string) &&
+    (rec.notifiedAlertKind === null || rec.notifiedAlertKind === 'stalled' || rec.notifiedAlertKind === 'interrupted') &&
+    (rec.outcomeHint === null || typeof rec.outcomeHint === 'string') &&
+    (rec.cliBinding === undefined ||
+      (typeof rec.cliBinding === 'object' && rec.cliBinding !== null &&
+       uuid(rec.cliBinding.thread) && uuid(rec.cliBinding.instance) &&
+       rec.cliBinding.thread === rec.sessionId && !rec.cliLaunch && !!rec.terminalId &&
+       (rec.cliBinding.source === 'event' || rec.cliBinding.source === 'manual') &&
+       typeof rec.cliBinding.fileIdentity === 'string' && typeof rec.cliBinding.task === 'string' &&
+       Number.isFinite(rec.cliBinding.started)))
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -234,8 +273,8 @@ export function computeUsagePct(rounds: number, contextTokens: number, settings:
   maxPct: number
 } {
   const warningTokens = Math.max(1000, settings.warningTokensK * 1000)
-  const roundsPct = Math.min(100, Math.round((rounds / Math.max(1, settings.warningRounds)) * 100))
-  const contextPct = Math.min(100, Math.round((contextTokens / warningTokens) * 100))
+  const roundsPct = Math.min(100, Math.floor(rounds * 100 / Math.max(1, settings.warningRounds)))
+  const contextPct = Math.min(100, Math.floor(contextTokens * 100 / warningTokens))
   return {
     roundsPct,
     contextPct,
@@ -279,6 +318,9 @@ export class GuardEngine {
   private statusSignature = ''
   private readonly reservations = new Set<string>()
   private readonly targets = new Map<string, RolloutCacheEntry>()
+  private readonly cliEvents = new Map<string, { workspace: string; started: number; thread: string | null }>()
+  private ticket?: { token: string; key: string; started: number; instance: string; path: string; expires: number }
+  private requested?: { key: string; started: number; instance: string; thread: string }
   private readonly outcomeHints = new Map<string, { outcome: string; since: number; sessionId?: string }>()
 
   private store: PersistedStore = emptyStore()
@@ -365,6 +407,7 @@ export class GuardEngine {
         // Missing deliveries is a legacy store. A damaged ledger cannot prove
         // that the thread has never received a brake.
         if (!obj.sessions || typeof obj.sessions !== 'object' || Array.isArray(obj.sessions) ||
+            Object.entries(obj.sessions).some(([key, rec]) => !validSessionRecord(key, rec)) ||
             (obj.deliveries !== undefined && (!obj.deliveries || typeof obj.deliveries !== 'object' ||
               Array.isArray(obj.deliveries) || Object.values(obj.deliveries).some((v) => v !== true)))) throw Error()
         if (obj.chatLaunches !== undefined && (!obj.chatLaunches || typeof obj.chatLaunches !== 'object' ||
@@ -381,6 +424,9 @@ export class GuardEngine {
           defenses: obj.defenses ?? {},
           deliveries: obj.deliveries ?? {},
           sessions: obj.sessions,
+          followUps: Object.fromEntries(Object.entries(obj.followUps ?? {}).filter(([id, entry]) =>
+            uuid(id) && entry?.card?.rolloutId === id && typeof entry.card.workspacePath === 'string' &&
+            typeof entry.card.key === 'string' && needsFollowUp(entry.card))),
           ignoredKeys: Array.isArray(obj.ignoredKeys)
             ? obj.ignoredKeys.filter((x): x is string => typeof x === 'string')
             : [],
@@ -467,9 +513,10 @@ export class GuardEngine {
     for (const s of sessions) {
       if (s.ignored) continue
       activeCount += 1
-      const { maxPct } = computeUsagePct(s.rounds, s.contextTokens, this.settings)
+      const risk = waterline(s, this.settings)
+      const maxPct = risk.current ? Math.min(100, risk.peak) : 0
       if (maxPct > maxUsagePct) maxUsagePct = maxPct
-      if (s.health === 'interrupted' || s.rounds >= PIRTEN_LIMITS.maxRounds) {
+      if (s.health === 'interrupted' || risk.level === 4 || (risk.level >= 2 && risk.intervention)) {
         alertCount += 1
       } else if (s.roundStatus === 'below_minimum' || s.health === 'stalled' || s.health === 'braked' || maxPct >= 80) {
         warningCount += 1
@@ -487,7 +534,11 @@ export class GuardEngine {
     let icon: 'gauge' | 'pause' | 'warning' | 'flag' = 'gauge'
     let tooltip = 'Codex Relay Guard — 点击切换监控侧边栏'
 
-    const atLimit = active.some((s) => !s.ignored && s.rounds >= PIRTEN_LIMITS.maxRounds)
+    const atLimit = active.some(s => !s.ignored && windowReview(s).hard)
+    const attention = active.some(s => {
+      const risk = waterline(s, settings)
+      return risk.level >= 2 && risk.intervention
+    })
     const hasInterrupted = active.some((s) => !s.ignored && s.health === 'interrupted')
     const hasStalled = active.some((s) => !s.ignored && s.health === 'stalled')
     const hasBraked = active.some((s) => !s.ignored && s.health === 'braked')
@@ -501,7 +552,12 @@ export class GuardEngine {
       text = 'Codex · 已达上限'
       tone = 'danger'
       icon = 'warning'
-      tooltip = '有会话已达助手 100 轮上限，请勿在原会话继续发送'
+      tooltip = '有会话达到轮数或上下文硬上限，请勿继续发送'
+    } else if (attention) {
+      text = 'Codex · 需人工收尾'
+      tone = 'danger'
+      icon = 'warning'
+      tooltip = '已到警戒线，无法自动刹车。请立即定位原窗口，核对进度并自然收尾。'
     } else if (hasInterrupted) {
       text = `Codex ${summary.activeCount} · 异常`
       tone = 'danger'
@@ -553,6 +609,20 @@ export class GuardEngine {
   }
 
   recordAgentStatusEvent(payload: PluginEvents['agent.status.changed']): void {
+    const main = payload.mainAgent
+    if (payload.terminalId && main && payload.workspaceListId) {
+      const key = 'term:' + payload.terminalId
+      const prior = this.cliEvents.get(key)
+      const started = main.stateStartedAt
+      if (started > 0 && (!prior || prior.started <= started)) {
+        const id = payload.sessionId
+        if (main.state === 'working' && uuid(id)) {
+          const conflict = prior?.started === started &&
+            (prior.thread !== id || prior.workspace !== payload.workspaceListId)
+          this.cliEvents.set(key, { workspace: payload.workspaceListId, started, thread: conflict ? null : id })
+        } else if (main.state !== 'working' || prior?.started !== started) this.cliEvents.delete(key)
+      }
+    }
     const outcome = payload.mainAgent?.outcome
     const keys = [
       payload.terminalId && 'term:' + payload.terminalId,
@@ -608,7 +678,7 @@ export class GuardEngine {
     let partial = true
 
     try {
-      const wsResp = await this.orca.host.call('workspace.list', { includeStatus: true })
+      const wsResp = await this.orca.host.call('workspace.list', { includeStatus: true }).catch(() => null)
       const rawWorkspaces = Array.isArray(wsResp?.workspaces) ? wsResp.workspaces : []
       const localWorkspaces = rawWorkspaces.filter((w) => isLocalWorkspace(w.hostId, w.path))
 
@@ -626,11 +696,12 @@ export class GuardEngine {
 
       // Snapshot all local bindings before considering any action. A second
       // pane on the same thread must block the first, regardless of list order.
-      let complete = wsResp.truncated === false
+      let complete = wsResp?.truncated === false && Array.isArray(wsResp.workspaces)
       const groups = await Promise.all(localWorkspaces.map(async (ws) => {
         try {
-          const { agents } = await this.orca.host.call('agents.list', { workspaceId: ws.id })
-          if (!Array.isArray(agents)) throw Error()
+          const response = await this.orca.host.call('agents.list', { workspaceId: ws.id })
+          const agents = response?.agents
+          if (incompleteList(response)) throw Error()
           return { ws, agents: agents.filter((a) => isCodexAgent(a.agent)) }
         } catch {
           complete = false
@@ -653,16 +724,35 @@ export class GuardEngine {
       }
       // A remembered display thread extends cross-day discovery only. It
       // never contributes to the authoritative host binding counts above.
-      const watch = new Set(sessions)
+      const watch = new Set([...sessions, ...Object.keys(this.store.followUps)])
+      const claims = new Map<string, string[]>()
+      const terminalThreads = new Map<string, string>()
+      const context = await this.focusedTerminals()
       const cliPaths = new Set<string>()
       const unbound = new Map<string, number>()
       for (const { ws, agents } of groups) for (const a of agents) {
         if (!a.terminalId || a.sessionId) continue
         const path = normalizePath(ws.path)
-        unbound.set(path, (unbound.get(path) ?? 0) + 1)
-        const old = this.store.sessions['term:' + a.terminalId]
-        if (a.state === 'done' && nowMs - a.stateStartedAt >= INTERRUPTED_CARD_MS &&
-            !(old?.warned && !old.relayed)) continue
+        if (a.state !== 'done') unbound.set(path, (unbound.get(path) ?? 0) + 1)
+        const key = 'term:' + a.terminalId
+        const old = this.store.sessions[key]
+        // A delayed event for a previous task cannot veto the new run. Keep
+        // conflicts for this run and newer events while the host catches up.
+        let event = this.cliEvents.get(key)
+        if (event && a.state === 'working' && event.started < a.stateStartedAt) {
+          this.cliEvents.delete(key)
+          event = undefined
+        }
+        const request = this.requested?.key === key ? this.requested : null
+        const proof = old?.cliBinding
+        const id = event && event.workspace === ws.id && event.started === a.stateStartedAt && a.state === 'working'
+          ? event.thread : request?.thread ?? (proof && (a.state === 'done' || proof.started === a.stateStartedAt)
+            ? proof.thread : null)
+        if (id && !old?.cliLaunch) {
+          terminalThreads.set(key, id)
+          claims.set(id, [...(claims.get(id) ?? []), key])
+          watch.add(id)
+        }
         cliPaths.add(path)
         const prior = old?.cliLaunch?.thread ?? old?.observedId ?? old?.sessionId
         if (prior) watch.add(threadKey(prior).slice(7))
@@ -675,10 +765,13 @@ export class GuardEngine {
       const nextActive: MonitoredSession[] = []
       const nextFinished: MonitoredSession[] = []
       const seenKeys = new Set<string>()
+      const visibleThreads = new Set<string>()
 
       for (const { ws, agents } of groups) {
         const codexAgents = agents
-          .sort((a, b) => Number(Boolean(b.sessionId)) - Number(Boolean(a.sessionId)))
+          .sort((a, b) => Number(Boolean(b.sessionId)) - Number(Boolean(a.sessionId)) ||
+            Number(a.state === 'done') - Number(b.state === 'done') ||
+            (a.terminalId ?? '').localeCompare(b.terminalId ?? ''))
         if (codexAgents.length === 0) continue
 
         const project = ws.project || ws.name || basename(ws.path)
@@ -703,9 +796,12 @@ export class GuardEngine {
           }
           let rec = this.store.sessions[key]
           if (!rec && agent.state === 'done' && ((!agent.sessionId && !agent.terminalId) ||
-              !agent.stateStartedAt || nowMs - agent.stateStartedAt > INTERRUPTED_CARD_MS)) {
-            // Only consider a recently finished, identifiable session on first sight.
-            continue
+              !agent.stateStartedAt)) continue
+          if (rec?.cliBinding && (agent.sessionId || (agent.state === 'working' &&
+              rec.cliBinding.started !== agent.stateStartedAt))) {
+            delete rec.cliBinding
+            if (!agent.sessionId && !rec.warned) rec.sessionId = null
+            dirty = true
           }
 
           const firstSeen = !rec
@@ -778,13 +874,19 @@ export class GuardEngine {
 
           let matched: RolloutCacheEntry | null = null
           let launchBound = false
+          let cliBound = false
           let previous = false
+          let overlap = false
           const path = normalizePath(ws.path)
           if (agent.terminalId && !agent.sessionId) {
             const candidates = sameDirectory(cliRows, path)
-            const alone = unbound.get(path) === 1
+            const peers = groups.flatMap(g => normalizePath(g.ws.path) === path ? g.agents : [])
+              .filter(a => a !== agent && a.terminalId && !a.sessionId)
+            const alone = (unbound.get(path) ?? 0) === (agent.state === 'done' ? 0 : 1)
+            overlap = peers.some(a => (a.state === 'done') === (agent.state === 'done') &&
+              Math.abs(a.stateStartedAt - agent.stateStartedAt) <= 30_000)
             const proof = rec.cliLaunch
-            const proven = proof && alone && complete && counts.get(key) === 1
+            const proven = proof && alone && !overlap && complete && counts.get(key) === 1
               ? provenCli(candidates, proof, agent) : null
             const id = proven?.meter.meta?.id
             if (proof && proven && id && (!rec.sessionId || rec.sessionId === id) &&
@@ -801,17 +903,43 @@ export class GuardEngine {
                 dirty = true
               }
             } else {
-              const free = candidates.filter((r) => !counts.has(threadKey(r.meter.meta!.id!)))
-              // Two indistinguishable unbound panes may not split the
-              // available files by iteration order, even for the preview.
-              const overlap = !alone && groups.some((g) => normalizePath(g.ws.path) === path &&
-                g.agents.some((a) => a !== agent && a.terminalId && !a.sessionId &&
-                  a.state === agent.state && Math.abs(a.stateStartedAt - agent.stateStartedAt) <= 30_000))
-              const observed = overlap ? null :
-                observeCli(free, agent, rec.observedId ?? rec.sessionId ?? undefined, alone)
-              if (observed && !claimedFiles.has(observed.row.file)) {
-                matched = observed.row
-                previous = observed.previous
+              const thread = terminalThreads.get(key)
+              const event = this.cliEvents.get(key)
+              const request = this.requested?.key === key ? this.requested : null
+              const saved = rec.cliBinding
+              const unique = thread && !proof && complete && counts.get(key) === 1 &&
+                claims.get(thread)?.length === 1 && !counts.has(threadKey(thread)) &&
+                (!rec.sessionId || rec.sessionId === thread || (!rec.warned && !saved)) &&
+                (!event || (event.thread === thread && event.workspace === ws.id &&
+                  event.started === (saved?.started ?? agent.stateStartedAt))) &&
+                (!request || (request.thread === thread && request.started === agent.stateStartedAt)) &&
+                (!!event || saved?.source === 'event' || !overlap) &&
+                rollouts.filter(f => f.name.endsWith('-' + thread + '.jsonl')).length === 1
+              const bound = thread && unique ? boundCli(candidates, thread, agent, saved) : null
+              const instance = bound && await this.desktop.terminalInstance?.(agent.terminalId, ws.path).catch(() => null)
+              if (thread && bound && instance && !claimedFiles.has(bound.file) &&
+                  (!saved || saved.instance === instance) && (!request || request.instance === instance)) {
+                matched = bound
+                cliBound = true
+                counts.set(threadKey(thread), 1)
+                if (agent.state !== 'done') live.add(thread)
+                if (!saved) {
+                  rec.cliBinding = { thread, instance, source: event ? 'event' : 'manual',
+                    fileIdentity: bound.identity, task: bound.cursor.counting.lastTaskId!, started: agent.stateStartedAt }
+                  rec.sessionId = thread
+                  dirty = true
+                }
+              } else {
+                const free = candidates.filter(r => {
+                  const id = r.meter.meta!.id!
+                  return !counts.has(threadKey(id)) && (!claims.has(id) || claims.get(id)?.[0] === key)
+                })
+                const prior = rec.observedId ?? rec.sessionId ?? undefined
+                const observed = overlap ? null : observeCli(free, agent, prior, alone && agent.state !== 'done')
+                if (observed && !claimedFiles.has(observed.row.file)) {
+                  matched = observed.row
+                  previous = observed.previous
+                }
               }
             }
             if (proof && agent.state === 'done') {
@@ -857,7 +985,7 @@ export class GuardEngine {
           }
 
           const thread = agent.sessionId ? threadKey(agent.sessionId) :
-            launchBound && rec.sessionId ? threadKey(rec.sessionId) : null
+            (launchBound || cliBound) && rec.sessionId ? threadKey(rec.sessionId) : null
           let exact = Boolean(complete && matched && completeRollout(matched) && !matched.meter.meta?.subagent &&
             thread && counts.get(thread) === 1 && matched.meter.meta?.id === thread.slice(7) &&
             (!agent.terminalId || counts.get('term:' + agent.terminalId) === 1))
@@ -881,7 +1009,8 @@ export class GuardEngine {
           }
           if (matched && exact && agent.state !== 'done') activeMeters.push(matched.meter)
           const recorded = Boolean(thread && this.store.deliveries[thread])
-          const route = agent.terminalId ? this.orca.host.has('terminal.sendText')
+          const inactive = !!agent.terminalId && !context.has(agent.terminalId)
+          const route = agent.terminalId ? this.orca.host.has('terminal.sendText') && !inactive
             : Boolean(this.desktop.resolveChat && this.desktop.steer)
           // The usage record precedes its mirrored token_count, sometimes by
           // an entire tool wait. Do not add a turn in that last-response gap.
@@ -929,14 +1058,6 @@ export class GuardEngine {
             (finalFence && !finalSent)
           const finalAlert = high && agent.state === 'working' && matched && !previous &&
             (recorded || !eligible || rec.contextTokens >= FINAL_LIMITS.hardTokens) && !finalSent
-          if (finalAlert && !finalUnknown && !rec.highAlert && settings.enabled && settings.notifyOnEvents &&
-              !rec.ignored && !managedByProjectRelay) {
-            rec.highAlert = true
-            dirty = true
-            await this.notify('Codex 高水位 · ' + project,
-              '已达最后防线。请核对原窗口并自然收尾，勿强行中断、压缩或重复发送。')
-          }
-
           // 2) After brake + window done, inspect fresh HANDOFF.md for relay decision
           if (
             rec.warned && !rec.brakePending && !rec.brakeError &&
@@ -945,7 +1066,9 @@ export class GuardEngine {
             !managedByProjectRelay &&
             agent.state === 'done'
           ) {
-            if (handoffMtime > rec.handoffMtimeBeforeWarn) {
+            // An incomplete scan cannot verify the end of the task. Leave
+            // the handoff pending instead of consuming it as a manual stop.
+            if (complete && handoffMtime > rec.handoffMtimeBeforeWarn) {
               dirty = true
               await this.handleHandoffAfterBrake(rec, nowMs, handoffMtime,
                 exact && !otherBrake && !interrupted && !failed && !outcomeInterrupted &&
@@ -993,11 +1116,13 @@ export class GuardEngine {
           if (health === 'normal' && agent.state === 'working') {
             if (deliveryIssue) healthReason = deliveryIssue
             else if (chatLaunch && !exact) healthReason = 'Chat 启动回执或线程尚未核验，仅监控'
+            else if (overlap && !exact) healthReason = '同目录有时间重叠的 CLI 任务，无法唯一核对，仅监控'
             else if (previous) healthReason = '上次进度 · 等待本轮日志同步，仅监控'
             else if (!exact && matched && agent.terminalId && !agent.sessionId) healthReason = 'CLI 进度估算 · 缺少当前线程绑定，仅监控'
             else if (!exact) healthReason = '会话或日志无法唯一匹配，仅监控'
             else if (followup && !high) healthReason = '已在刹车后续发 · 终极保护 85 轮 / 225K'
             else if (recorded) healthReason = '已有刹车记录，未核实新的续发任务，仅监控'
+            else if (inactive) healthReason = '终端不在当前工作区，请先定位原终端'
             else if (!route) healthReason = '当前环境不支持安全投递，仅监控'
             else if (pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds) {
               healthReason = '已检测到第 100 次响应，等待用量快照同步'
@@ -1007,13 +1132,17 @@ export class GuardEngine {
 
           // A dismissed/expired interruption only leaves the display. Keep the
           // session's safety state and never touch the terminal or workspace.
-          if (agent.state === 'done' && health === 'interrupted' &&
+          const short = matched && completeRollout(matched) && !previous && !rec.ignored &&
+            roundStatus(matched.meter.userTurns, matched.meter.rounds) === 'below_minimum' &&
+            rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds && pressure < FINAL_LIMITS.hardTokens
+          if (!short && agent.state === 'done' && health === 'interrupted' &&
               (nowMs - rec.lastEventAt > INTERRUPTED_CARD_MS ||
                rec.dismissedInterruptionAt === rec.lastEventAt)) continue
 
           // Deduplicated alert notifications for stalled / interrupted windows
           if (
             (health === 'interrupted' || health === 'stalled') &&
+            !(agent.state === 'done' && nowMs - rec.lastEventAt > INTERRUPTED_CARD_MS) &&
             rec.notifiedAlertKind !== health
           ) {
             rec.notifiedAlertKind = health
@@ -1036,8 +1165,18 @@ export class GuardEngine {
           const meter = matched?.meter
           const status = meter ? roundStatus(meter.userTurns, meter.rounds) : 'unknown'
           const finished = agent.state === 'done' &&
-            (rec.relayed || (!rec.warned && health !== 'interrupted'))
-          if (finished && nowMs - rec.stateStartedAt >= FINISHED_NOTICE_MS) continue
+            (rec.relayed || (!rec.warned && (health !== 'interrupted' || short)))
+          const recent = nowMs - rec.stateStartedAt < FINISHED_NOTICE_MS
+          const rolloutId = meter?.meta?.id
+          if (rolloutId && !previous && matched && completeRollout(matched)) {
+            visibleThreads.add(rolloutId)
+            if (this.store.followUps[rolloutId] && (status !== 'below_minimum' ||
+                rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds || pressure >= FINAL_LIMITS.hardTokens)) {
+              delete this.store.followUps[rolloutId]
+              dirty = true
+            }
+          }
+          if (finished && !recent && !short) continue
 
           const activityAt = agent.state === 'working' && (health === 'normal' || health === 'stalled')
             ? stallSince : rec.lastEventAt
@@ -1050,6 +1189,7 @@ export class GuardEngine {
             branch: rec.branch,
             terminalId: rec.terminalId,
             sessionId: exact ? rec.sessionId : agent.sessionId ?? null,
+            rolloutId: matched?.meter.meta?.id ?? null,
             title: rec.title,
             agentState: agent.state,
             health,
@@ -1063,7 +1203,7 @@ export class GuardEngine {
             showActivityTime: activityAt !== undefined && nowMs - activityAt >= 60_000,
             stateStartedAt: rec.stateStartedAt,
             warned: rec.warned,
-            brakeUnavailable: !eligible || Boolean(rec.warned || rec.brakePending || rec.brakeError),
+            brakeUnavailable: !eligible || Boolean(deliveryIssue || rec.warned || rec.brakePending || rec.brakeError),
             warnedAt: rec.warnedAt,
             manualBrake: rec.manualBrake,
             ignored: rec.ignored,
@@ -1071,7 +1211,12 @@ export class GuardEngine {
             hasHandoff: handoffMtime > 0,
             chainCount: rec.chainCount,
             compacted,
-            binding: exact ? (launchBound || chatLaunch ? 'launch' : 'host') : previous ? 'previous' : matched ? 'observed' : 'unknown',
+            binding: exact ? (launchBound || chatLaunch ? 'launch' : cliBound ? rec.cliBinding!.source : 'host')
+              : previous ? 'previous' : matched ? 'observed' : 'unknown',
+            canBind: !!(complete && !overlap && !exact && agent.terminalId && !agent.sessionId && !rec.cliLaunch &&
+              !rec.cliBinding && !rec.warned && !rec.brakePending && !rec.brakeError &&
+              !managedByProjectRelay && !rec.ignored && agent.state === 'working' &&
+              this.desktop.terminalInstance && counts.get(key) === 1 && !this.cliEvents.has(key)),
             brakeTurns: meter?.brakeTurns ?? 0,
             missingTools: agent.state === 'done' && matched?.cursor.counting.closed && completeRollout(matched)
               ? meter?.unmatchedTools : 0,
@@ -1081,10 +1226,48 @@ export class GuardEngine {
               finalAlert ? 'alert' : followup ? 'armed' : undefined,
             pendingLimit: Boolean(pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds)
           }
-          // Include healthy completions, which the desktop review queue intentionally skips.
-          mobileCards.push(card)
           const review = windowReview(card)
+          if (card.brakeUnavailable && agent.state !== 'done') {
+            card.brakeReason = review.hard ? '已到硬上限，禁止续发' :
+              health === 'managed' || health === 'ignored' || health === 'interrupted' || health === 'braked'
+                ? healthReason ?? '请先检查窗口状态' :
+              agent.state !== 'working' ? '正在等待输入或确认，不能向此窗口发送指令' :
+              !complete ? '窗口列表不完整，等待重新扫描' :
+              card.incomplete ? '日志不完整，等待同步' :
+              healthReason ?? '当前任务或投递状态未确认'
+          }
+          const risk = waterline(card, settings)
+          const noticeId = rolloutId ?? key
+          if (risk.level && risk.current && agent.state === 'working' && settings.enabled && settings.notifyOnEvents &&
+              !rec.ignored && !managedByProjectRelay && !finalSent && !finalUnknown &&
+              (risk.intervention || finalAlert || review.hard) &&
+              (rec.waterAlert?.id !== noticeId || rec.waterAlert.level < risk.level)) {
+            rec.waterAlert = { id: noticeId, level: risk.level }
+            dirty = true
+            const action = review.hard ? '勿续发，等待工具返回。' : rec.warned ? '请核对收尾，勿重复发送。' :
+              '无法自动刹车，请定位原窗口核对并自然收尾。'
+            const detail = (exact ? '' : '估算 · ') + card.rounds + ' 轮 / ' +
+              Math.floor(card.contextTokens / 1000) + 'K · ' + action
+            await this.notify('Codex ' + risk.label + ' · ' + project + ' · ' +
+              (agent.terminalId || rolloutId || '').slice(-6), detail)
+            this.addLog(risk.level >= 2 ? 'danger' : 'warning', risk.label + ' · ' + detail, project)
+          }
+          if (!finished || recent) mobileCards.push(card)
           if (finished && !review.issues.length) continue
+          if (finished && needsFollowUp(card) && uuid(rolloutId)) {
+            const old = this.store.followUps[rolloutId]
+            if (!complete) {
+              if (old && !old.dismissed) nextFinished.push({ ...old.card, detached: true, hasHandoff: false })
+              continue
+            }
+            if (old?.dismissed && old.card.lastEventAt === card.lastEventAt &&
+                old.card.stateStartedAt === card.stateStartedAt) continue
+            card.followUp = true
+            if (!old || JSON.stringify(old.card) !== JSON.stringify(card)) {
+              this.store.followUps[rolloutId] = { card }
+              dirty = true
+            }
+          }
           cards.push(card)
 
           // Once before the usual brake and once at completion. A desktop
@@ -1094,12 +1277,35 @@ export class GuardEngine {
           if (settings.enabled && settings.notifyOnEvents && !rec.ignored && !managedByProjectRelay &&
               health === 'normal' && !review.urgent && !review.unknown && !card.brakeTurns &&
               card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
-              ((early && !rec.warnedUsers) || (finished && rec.warnedUsers !== 'done'))) {
+              !risk.intervention && ((early && !rec.warnedUsers) || (finished && recent && rec.warnedUsers !== 'done'))) {
             rec.warnedUsers = finished ? 'done' : 'early'
             dirty = true
             await this.notify(`Codex ${finished ? '已结束' : '进行中'} · ${project}`,
               `${exact ? '' : '估算 · '}用户仅 1 轮。如有实际需求、纠错或验收反馈，请在原会话沟通，勿为轮数补发。`)
           }
+        }
+      }
+
+      // Follow-ups outlive a pane. An archived file can resume under a new
+      // handle. Only complete measurements remove a shortfall.
+      for (const [id, entry] of Object.entries(this.store.followUps)) {
+        if (visibleThreads.has(id)) continue
+        const card = entry.card
+        const row = await matchRolloutForWorkspaceAgent({ workspacePath: card.workspacePath, sessionId: id,
+          stateStartedAt: card.stateStartedAt }, rollouts, this.index.cache)
+        if (row && completeRollout(row) && (roundStatus(row.meter.userTurns, row.meter.rounds) !== 'below_minimum' ||
+            row.meter.rounds >= PIRTEN_LIMITS.maxRounds || row.meter.context >= FINAL_LIMITS.hardTokens)) {
+          delete this.store.followUps[id]
+          dirty = true
+        } else if (!entry.dismissed && !nextFinished.some(s => s.rolloutId === id) &&
+            !nextActive.some(s => s.rolloutId === id)) {
+          nextFinished.push({ ...card, key: 'history:' + id, detached: true, hasHandoff: false })
+        }
+      }
+      if (!complete) {
+        for (const old of this.activeSessions) {
+          if (!seenKeys.has(old.key)) nextActive.push({ ...old, detached: true, binding: 'previous',
+            brakeUnavailable: true, canBind: false, brakeReason: '扫描不完整，保留上次进度' })
         }
       }
 
@@ -1114,10 +1320,11 @@ export class GuardEngine {
               dirty = true
             }
           } else if (!this.reservations.has(normalizePath(rec.workspacePath))) {
-            if (rec.relayed || rec.lastState === 'done' ||
+            if (rec.relayed || (rec.lastState === 'done' && !rec.warned) ||
                 (rec.missingSince !== undefined && nowMs - rec.missingSince >= INTERRUPTED_CARD_MS &&
                   (!rec.chainCount || rec.warned || rec.brakePending || rec.brakeError))) {
               delete this.store.sessions[k]
+              this.cliEvents.delete(k)
               dirty = true
             } else if (rec.missingSince === undefined) {
               rec.missingSince = nowMs
@@ -1151,12 +1358,16 @@ export class GuardEngine {
       }
 
       nextActive.sort((a, b) => {
-        const dp = priority(a.health) - priority(b.health)
+        const urgent = (s: MonitoredSession) => {
+          const risk = waterline(s, settings)
+          return risk.intervention && risk.level >= 2 ? -risk.level : priority(s.health)
+        }
+        const dp = urgent(a) - urgent(b)
         if (dp !== 0) return dp
         const pctA = computeUsagePct(a.rounds, a.contextTokens, settings).maxPct
         const pctB = computeUsagePct(b.rounds, b.contextTokens, settings).maxPct
         if (pctA !== pctB) return pctB - pctA
-        return a.project.localeCompare(b.project)
+        return a.project.localeCompare(b.project) || a.key.localeCompare(b.key)
       })
 
       if (localWorkspaces.length) {
@@ -1166,7 +1377,7 @@ export class GuardEngine {
       }
       this.activeSessions = nextActive
       this.finishedSessions = nextFinished.sort((a, b) => b.stateStartedAt - a.stateStartedAt)
-      this.lastError = null
+      this.lastError = complete ? null : '窗口列表不完整，已暂停投递，等待下次扫描'
       this.updatedAt = nowMs
 
       if (dirty) {
@@ -1178,6 +1389,9 @@ export class GuardEngine {
       this.orca.log(`monitor cycle error: ${this.lastError}`)
     }
 
+    // A hot reload may stop this engine while an in-flight host/filesystem
+    // cycle is finishing. Do not publish the old engine's late snapshot.
+    if (this.stopped) return this.buildSnapshot()
     const snapshot = this.buildSnapshot()
     if (!this.stopped) {
       try {
@@ -1185,8 +1399,8 @@ export class GuardEngine {
       } catch { this.mobileStatus = 'error' }
       snapshot.mobile = this.mobileStatus
     }
-    await this.updateStatusBar(snapshot)
-    this.broadcast(snapshot)
+    if (!this.stopped) await this.updateStatusBar(snapshot)
+    if (!this.stopped) this.broadcast(snapshot)
     return snapshot
   }
 
@@ -1239,6 +1453,19 @@ export class GuardEngine {
     return true
   }
 
+  // On this Orca version terminal.sendText rejects panes outside the
+  // focused workspace. Avoid consuming a delivery reservation for that case.
+  private async focusedTerminals() {
+    const ctx = this.orca.host.has('workspace.readContext')
+      ? await this.orca.host.call('workspace.readContext', {}).catch(() => null) : null
+    return new Set(ctx?.terminals?.map(t => t.id) ?? [])
+  }
+
+  private async canTypeHere(terminal: string) {
+    const ctx = await this.focusedTerminals()
+    return ctx.has(terminal)
+  }
+
   private hasOtherBrake(rec: PersistedSessionState): boolean {
     return Object.values(this.store.sessions).some((other) =>
       other.key !== rec.key && !other.relayed && !other.ignored &&
@@ -1268,16 +1495,31 @@ export class GuardEngine {
       if (provenCli(rows, proof, { state, stateStartedAt: started })?.file !== target.file ||
           await this.desktop.terminalInstance?.(rec.terminalId, rec.workspacePath) !== proof.instance) return false
     }
+    const proof = rec.cliBinding
+    if (proof) {
+      if (!rec.terminalId || proof.thread !== id || proof.fileIdentity !== target.identity) return false
+      const index = new RolloutIndex()
+      const files = await index.scan(this.getCodexHome(), this.daysBack, this.now(), new Set([id]))
+      if (files.filter(f => f.name.endsWith('-' + id + '.jsonl')).length !== 1) return false
+      const rows = await index.cliRows(files, new Set([normalizePath(rec.workspacePath)]))
+      if (boundCli(rows, id, { state, stateStartedAt: started }, proof)?.file !== target.file ||
+          await this.desktop.terminalInstance?.(rec.terminalId, rec.workspacePath) !== proof.instance) return false
+    }
     // List all workspaces last, after the slower CLI and filesystem checks.
     const list = await this.orca.host.call('workspace.list', { includeStatus: true })
     if (list.truncated !== false) return false
     const local = list.workspaces.filter((ws) => isLocalWorkspace(ws.hostId, ws.path))
     const groups = await Promise.all(local.map(async (ws) => {
       // Both the thread and the current terminal must be unique.
-      const { agents } = await this.orca.host.call('agents.list', { workspaceId: ws.id })
+      const response = await this.orca.host.call('agents.list', { workspaceId: ws.id })
+      if (incompleteList(response)) throw Error()
+      const agents = response.agents
       return agents.filter((a) => (a.sessionId && threadKey(a.sessionId) === threadKey(id)) ||
-        (rec.cliLaunch && !a.sessionId && a.terminalId && isCodexAgent(a.agent) &&
-          normalizePath(ws.path) === normalizePath(rec.workspacePath)) ||
+        ((viaLaunch || proof) && !a.sessionId && a.terminalId && isCodexAgent(a.agent) &&
+          normalizePath(ws.path) === normalizePath(rec.workspacePath) && a.state !== 'done' &&
+          (viaLaunch || this.cliEvents.get('term:' + a.terminalId)?.thread === id ||
+            this.store.sessions['term:' + a.terminalId]?.cliBinding?.thread === id ||
+            (proof?.source === 'manual' && Math.abs(a.stateStartedAt - proof.started) <= 30_000))) ||
         (rec.terminalId && a.terminalId === rec.terminalId)).map((agent) => ({ ws, agent }))
     }))
     const matches = groups.flat()
@@ -1286,7 +1528,11 @@ export class GuardEngine {
     if (ws.id !== rec.workspaceId || normalizePath(ws.path) !== normalizePath(rec.workspacePath) ||
         !isCodexAgent(agent.agent) || agent.terminalId !== rec.terminalId ||
         agent.state !== state || agent.stateStartedAt !== started) return false
-    if (viaLaunch !== !!rec.viaLaunch || (viaLaunch ? !!agent.sessionId : agent.sessionId !== id)) return false
+    if (viaLaunch !== !!rec.viaLaunch || proof !== rec.cliBinding ||
+        (viaLaunch || proof ? !!agent.sessionId : agent.sessionId !== id)) return false
+    const event = this.cliEvents.get(rec.key)
+    if (proof && event && (event.thread !== id || event.workspace !== ws.id || event.started !== proof.started)) return false
+    if (state === 'working' && rec.terminalId && !await this.canTypeHere(rec.terminalId)) return false
     if (handoffTime !== undefined && await getHandoffMtime(rec.workspacePath) !== handoffTime) return false
     if (await isManagedByProjectRelay(rec.workspacePath) || !await unchanged(target)) return false
     const hint = this.outcomeFor(rec)
@@ -1592,6 +1838,87 @@ export class GuardEngine {
     this.addLog(warning ? (launched.terminalCreated || launched.chatId ? 'warning' : 'danger') : 'success', msg, rec.project)
     await this.saveStore()
     await this.notify(`Codex ${warning ? '接力待核对' : '自动接力成功'} · ${rec.project}`, msg)
+  }
+
+  async prepareCli(key: string, started: number) {
+    const card = this.activeSessions.find(s => s.key === key && s.stateStartedAt === started)
+    if (!card?.canBind || !card.terminalId || !this.desktop.terminalInstance || this.stopped || this.lastError)
+      throw Error('窗口已变化，请刷新后重新定位')
+    const instance = await this.desktop.terminalInstance(card.terminalId, card.workspacePath).catch(() => null)
+    if (!uuid(instance) || !(await this.focusTerminal(card.terminalId)).focused)
+      throw Error('无法定位可写的本机 Codex 终端，请直接核对原窗口')
+    const token = randomUUID()
+    this.ticket = { token, key, started, instance, path: card.workspacePath, expires: this.now() + 120_000 }
+    return { ticket: token }
+  }
+
+  async bindCli(token: string, raw: string) {
+    const ticket = this.ticket
+    const thread = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+    if (!ticket || token !== ticket.token || ticket.expires < this.now() || !uuid(thread) || this.requested)
+      throw Error('请重新定位终端，并在两分钟内填写完整会话 ID')
+    this.ticket = undefined
+    if (this.inFlightCycle) await this.inFlightCycle
+    const { key, started, instance } = ticket
+    const card = this.activeSessions.find(s => s.key === key && s.stateStartedAt === started)
+    if (!card?.canBind || !card.terminalId || card.workspacePath !== ticket.path || this.stopped || this.lastError)
+      throw Error('原任务已变化，请重新定位终端')
+    this.requested = { key, started, instance, thread }
+    try {
+      const snapshot = await this.refresh()
+      if (snapshot.lastError || !snapshot.active.some(s => s.key === key && s.stateStartedAt === started &&
+          s.sessionId === thread && s.binding === 'manual'))
+        throw Error('未能唯一核实本轮任务、终端或日志。请在原窗口核对 ID 和进度，必要时手动收尾。')
+      return snapshot
+    } finally { this.requested = undefined }
+  }
+
+  private findCard(ref: WindowRef) {
+    return [...this.activeSessions, ...this.finishedSessions].find(s => s.key === ref.key &&
+      s.stateStartedAt === ref.stateStartedAt && s.lastEventAt === ref.lastEventAt &&
+      (s.rolloutId ?? null) === ref.rolloutId)
+  }
+
+  async locate(ref: WindowRef) {
+    const card = this.findCard(ref)
+    const missing = { focused: false, message: '原窗口已变化或未打开，请按会话标识在 Orca 历史中查找。' }
+    if (!card || card.agentState !== 'done' || card.detached || this.stopped || this.lastError ||
+        this.workspacePaths.get(card.workspaceId) !== card.workspacePath) return missing
+    const list = await this.orca.host.call('agents.list', { workspaceId: card.workspaceId })
+    if (incompleteList(list)) return missing
+    const found = list.agents.filter(a => isCodexAgent(a.agent) && a.terminalId === card.terminalId &&
+      a.stateStartedAt === card.stateStartedAt && a.state === card.agentState &&
+      (a.sessionId ? a.sessionId === card.sessionId : !!card.terminalId && card.binding !== 'host'))
+    const current = () => {
+      const latest = this.findCard(ref)
+      return !this.stopped && !this.lastError && !!latest && !latest.detached && latest.agentState === 'done' &&
+        latest.workspaceId === card.workspaceId && this.workspacePaths.get(card.workspaceId) === card.workspacePath
+    }
+    if (found.length !== 1 || !current()) return missing
+    if (card.terminalId) {
+      const { focused } = await this.focusTerminal(card.terminalId)
+      return focused ? { focused, message: '已定位原终端' } : missing
+    }
+    if (!card.sessionId || !this.orca.host.has('workspace.open')) return missing
+    const opened = await this.orca.host.call('workspace.open', { workspaceId: card.workspaceId })
+    if (!opened?.opened || !current()) return missing
+    const focused = await this.desktop.focusChat?.(card.workspacePath, threadKey(card.sessionId).slice(7),
+      card.workspaceId, current).catch(() => false)
+    return focused ? { focused, message: '已请求选中原 Chat 标签，请核对标题' } :
+      { focused: false, message: '已打开工作区，未确认原 Chat 标签。请按卡片标题和会话标识核对。' }
+  }
+
+  async dismissFollowUp(ref: WindowRef) {
+    const card = this.findCard(ref)
+    const entry = ref.rolloutId && this.store.followUps[ref.rolloutId]
+    if (!entry || !card?.followUp || entry.card.lastEventAt !== ref.lastEventAt ||
+        entry.card.stateStartedAt !== ref.stateStartedAt) return this.buildSnapshot()
+    entry.dismissed = true
+    try { await this.saveStore() } catch (err) { delete entry.dismissed; throw err }
+    this.finishedSessions = this.finishedSessions.filter(s => s.rolloutId !== ref.rolloutId)
+    const snapshot = this.buildSnapshot()
+    this.broadcast(snapshot)
+    return snapshot
   }
 
   async manualBrake(key: string, sessionId?: string | null, startedAt?: number): Promise<{ ok: boolean; message: string; snapshot: GuardSnapshot }> {

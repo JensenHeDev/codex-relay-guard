@@ -156,6 +156,8 @@ test('auto-brakes at threshold and auto-relays when fresh CONTINUE HANDOFF.md is
           }
         ]
       }),
+      'workspace.readContext': { branch: 'main', displayName: 'demo',
+        terminals: ['term-1', 'term-done', 'term-managed', 'term-stall', 'term-abort', 'term-blocked', 'term-limit'].map(id => ({ id })) },
       'terminal.sendText': { accepted: true },
       'agent.launch': { terminalId: 'term-2' },
       'notifications.show': { delivered: true },
@@ -293,6 +295,8 @@ test('stops chain on DONE or BLOCKED handoff and respects .codex-relay/running a
           ]
         }
       },
+      'workspace.readContext': { branch: 'main', displayName: 'demo',
+        terminals: ['term-1', 'term-done', 'term-managed', 'term-stall', 'term-abort', 'term-blocked', 'term-limit'].map(id => ({ id })) },
       'terminal.sendText': { accepted: true },
       'agent.launch': { terminalId: 'term-should-not-happen' },
       'notifications.show': { delivered: true },
@@ -400,6 +404,8 @@ test('detects stalled and interrupted sessions, supports ignore, manual brake, a
           ]
         }
       },
+      'workspace.readContext': { branch: 'main', displayName: 'demo',
+        terminals: ['term-1', 'term-done', 'term-managed', 'term-stall', 'term-abort', 'term-blocked', 'term-limit'].map(id => ({ id })) },
       'terminal.sendText': { accepted: true },
       'terminal.focus': { focused: true },
       'agent.launch': { terminalId: 'term-quick' },
@@ -559,6 +565,8 @@ test('stops on BLOCKED handoff and enforces maxRelaysPerChain limit', async () =
           ]
         }
       },
+      'workspace.readContext': { branch: 'main', displayName: 'demo',
+        terminals: ['term-1', 'term-done', 'term-managed', 'term-stall', 'term-abort', 'term-blocked', 'term-limit'].map(id => ({ id })) },
       'terminal.sendText': { accepted: true },
       'agent.launch': { terminalId: 'term-never' },
       'notifications.show': { delivered: true },
@@ -633,6 +641,8 @@ function makeFixture(opts: {
         path, branch: 'main', hostId: 'local' }], truncated: false
     },
     'agents.list': () => ({ agents }),
+    'workspace.readContext': () => ({ workspaceId: 'fixture', branch: 'main', displayName: 'demo',
+      terminals: agents.flatMap(a => a.terminalId ? [{ id: a.terminalId }] : []) }),
     'terminal.sendText': { accepted: opts.accepted ?? true },
     'agent.launch': { terminalId: 'fixture-next' },
     'notifications.show': { delivered: true },
@@ -1153,7 +1163,7 @@ test('both Pirten minima apply independently and a new user turn clears the noti
   await worker.deactivate()
 })
 
-test('a short completion is visible separately, then removed on resume or expiry', async () => {
+test('a short completion leaves on resumption and a new shortfall survives the old expiry', async () => {
   const { host, agent, addLog } = makeFixture({ rounds: 14, tokens: 25_000 })
   const worker = await mountWorker(workerModule, { host })
   await worker.request('guard.snapshot')
@@ -1172,7 +1182,8 @@ test('a short completion is visible separately, then removed on resume or expiry
   agent.stateStartedAt = Date.now() - 301_000
   addLog(agent.sessionId!, 16, 1)
   snap = await worker.request('guard.refresh')
-  assert.equal(snap.finished.length, 0)
+  assert.equal(snap.finished.length, 1)
+  assert.ok(snap.finished[0].followUp)
   await worker.deactivate()
 })
 
@@ -2781,6 +2792,328 @@ for (const outcome of ['unconfirmed', 'superseded'] as const) {
       state: 'done', receivedAt: Date.now(), mainAgent: { state: 'done', outcome, stateStartedAt: f.agent.stateStartedAt }
     })
     assert.equal(f.host.callsOf('agent.launch').length, 0)
+    await worker.deactivate()
+  })
+}
+
+async function historicalCli(rounds = 76, tokens = 36_000) {
+  const f = makeFixture({ session: null, rounds, tokens, warningTokensK: 180 })
+  f.agent.terminalId = cliTerminal
+  const file = f.addLog(cliThread, rounds)
+  const write = (n: number) => {
+    f.addLog(cliThread, n)
+    writeFileSync(file, readFileSync(file, 'utf8').replace('"cwd":', '"source":"cli","cwd":'))
+  }
+  write(rounds)
+  let instance = cliInstance
+  f.host.respond('terminal.focus', { focused: true })
+  const mount = () => mountWorker({ default: orca => startWorker(orca, {
+    launch: async ({ workspaceId, prompt }) => {
+      const { terminalId } = await orca.host.call('agent.launch', { workspaceId, agent: 'codex', prompt })
+      return { terminalId, terminalCreated: true, promptDelivered: true }
+    },
+    terminalInstance: async id => id === cliTerminal ? instance : null,
+    openPanel: async () => {}
+  }), deactivate }, { host: f.host })
+  const worker = await mount()
+  const card = (await worker.request('guard.snapshot')).active[0]
+  const prepare = () => worker.request('guard.prepareCli', { key: card.key, stateStartedAt: card.stateStartedAt })
+  const bind = (ticket: string, thread = cliThread) => worker.request('guard.bindCli', { ticket, thread })
+  const event = (id = cliThread, at = f.agent.stateStartedAt) => worker.emit('agent.status.changed', {
+    workspaceId: 'fixture', workspaceListId: 'fixture', paneKey: 'pane', terminalId: cliTerminal,
+    sessionId: id, state: 'working', receivedAt: Date.now(), mainAgent: { state: 'working', stateStartedAt: at }
+  })
+  return { ...f, card, bind, prepare, event, worker, mount, file, write, swap() { instance = cliThread },
+    sent: () => f.host.callsOf('terminal.sendText').length }
+}
+
+test('manual confirmation pins a single historical PTY task, brakes once and relays only its marked handoff', async () => {
+  const f = await historicalCli()
+  assert.equal(f.card.binding, 'observed')
+  assert.ok(f.card.canBind && f.card.brakeUnavailable)
+  assert.equal(f.sent(), 0)
+  f.agents.unshift({ ...f.agent, terminalId: 'old', state: 'done', stateStartedAt: Date.now() - 600_001 })
+  const { ticket } = await f.prepare()
+  assert.equal(f.host.callsOf('terminal.focus').length, 1)
+  assert.equal(f.sent(), 0)
+  const card = (await f.bind(ticket)).active[0]
+  assert.equal(card.binding, 'manual')
+  assert.equal(card.warned, true)
+  assert.equal(f.sent(), 1)
+  assert.ok(!JSON.stringify(card).includes(cliInstance))
+  await f.worker.deactivate()
+  const w = await f.mount()
+  assert.equal((await w.request('guard.snapshot')).active[0].binding, 'manual')
+  f.agent.state = 'done'
+  f.agent.stateStartedAt = Date.now()
+  appendFileSync(f.file, logEvent('task_complete', f.agent.stateStartedAt))
+  f.writeDoc(continueDoc(f.host, 'demo', cliTerminal))
+  await w.request('guard.refresh')
+  await w.request('guard.refresh')
+  assert.equal(f.sent(), 1)
+  assert.equal(f.host.callsOf('agent.launch').length, 1)
+  await w.deactivate()
+})
+
+for (const mode of ['bad-id', 'sibling', 'reused', 'changed', 'peer', 'waiting-peer', 'header', 'provider', 'partial', 'truncated']) {
+  test('historical CLI refuses mismatched proof: ' + mode, async () => {
+    const f = await historicalCli()
+    const { ticket } = await f.prepare()
+    if (mode === 'sibling') f.agents.push({ ...f.agent, terminalId: null, sessionId: cliThread, state: 'done' })
+    if (mode === 'reused') f.swap()
+    if (mode === 'changed') f.agent.stateStartedAt++
+    if (mode === 'peer' || mode === 'waiting-peer') f.agents.push({ ...f.agent, terminalId: 'other',
+      state: mode === 'peer' ? 'working' : 'waiting' })
+    if (mode === 'header') writeFileSync(f.file, readFileSync(f.file, 'utf8').replace('"cli"', '"vscode"'))
+    if (mode === 'provider') writeFileSync(f.file, readFileSync(f.file, 'utf8').replace('"cwd":', '"model_provider":"other","cwd":'))
+    if (mode === 'partial') appendFileSync(f.file, '{"type":')
+    if (mode === 'truncated') f.host.respond('workspace.list', {
+      workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+        path: f.path, branch: 'main', hostId: 'local' }], truncated: true
+    })
+    let rejected = false
+    try { await f.bind(ticket, mode === 'bad-id' ? cliInstance : cliThread) } catch { rejected = true }
+    assert.ok(rejected)
+    assert.equal(f.sent(), 0)
+    await f.worker.deactivate()
+  })
+}
+
+test('a late event for an older run cannot prevent manual verification of the current CLI', async () => {
+  const f = await historicalCli(33)
+  await f.event(cliInstance, f.agent.stateStartedAt - 1)
+  assert.equal((await f.worker.request('guard.refresh')).active[0].canBind, true)
+  const { ticket } = await f.prepare()
+  assert.equal((await f.bind(ticket)).active[0].binding, 'manual')
+  assert.equal(f.sent(), 0)
+  await f.worker.deactivate()
+})
+
+test('current status event can bind but cannot carry across another task or a PTY swap', async () => {
+  const f = await historicalCli(33)
+  await f.event(cliThread, f.agent.stateStartedAt - 1)
+  assert.ok((await f.worker.request('guard.refresh')).active[0].brakeUnavailable)
+  await f.event()
+  const live = (await f.worker.request('guard.refresh')).active[0]
+  assert.equal(live.binding, 'event')
+  assert.equal(live.brakeUnavailable, false)
+  f.swap()
+  f.write(78)
+  assert.ok((await f.worker.request('guard.refresh')).active[0].brakeUnavailable)
+  f.agent.stateStartedAt += 90_000
+  assert.equal((await f.worker.request('guard.refresh')).active[0].binding, 'previous')
+  assert.equal(f.sent(), 0)
+  await f.worker.deactivate()
+})
+
+test('80%, threshold and final alerts escalate once each, survive restart and never send input', async () => {
+  const f = await historicalCli(50, 155_000)
+  assert.equal(f.card.rounds, 50)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  await f.worker.request('guard.refresh')
+  await f.worker.deactivate()
+  const w = await f.mount()
+  assert.equal((await w.request('guard.snapshot')).summary.maxUsagePct, 86)
+  f.write(83)
+  const snap = await w.request('guard.refresh')
+  assert.equal(snap.summary.alertCount, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 2)
+  f.write(85)
+  await w.request('guard.refresh')
+  await w.request('guard.refresh')
+  assert.equal(f.host.callsOf('notifications.show').length, 3)
+  assert.equal(f.sent(), 0)
+  await w.deactivate()
+})
+
+test('an inactive workspace does not consume a delivery or send to a sibling', async () => {
+  const f = makeFixture()
+  f.host.respond('workspace.readContext', { branch: 'main', displayName: 'other', terminals: [{ id: 'other' }] })
+  const w = await mountWorker(workerModule, { host: f.host })
+  const card = (await w.request('guard.snapshot')).active[0]
+  assert.ok(card.brakeUnavailable && card.brakeReason?.includes('定位'))
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  f.host.respond('workspace.readContext', { branch: 'main', displayName: 'demo', terminals: [{ id: f.agent.terminalId }] })
+  assert.equal((await w.request('guard.refresh')).active[0].warned, true)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+  await w.deactivate()
+})
+
+test('a failed workspace listing preserves old data without leaving the CLI actionable', async () => {
+  const f = await historicalCli(33)
+  assert.ok(f.card.canBind)
+  f.host.respond('workspace.list', () => { throw Error('unavailable') })
+  const old = await f.worker.request('guard.refresh')
+  assert.ok(old.lastError && old.active[0].detached && old.active[0].brakeUnavailable)
+  assert.equal(old.active[0].canBind, false)
+  assert.equal(old.active[0].rounds, 33)
+  assert.equal(f.sent(), 0)
+  await f.worker.deactivate()
+})
+
+test('partial agent scan keeps the previous card read-only and preflight never treats truncation as absence', async () => {
+  const f = makeFixture({ rounds: 33, tokens: 12_000 })
+  const w = await mountWorker(workerModule, { host: f.host })
+  const card = (await w.request('guard.snapshot')).active[0]
+  f.host.respond('agents.list', () => { throw Error('host unavailable') })
+  const partial = await w.request('guard.refresh')
+  assert.ok(partial.lastError && partial.active[0].brakeUnavailable)
+  assert.equal(partial.active[0].binding, 'previous')
+  assert.equal(partial.active[0].rounds, 33)
+  let reads = 0
+  f.host.respond('agents.list', () => ({ agents: f.agents }))
+  f.host.respond('workspace.list', () => ({
+    workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+      path: f.path, branch: 'main', hostId: 'local' }], truncated: ++reads >= 2
+  }))
+  assert.equal((await w.request('guard.brake', { key: card.key })).ok, false)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  await w.deactivate()
+})
+
+test('partial scans and a missing pane do not consume a pending handoff', async () => {
+  const f = makeFixture()
+  const w = await mountWorker(workerModule, { host: f.host })
+  assert.equal((await w.request('guard.snapshot')).active[0].warned, true)
+  f.agent.state = 'done'
+  await w.request('guard.refresh')
+  f.agents.pop()
+  await w.request('guard.refresh')
+  f.agents.push(f.agent)
+  f.writeDoc()
+  let partial = true
+  // The 1.4.328 host schema strips unknown fields from agents.list.
+  f.host.respond('workspace.list', () => ({
+    workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+      path: f.path, branch: 'main', hostId: 'local' }], truncated: partial
+  }))
+  const waiting = await w.request('guard.refresh')
+  assert.ok(waiting.lastError)
+  assert.equal(waiting.recent.length, 0)
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  partial = false
+  await w.request('guard.refresh')
+  await w.request('guard.refresh')
+  assert.equal(f.host.callsOf('agent.launch').length, 1)
+  await w.deactivate()
+})
+
+for (const surface of ['cli', 'chat']) {
+  test('old shortfall follows the original thread across restart, tab removal, completion: ' + surface, async () => {
+    const f = makeFixture({ rounds: 18, userTurns: 1, tokens: 12_000, ageMs: 7_200_000 })
+    if (surface === 'chat') f.agent.terminalId = null
+    f.agent.state = 'done'
+    let focused = 0
+    f.host.respond('workspace.open', { opened: true })
+    f.host.respond('terminal.focus', { focused: true })
+    const mount = () => mountWorker({ default: orca => startWorker(orca, {
+      openPanel: async () => {}, launch: async () => { throw Error() },
+      focusChat: async (path, id) => { focused++; return path === f.path && id === cliThread }
+    }), deactivate }, { host: f.host })
+    const w = await mount()
+    const card = (await w.request('guard.snapshot')).finished[0]
+    assert.equal(card.followUp, true)
+    const ref = { key: card.key, rolloutId: cliThread, stateStartedAt: card.stateStartedAt, lastEventAt: card.lastEventAt }
+    assert.ok((await w.request('guard.locate', ref)).focused)
+    assert.equal(f.host.callsOf('terminal.focus').length, surface === 'cli' ? 1 : 0)
+    assert.equal(focused, surface === 'chat' ? 1 : 0)
+    await w.deactivate()
+    f.agents.pop()
+    const next = await mount()
+    const old = (await next.request('guard.snapshot')).finished[0]
+    assert.equal(old.detached, true)
+    assert.equal((await next.request('guard.locate', { ...ref, key: old.key })).focused, false)
+    f.addLog(cliThread, 20, 2)
+    assert.equal((await next.request('guard.refresh')).finished.length, 0)
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(f.host.callsOf('agent.launch').length, 0)
+    await next.deactivate()
+  })
+}
+
+test('a shortfall cannot return from the archive after reaching the hard limit', async () => {
+  const f = makeFixture({ rounds: 12, tokens: 12_000, userTurns: 1 })
+  f.agent.state = 'done'
+  const w = await mountWorker(workerModule, { host: f.host })
+  assert.equal((await w.request('guard.snapshot')).finished[0].followUp, true)
+  f.addLog(cliThread, 100, 1)
+  const hard = (await w.request('guard.refresh')).finished[0]
+  assert.equal(hard.rounds, 100)
+  assert.ok(!hard.followUp)
+  const saved = f.host.data().storage['guard.state.v1'] as { followUps: object }
+  assert.equal(Object.keys(saved.followUps).length, 0)
+  await w.deactivate()
+})
+
+test('clearing a shortfall is durable, stale-safe and does not ignore the next task', async () => {
+  const f = makeFixture({ rounds: 8, tokens: 12_000, interrupted: true })
+  f.agent.state = 'done'
+  const w = await mountWorker(workerModule, { host: f.host })
+  const c = (await w.request('guard.snapshot')).finished[0]
+  const ref = { key: c.key, rolloutId: cliThread, stateStartedAt: c.stateStartedAt, lastEventAt: c.lastEventAt }
+  assert.equal((await w.request('guard.dismissFollowUp', { ...ref, lastEventAt: 1 })).finished.length, 1)
+  assert.equal((await w.request('guard.dismissFollowUp', ref)).finished.length, 0)
+  let partial = true
+  f.host.respond('workspace.list', () => ({
+    workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+      path: f.path, branch: 'main', hostId: 'local' }], truncated: partial
+  }))
+  const waiting = await w.request('guard.refresh')
+  assert.ok(waiting.lastError)
+  assert.equal(waiting.finished.length, 0)
+  partial = false
+  await w.deactivate()
+  const again = await mountWorker(workerModule, { host: f.host })
+  assert.equal((await again.request('guard.snapshot')).finished.length, 0)
+  f.agent.state = 'working'
+  assert.equal((await again.request('guard.refresh')).active[0].ignored, false)
+  await again.deactivate()
+})
+
+for (const mode of ['unique', 'duplicate', 'ambiguous', 'stale', 'missing', 'changed-workspace',
+  'new-turn', 'disabled', 'reused-index', 'minimized', 'incomplete', 'other-agent', 'dismissed']) {
+  test('native Chat navigation uses only a verified local tab parent: ' + mode, async () => {
+    const f = makeFixture({ rounds: 9, tokens: 20_000 })
+    f.agent.terminalId = null
+    f.agent.state = 'done'
+    f.host.respond('workspace.open', { opened: true })
+    const place = { kind: 'chat', agent: 'codex', orcaSessionId: cliInstance, hostId: 'local', state: 'done',
+      paneKey: 'pane', worktreeId: 'worktree', title: 'Review report' }
+    let clicked = 0, reads = 0
+    const run: CliRunner = async args => {
+      if (args[1] === 'list') return { truncated: false, agents: mode === 'duplicate' ? [place, place] : [place] }
+      if (args[1] === 'show') return { kind: 'chat', orcaSessionId: cliInstance,
+        places: [{ ...place, agent: mode === 'other-agent' ? 'other' : 'codex' }] }
+      assert.equal(args[0], 'computer')
+      assert.ok(args.includes('--no-screenshot') && args.includes('Orca'))
+      const tab = '  13 sortable Review report 关闭选项卡 Review report'
+      const treeText = (mode === 'reused-index' ? '13' : '14') + ' button 关闭选项卡 Review report\n' +
+        (mode === 'missing' ? '' : tab) +
+        (mode === 'ambiguous' ? '\n' + tab : '')
+      if (args[1] === 'click') {
+        assert.equal(args.at(-1), '13')
+        assert.equal(args.at(-3), '8')
+        clicked++
+      }
+      if (mode === 'changed-workspace') f.host.respond('workspace.readContext', null)
+      if (mode === 'dismissed') await dismiss()
+      return { snapshot: { treeText, app: { bundleId: 'Orca' }, window: { id: 8, isMinimized: mode === 'minimized' },
+        truncation: { truncated: mode === 'incomplete' }, disabledElementIndexes: mode === 'disabled' ? [13] : [] } }
+    }
+    let dismiss: () => Promise<unknown>
+    const worker = await mountWorker({ default: orca => startWorker(orca, desktopActions(orca, run, () =>
+      [{ chatId: cliInstance, threadId: cliThread, worktreeId: 'worktree', turnAt: mode === 'new-turn' ? ++reads : 1,
+        fence: mode === 'stale' ? ++reads : 2 }])), deactivate }, { host: f.host })
+    const c = (await worker.request('guard.snapshot')).finished[0]
+    assert.equal(clicked, 0)
+    assert.equal(f.host.callsOf('workspace.open').length, 0)
+    const ref = { key: c.key, stateStartedAt: c.stateStartedAt, lastEventAt: c.lastEventAt, rolloutId: cliThread }
+    dismiss = () => worker.request('guard.dismissFollowUp', ref)
+    const result = await worker.request('guard.locate', ref)
+    assert.equal(result.focused, mode === 'unique')
+    assert.equal(clicked, mode === 'unique' ? 1 : 0)
+    assert.equal(f.host.callsOf('agent.launch').length, 0)
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
     await worker.deactivate()
   })
 }
