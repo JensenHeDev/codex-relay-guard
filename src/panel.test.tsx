@@ -60,6 +60,53 @@ test('renders empty state and launches a new relay-norm Codex task', async () =>
   assert.deepEqual(view.refusals, [])
 })
 
+test('fresh snapshots clear a failed hot reload request and preserve actual monitor failures', async () => {
+  const error = 'guard.snapshot answered with a non-JSON value'
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => { throw new Error(error) },
+    'guard.refresh': () => makeSnapshot()
+  } })
+  view = await mount(panelModule, { host })
+  assert.ok(JSON.stringify(view.tree()).includes(error))
+  await view.post('guard.updated', makeSnapshot({ lastError: '本地日志暂不可用' }))
+  assert.ok(view.find({ text: '本地日志暂不可用' }))
+  assert.equal(JSON.stringify(view.tree()).includes(error), false)
+  await view.post('guard.updated', makeSnapshot())
+  assert.equal(JSON.stringify(view.tree()).includes('监控提示'), false)
+})
+
+test('successful push does not hide an unrelated action error', async () => {
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => makeSnapshot(),
+    'guard.setSetting': () => { throw new Error('设置保存失败') }
+  } })
+  view = await mount(panelModule, { host })
+  await view.toggle({ label: '自动守护' })
+  assert.ok(JSON.stringify(view.tree()).includes('设置保存失败'))
+  await view.post('guard.updated', makeSnapshot())
+  assert.ok(JSON.stringify(view.tree()).includes('设置保存失败'))
+})
+
+test('exposes the phone report location, launch mode and sync errors in the panel', async () => {
+  const snapshot = makeSnapshot({ mobile: 'ready' })
+  const changes: unknown[] = []
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snapshot,
+    'guard.setSetting': input => { changes.push(input); return snapshot }
+  } }) })
+  assert.ok(view.find({ text: '手机可对话' }))
+  await view.toggle({ label: '优先原生 Chat' })
+  await view.toggle({ label: '手机端窗口摘要' })
+  assert.deepEqual(changes, [{ key: 'launchSurface', value: 'terminal' }, { key: 'mobileReport', value: false }])
+  assert.ok(view.find({ text: '手机摘要 · Codex Relay Guard / Status.md' }))
+  await view.post('guard.updated', makeSnapshot({ mobile: 'error',
+    settings: { ...DEFAULT_SETTINGS, launchSurface: 'terminal' } }))
+  assert.ok(view.find({ text: '新窗口用 CLI' }))
+  assert.ok(view.find({ text: '手机摘要更新失败，请核对目录和文件' }))
+  assert.equal(view.find({ text: '手机摘要 · Codex Relay Guard / Status.md' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
 test('an unconfirmed launch closes the form and shows the warning and review badge', async () => {
   let launches = 0
   const snapshot = makeSnapshot({

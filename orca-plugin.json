@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "icon": "assets/icon.png",
-  "description": "全局监控本机 Codex 会话与用量，提供 Pirten 轮数护栏、本地性能与合规估算。支持原生 Chat 和 CLI 终端双路径刹车，核验 HANDOFF.md 后自动接力。",
+  "description": "全局监控本机 Codex 会话与用量，提供 Pirten 轮数护栏、本地性能与合规估算。原生 Chat 优先接力，支持 CLI 刹车和手机端窗口摘要。",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -71,7 +71,7 @@
       {
         "key": "autoRelay",
         "title": "自动开新窗接力",
-        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新终端。短问答仅手动接力。",
+        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新窗口。短问答仅手动接力。",
         "type": "boolean",
         "default": true
       },

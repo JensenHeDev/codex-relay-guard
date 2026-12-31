@@ -52,6 +52,7 @@ const snapshotAtom = atom<GuardSnapshot | null>(null)
 const loadingAtom = atom<boolean>(true)
 const refreshingAtom = atom<boolean>(false)
 const actionErrorAtom = atom<string | null>(null)
+const snapshotErrorAtom = atom<string | null>(null)
 const actionNoticeAtom = atom<{ message: string; warning?: boolean } | null>(null)
 const busyKeyAtom = atom<string | null>(null)
 
@@ -68,6 +69,7 @@ const recentOpenAtom = atom('recentOpen', false, { persist: 'plugin' })
 const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
 function applySnapshot(snap: GuardSnapshot): void {
+  set(snapshotErrorAtom, null)
   set(snapshotAtom, snap)
   set(loadingAtom, false)
   const currentWs = read(selectedWorkspaceAtom)
@@ -78,13 +80,16 @@ function applySnapshot(snap: GuardSnapshot): void {
 
 async function fetchSnapshot(refresh = false): Promise<void> {
   if (refresh) set(refreshingAtom, true)
-  set(actionErrorAtom, null)
+  const previous = read(snapshotAtom)
   try {
     const snap = await plugin.request(refresh ? 'guard.refresh' : 'guard.snapshot')
     applySnapshot(snap)
   } catch (err) {
-    set(loadingAtom, false)
-    set(actionErrorAtom, err instanceof Error ? err.message : String(err))
+    // A newer push can win the race with a failed request during hot reload.
+    if (read(snapshotAtom) === previous) {
+      set(loadingAtom, false)
+      set(snapshotErrorAtom, err instanceof Error ? err.message : String(err))
+    }
   } finally {
     set(refreshingAtom, false)
   }
@@ -101,10 +106,10 @@ async function toggleEnabled(next: boolean): Promise<void> {
   }
 }
 
-async function toggleAutoRelay(next: boolean): Promise<void> {
+async function changeOption(key: 'autoRelay' | 'launchSurface' | 'mobileReport', value: boolean | 'chat' | 'terminal'): Promise<void> {
   set(actionErrorAtom, null)
   try {
-    const snap = await plugin.request('guard.setSetting', { key: 'autoRelay', value: next })
+    const snap = await plugin.request('guard.setSetting', { key, value })
     applySnapshot(snap)
   } catch (err) {
     set(actionErrorAtom, err instanceof Error ? err.message : String(err))
@@ -550,7 +555,7 @@ function renderSessionCard(
       ) : null}
 
       {item.brakeTurns ? <Text size="xs" tone="warning">{`用户记录含 ${item.brakeTurns} 次刹车，不能据此确认真实交互。`}</Text> : null}
-      {item.binding === 'launch' ? <Text size="xs" muted>已核验接力终端与启动标记</Text> : null}
+      {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? '已核验接力终端与启动标记' : '已核验 Chat 回执与线程'}</Text> : null}
       {item.healthReason ? (
         <Text
           size="xs"
@@ -642,7 +647,7 @@ function renderRecentRow(rec: RelayRecord) {
       </Row>
       <Row justify="between" align="center" gap="xs">
         <Text size="xs" muted>
-          {rec.rounds}轮 · {ctxK}K{rec.chainCount > 0 ? ` · 第${rec.chainCount}次接力` : ''}
+          {rec.surface === 'chat' ? 'Chat · ' : rec.fallback ? '降级 CLI · ' : ''}{rec.rounds}轮 · {ctxK}K{rec.chainCount > 0 ? ` · 第${rec.chainCount}次接力` : ''}
         </Text>
         <Row gap="xs" align="center">
           <RelativeTime at={rec.completedAt} format="short" muted />
@@ -689,6 +694,7 @@ export default function Panel() {
   const loading = read(loadingAtom)
   const refreshing = read(refreshingAtom)
   const actionError = read(actionErrorAtom)
+  const monitorError = read(snapshotErrorAtom) ?? snapshot?.lastError
   const actionNotice = read(actionNoticeAtom)
   const busyKey = read(busyKeyAtom)
   const showNewTask = read(showNewTaskAtom)
@@ -782,12 +788,22 @@ export default function Panel() {
             label="自动开窗接力"
             checked={settings.autoRelay}
             disabled={!settings.enabled}
-            onChange={(checked) => void toggleAutoRelay(checked)}
+            onChange={(checked) => void changeOption('autoRelay', checked)}
           />
           <Text size="xs" muted>
             {settings.defaultModel}
           </Text>
         </Row>
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Switch label="优先原生 Chat" checked={settings.launchSurface === 'chat'}
+            onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
+          <Text size="xs" muted>{settings.launchSurface === 'chat' ? '手机可对话' : '新窗口用 CLI'}</Text>
+        </Row>
+        <Switch label="手机端窗口摘要" checked={settings.mobileReport}
+          onChange={v => void changeOption('mobileReport', v)} />
+        {snapshot?.mobile === 'ready' ? <Text size="xs" muted>手机摘要 · Codex Relay Guard / Status.md</Text> :
+          snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">手机摘要更新失败，请核对目录和文件</Text> :
+          snapshot?.mobile === 'missing' ? <Text size="xs" muted>手机摘要 · 尚未添加专用文件夹</Text> : null}
         <Text size="xs" muted>合格线 · 用户 ≥2 轮，助手 15–100 轮</Text>
         <Text size="xs" muted>刹车后续发 · 85 轮或 225K 仅再提醒一次</Text>
       </Box>
@@ -845,9 +861,9 @@ export default function Panel() {
       ) : null}
 
       {/* Feedback callouts */}
-      {actionError || snapshot?.lastError ? (
+      {actionError || monitorError ? (
         <Callout tone="danger" title="监控提示" icon="error">
-          <Text size="xs">{actionError ?? snapshot?.lastError}</Text>
+          <Text size="xs">{actionError ?? monitorError}</Text>
         </Callout>
       ) : null}
 

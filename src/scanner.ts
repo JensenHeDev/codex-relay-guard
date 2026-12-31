@@ -425,7 +425,7 @@ export class RolloutIndex {
     const fresh = await readMeter(target, new Map())
     if (!fresh || !sameFile(fresh, target) || !await unchanged(fresh)) return false
     const evidence = ({ meter: m, cursor: { counting: c } }: RolloutCacheEntry) => [
-      m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId,
+      m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId, m.meta?.timestamp, m.meta?.otherProvider,
       c.launchId, c.taskAt, c.completedAt, m.userTurns, m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
       m.ended, m.compacted, m.failed, m.turnFailure, m.interrupted, m.abnormal,
       c.closedGuard, c.followupTo, c.followupAt, c.lastTaskId, c.awaitingSnapshot, c.pendingTokens, c.closed, c.invalidLine

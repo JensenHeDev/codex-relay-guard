@@ -32,6 +32,10 @@ declare module 'node:fs' {
 
 declare module 'node:fs/promises' {
   export interface FileStat { mtimeMs: number; ctimeMs: number; size: number; ino: number; birthtimeMs: number; isFile(): boolean }
+  export function lstat(path: string): Promise<FileStat & { isDirectory(): boolean; isSymbolicLink(): boolean }>
+  export function writeFile(path: string, data: string, options: { flag: 'wx'; mode: number }): Promise<void>
+  export function rename(from: string, to: string): Promise<void>
+  export function unlink(path: string): Promise<void>
   export function stat(path: string): Promise<FileStat>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function readdir(path: string, options: { withFileTypes: true }): Promise<{

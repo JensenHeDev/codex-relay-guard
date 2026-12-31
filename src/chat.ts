@@ -39,7 +39,7 @@ export function readLocalLinks(ids: string[]): ChatLink[] {
   if (process.platform !== 'win32' || !base || !/^[a-z]:[\\/]/i.test(base)) return []
   const sqlite = process.getBuiltinModule?.('node:sqlite')
   if (!sqlite) return []
-  // Indexed point reads only at brake time, no busy wait or database creation.
+  // Indexed point reads at first binding or brake time, no busy wait or database creation.
   const db = new sqlite.DatabaseSync(join(base, 'Orca', 'agent-session-domain.db'), { readOnly: true })
   try {
     const statement = db.prepare(projection)
@@ -68,8 +68,8 @@ export interface ChatReply {
   orcaSessionId?: string
   status?: string
   requestId?: string
-  outcome?: string | { kind?: string; handle?: string }
-  receipt?: { detail?: string; orcaSessionId?: string; requestId?: string; delivery?: string }
+  outcome?: string | { kind?: string; handle?: string; sessionId?: string }
+  receipt?: { mode?: string; detail?: string; orcaSessionId?: string; requestId?: string; delivery?: string }
 }
 
 export const uuid = (id: unknown): id is string =>

@@ -1,8 +1,8 @@
-# Codex Relay Guard 0.4.0
+# Codex Relay Guard 0.5.0
 
 ![盾牌与仪表盘图标](assets/icon.png)
 
-Orca 原生侧栏插件，用于查看本机 Codex 窗口的轮数、上下文峰值和最后活动时间。达到阈值时，插件向绑定的原生 Chat 或 Codex CLI 终端发送收尾提醒，请当前代理写入 `HANDOFF.md`。只有确认交接有效、原窗口结束且允许接力时，才在同一工作区启动新 Codex 终端。
+Orca 原生侧栏插件，用于查看本机 Codex 窗口的轮数、上下文峰值和最后活动时间。达到阈值时，插件向绑定的原生 Chat 或 Codex CLI 终端发送收尾提醒，请当前代理写入 `HANDOFF.md`。只有确认交接有效、原窗口结束且允许接力时，才在同一工作区启动新 Codex 窗口。0.5.0 默认优先原生 Chat，配对手机还可从专用工作区查看窗口摘要。
 
 适配 Orca 桌面版，开发和验收使用 Windows 上的 Orca 1.4.328。采用 Manifest v2、`trusted-worker`、原生 `components` 和 `orca.storage`。代码按 MIT 许可发布。
 
@@ -26,13 +26,37 @@ orca plugin open local.codex-relay-guard --panel codex-relay-guard --json
 
 **首次启用前请留意其他窗口。** 默认启用自动守护和自动开窗，符合条件的本地 Codex Chat 和 CLI 终端可能收到交接提醒。需要只读观察时关闭“自动守护”。若只想让窗口生成交接文件，关闭“自动开窗接力”。
 
+## 从 Orca 手机端使用
+
+**看对话和继续提问**。在配对到这台桌面的 Orca 手机端打开 Threads 或原工作区，选中新接力的 Codex 标签页，使用 Chat UI。快捷任务也默认走这条路径。首条任务、助手输出和后续追问由 Orca 原生会话保存和同步。每次接力创建独立对话，旧窗口保留原记录，插件不会复制旧对话历史。若看到了“降级 CLI”，长按该标签页切换到 Terminal 查看滚动记录。升级前已打开的终端仍是终端。
+
+**看全局水位**。在手机工作区列表中打开 **Codex Relay Guard → Files → Status.md**。顶部是桌面本地更新时间和常规阈值。每个窗口按项目、分支、Chat 或 CLI、标识末六位区分，显示助手轮、用户轮和上下文峰值（Token）。优先列出高水位、异常和停滞，标明刹车、终极提醒、估算、日志不全、压缩或缺工具返回。破折号表示尚无可靠读数。最近接力区列出 10 分钟内最多 5 条结果，包括降级和投递待核对。不要根据摘要重发任务。
+
+首次配置时，在运行插件的本机将专用空目录作为普通文件夹项目加入 Orca。已添加的机器无需重复操作。Windows 示例为
+
+```powershell
+$folder = Join-Path $HOME 'Codex Relay Guard'
+if (!(Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder | Out-Null }
+orca repo add --path $folder --kind folder --environment local --json
+```
+
+- 手机访问沿用 [Orca 官方配对与文件浏览](https://orca.dev/docs/mobile)。插件只向已登记的本机主目录下这个固定文件夹写入摘要。桌面侧栏显示同步状态。若手机预览没有自动刷新，请退出文件再打开。超过 2 分钟没有更新时间，请检查桌面在线状态、插件状态和目录权限。
+- 摘要复用守护扫描，常规变动合并后最快每 10 秒写一次，无变化约每 60 秒更新时间。实际延迟还受轮询间隔影响。写入出错后退避 30 秒，独立于刹车。不会另起轮询、监听端口、上传文件、修改业务仓库、重命名窗口或发送监控消息。
+- 正常结束保留 5 分钟，异常按最后事件保留 10 分钟，包括桌面待核对列表会省略的正常达标窗口。只要观察到结束，关闭标签页后在本次 Worker 生命周期内仍短暂可查。未观察到结束就消失的窗口不推测为已完成。手机摘要仅供查看，不参与授权或去重。
+- 项目和分支短名对有该工作区访问权的人可见。摘要不写标题、正文、工具参数、原始日志、完整路径、完整会话 ID 或启动标记。不要编辑生成文件。关闭守护侧栏里的“手机端窗口摘要”后，下次正常扫描会把本插件的文件替换成关闭提示并停止更新。直接停用插件或移除工作区会保留上次快照。
+
 ## 面板与设置
 
+- “优先原生 Chat”和“手机端窗口摘要”默认打开，两个选择保存在插件私有存储中，清空历史不会重置它们。
 - 点击底部 Codex 状态栏项打开守护侧栏。卡片显示项目、分支、健康状态、用户轮数、助手轮数、工具次数、上下文和活动时间。可定位终端、查看交接文件、手动刹车或忽略单个窗口。
 - 已结束的异常中断卡片按最后事件时间保留 10 分钟，期间可点“清除卡片”。只移除显示，不删除工作区、不关闭终端、不启动接力。会话恢复工作或发生新事件后可再次显示。仍在运行的异常不会因超时被隐藏。
 - “新建接力任务”在指定本地工作区发起带交接规范的任务。项目级接力托管期间不允许快捷启动。暂停自动守护期间，用户仍可主动发起手动操作。
 - 默认阈值为助手 75 轮或 150K 上下文，任一达到即可触发。75 轮给 100 轮硬上限预留 25 轮，已有的 50 轮等显式设置继续生效。每 5 秒轮询一次，工作中连续 5 分钟无新事件时提示疑似停滞。每条链最多自动接力 6 次。可在插件设置中调整阈值、轮询间隔、通知、模型和推理档位。
 - 进度条相对于配置的警戒线。上下文取 `last_token_usage.total_tokens` 的历史峰值。
+
+### 热重载后的监控提示
+
+Worker 在发送前移除快照中的未定义字段。插件更新期间若请求短暂失败，收到下一份有效快照后，侧栏自动清除请求错误。仍在发生的监控异常会按最新快照继续显示。后台刷新不会抹掉手动操作失败或投递待核对提示。
 
 ### 疑似停滞
 
@@ -103,7 +127,7 @@ orca plugin open local.codex-relay-guard --panel codex-relay-guard --json
 
 ## 交接规则
 
-1. Worker 通过 `workspace.list` 和 `agents.list` 发现本地窗口，按工作区路径及会话 ID 关联近期的 Codex JSONL。仅凭目录推测的结果仅用于显示。没有绑定终端、会话不明、等待用户确认、已中断或已被忽略的窗口不会自动收到刹车。同目录已有窗口正在交接时暂缓其他刹车。检测到有效的 `.codex-relay/running` 时让项目级接力优先。
+1. Worker 通过 `workspace.list` 和 `agents.list` 发现本地窗口，按工作区路径及会话 ID 关联近期的 Codex JSONL。仅凭目录推测的结果仅用于显示。没有安全投递渠道、会话不明、等待用户确认、已中断或已被忽略的窗口不会自动收到刹车。同目录已有窗口正在交接时暂缓其他刹车。检测到有效的 `.codex-relay/running` 时让项目级接力优先。
 2. 发送前按顺序保存守护记录和待发送状态，复核所有本地工作区的会话绑定。CLI 终端使用 `terminal.sendText`，原生 Chat 使用下文的引导接口。仅在确认尚未尝试发送时解除本次预留。已发送但回执不明时保持线程级去重，重启或切换界面后也不会自动重发。已消失的普通窗口记录在完整扫描确认持续缺席 10 分钟后回收，投递记录独立保留。去重记录损坏时暂停自动操作。
 3. 窗口变为 `done` 后，插件检查根目录 `HANDOFF.md` 的修改时间是否晚于刹车前的版本。首行须匹配项目名和有效阶段号。有效的 `DONE` 或 `BLOCKED` 结束接力并记录结果。无法识别的首行不会被视作 `CONTINUE`。
 4. `CONTINUE` 还需原样保留本次刹车提供的唯一标记，以及下面四节非空内容。标记用来区分不同窗口的交接文件。下例仅展示格式，不可复用示例标记。
@@ -142,12 +166,12 @@ orca plugin open local.codex-relay-guard --panel codex-relay-guard --json
 Windows 默认配置下，插件先通过本地 `agent list --worktree path:…` 查找候选，再以只读方式查询 `%APPDATA%/Orca/agent-session-domain.db` 中候选的当前线程关联、工作区和运行代次，最后用 `agent show` 确认唯一的本地运行位置。只取身份元数据，不读取消息表。该索引属于 Orca 内部结构，当前适配 v2。数据库不可用、运行时缺少内置 SQLite、结构变化、存在歧义或切换会话时，插件停止投递。不会按标题猜测，也不会自动打开替代窗口。
 
 - 普通 `agent send` 会在当前回合后排队。刹车使用 `agent send orca_session_id:… <提醒> --now` 引导当前回合，发送前再次核对线程、运行代次及当前回合时间。回执须为 `accepted`，含匹配的 Chat ID、有效请求 ID 和 `admitted_queued` 引导入队记录。接收不代表已读。CLI 没有把绑定检查和发送合并为同一原子操作，仍应避免在投递瞬间清空对话。
-- Chat 自动接力额外要求本地日志正常收尾，以及 `agent wait` 对同一请求返回匹配会话的 `done/success`。超时、回执丢失、标识冲突或来源不明均留待人工处理。等待回执和读取终端列表后会再次核对原窗口、日志及交接文件状态，原窗口恢复工作时取消启动。接力目标沿用原有 Codex CLI 终端。
+- Chat 自动接力额外要求本地日志正常收尾，以及 `agent wait` 对同一请求返回匹配会话的 `done/success`。超时、回执丢失、标识冲突或来源不明均留待人工处理。等待回执和读取终端列表后会再次核对原窗口、日志及交接文件状态，原窗口恢复工作时取消启动。接力目标默认请求原生 Chat。
 - 插件只使用现有 8 项权限，调用本地 CLI 时强制指定 `--environment local`。原生 Chat 依赖上述 Windows 本机环境，CLI 终端仍走 Host API。请在更新前核对所有活跃会话。已设置的阈值继续生效，默认仍为 75 轮或 150K。
 
 ## 启动方式与权限
 
-Orca 1.4.328 的 Worker `agent.launch` 不接受模型和推理档位参数。插件调用本地官方 `orca agent launch`，显式传递 `--surface terminal --model gpt-6.3-astra --effort xhigh` 及工作区路径，另用 `orca plugin open` 定位侧栏。参数通过 Node 的 `execFile` 分开传入，关闭 shell。模型参数仅应用于新终端，实际可用性取决于本机 Codex 配置和模型支持。不会更改已有窗口模型、执行上下文压缩、设置代理或拦截请求。
+Orca 1.4.328 的 Worker `agent.launch` 不接受模型和推理档位参数。插件调用本地官方 `orca agent launch`，默认显式传递 `--surface chat --model gpt-6.3-astra --effort xhigh` 及工作区路径，另用 `orca plugin open` 定位侧栏。参数通过 Node 的 `execFile` 分开传入，关闭 shell。模型参数仅应用于新窗口，实际可用性取决于本机 Codex 配置和模型支持。不会更改已有窗口模型、执行上下文压缩、设置代理或拦截请求。
 
 Worker 优先使用 `ORCA_CLI_COMMAND` 指向的本机官方 CLI 绝对路径，否则在应用资源目录的 `bin` 中查找。此版本不接管远程或 WSL 工作区。
 
@@ -155,11 +179,14 @@ Worker 优先使用 `ORCA_CLI_COMMAND` 指向的本机官方 CLI 绝对路径，
 
 快捷启动和自动接力都只发起一次启动。Orca 1.4.328 的独立 `orca agent launch --json` 将回执字段直接放在 `result` 中。插件也兼容 `result.launch` 包装格式。只有 CLI 正常退出且顶层 `ok` 为 `true` 时才解析投递证据。若两层同时给出回执字段，保留“待核对”状态，避免把不同层的证据拼成一次成功投递。
 
-- **终端创建**。独立启动命令在 `result.outcome` 中返回 `kind: "terminal"` 和非空 `handle`。旧版主机可能只返回 `result.agentTerminalHandle`，它只能证明终端已创建。若回执丢失或不完整，插件仍检查工作区是否恰好增加一个终端。
+- **原生 Chat**。要求同层 `outcome.kind=structured`、有效的 Orca `sessionId` 和与之完全一致的 `orca_session_id:…` 句柄。首条消息须为 `prompt.delivery=submit`、`prompt.outcome=journaled` 并带非空消息 ID。草稿、冲突、终端投递状态和旧版句柄均不能证明 Chat 入账。入账表明 Orca 已记录首条消息，后续执行和线程绑定另行核验。
+- **后继线程**。按随机启动标记在私有存储中保留入账地址、工作区和链长，容许日志延迟和重启。要求主日志首条真实输入、启动时间、来源、唯一本地线程、工作区、文件身份与只读 Chat 索引吻合，才继承链长。刹车前另按上文复核当前运行位置和原始地址。标记不符、地址改变或回执不明时禁止凭启动记录投递，不按同目录的终端增量认领 Chat。
+- **降级**。仅接受宿主在同一次启动中明确返回的终端。拒绝、超时、无回执或不支持 Chat 时不发起第二次启动。确需旧路径时，可事先在守护侧栏关闭“优先原生 Chat”，仅影响之后的新窗口。
+- **终端创建**。独立启动命令在 `result.outcome` 中返回 `kind: "terminal"` 和非空 `handle`。旧版主机可能只返回 `result.agentTerminalHandle`，它只能证明终端已创建。显式终端模式下，若回执丢失或不完整，仍检查工作区是否恰好增加一个终端。
 - **任务投递**。仅当终端回执完整且同层的 `prompt.outcome` 为 `handed-to-terminal` 或 `journaled` 时确认投递。独立启动命令读取 `result.prompt.outcome`。`unconfirmed`、字段缺失或未知值均需核对。投递回执不能证明任务已执行完成。
 - **唯一绑定**。启动前的 `terminal.list` 不完整时停止启动。启动后只有同一工作区的完整列表中恰好新增一个终端，才记录它的主机 ID。CLI 句柄不能替代主机 ID。明确返回聊天窗口时不绑定终端。并发新增多个终端、列表截断或读取失败时不猜测归属。
 
-三项都确认后才显示成功。若显示“待核对”，请先查看工作区中已创建的窗口和任务内容，**勿重复启动**。快捷启动会收起表单，投递未确认时保留本次输入。自动接力在启动前保存已处理标记，刷新或重启 Worker 都不会针对同一次交接重新启动。确认已创建终端或仅观察到唯一新增终端时，接力记录计数加一。只有唯一绑定的后继终端才继承该计数。无法唯一绑定时，请人工核对接力次数。
+终端路径需确认创建、投递和唯一新增的主机终端。若显示“待核对”，请先查看工作区中已创建的窗口和任务内容，**勿重复启动**。快捷启动会收起表单，投递未确认时保留本次输入。自动接力在启动前保存已处理标记，刷新或重启 Worker 都不会针对同一次交接重新启动。确认 Chat 地址、已创建终端或在终端模式下观察到唯一新增终端时，接力记录计数加一。只有核验后的 Chat 或唯一绑定的后继终端继承该计数。无法唯一绑定时，请人工核对接力次数。
 
 ### 权限范围
 
@@ -191,7 +218,7 @@ orca plugin check . --json
 真实场景截图要求 Orca 桌面窗口已最小化或隐藏。以下命令在原生渲染器中重放合成场景，无需批准或安装插件。截图后检查实际画面、主题、内容边界和回放返回的错误，避免误收前一帧。
 
 ```powershell
-foreach ($scene in 'window_review', 'local_overview', 'compliance_details', 'compliance_calibrated', 'chat_starting', 'pirten_thresholds', 'interrupted_done', 'empty') {
+foreach ($scene in 'mobile_chat', 'window_review', 'local_overview', 'compliance_details', 'compliance_calibrated', 'chat_starting', 'pirten_thresholds', 'interrupted_done', 'empty') {
   foreach ($theme in 'dark', 'light') {
     orca plugin shot . --scenario $scene --theme $theme --width 340 --out ".orca/shots/$scene-$theme.png" --json
   }
@@ -199,7 +226,7 @@ foreach ($scene in 'window_review', 'local_overview', 'compliance_details', 'com
 orca plugin inspect . --json
 ```
 
-`plugin check` 还包含使用 Worker 默认空主机的 `worker_idle` 和展示“待核对”记录的 `unconfirmed_relay` 场景。匿名测试覆盖独立启动与包装格式、异常 JSON、冲突回执、两种投递结果、旧版句柄、回执缺失、并发新增、终端列表异常及重启后的去重和计数。场景重放和模拟启动测试无法验证真实账号的模型可用性或外部服务响应。本地安装的插件副本不会随源码更新。
+`plugin check` 还包含使用 Worker 默认空主机的 `worker_idle` 和展示“待核对”记录的 `unconfirmed_relay` 场景。匿名测试覆盖手机摘要的脱敏、节流、留存与文件冲突，Chat 首条入账、线程绑定、地址变化、接力上限，以及独立启动与包装格式、异常 JSON、冲突回执、两种投递结果、旧版句柄、回执缺失、并发新增、终端列表异常及重启后的去重和计数。场景重放和模拟启动测试无法验证真实账号的模型可用性或外部服务响应。本地安装的插件副本不会随源码更新。
 
 ## 许可
 

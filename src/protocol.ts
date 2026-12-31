@@ -28,6 +28,8 @@ export type LogLevel = 'info' | 'warning' | 'danger' | 'success'
 export interface GuardSettings {
   enabled: boolean
   autoRelay: boolean
+  launchSurface: 'chat' | 'terminal'
+  mobileReport: boolean
   warningRounds: number
   warningTokensK: number
   stallMinutes: number
@@ -101,6 +103,9 @@ export function windowReview(s: MonitoredSession) {
 }
 
 export interface LaunchReceipt {
+  surface?: 'chat' | 'terminal'
+  chatId?: string
+  fallback?: boolean
   instance?: string
   terminalCreated: boolean
   promptDelivered: boolean
@@ -123,6 +128,8 @@ export interface RelayRecord {
   outcome: RelayOutcome
   handoffStatus: HandoffStatus
   relayedToTerminalId: string | null
+  surface?: 'chat' | 'terminal'
+  fallback?: boolean
   chainCount: number
   completedAt: number
 }
@@ -194,6 +201,7 @@ export function recentCompliance(samples: readonly ComplianceSample[], since = 0
 }
 
 export interface GuardSnapshot {
+  mobile?: 'off' | 'missing' | 'ready' | 'error'
   metrics?: LocalMetrics
   settings: GuardSettings
   active: MonitoredSession[]
@@ -209,6 +217,8 @@ export interface GuardSnapshot {
 export const DEFAULT_SETTINGS: GuardSettings = {
   enabled: true,
   autoRelay: true,
+  launchSurface: 'chat',
+  mobileReport: true,
   warningRounds: 75,
   warningTokensK: 150,
   stallMinutes: 5,

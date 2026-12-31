@@ -1,5 +1,6 @@
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { uuid } from './chat'
+import { MobileReport } from './mobile'
 import { markedPrompt, observeCli, provenCli, sameDirectory, type CliLaunch } from './cli'
 import type { ChatLink } from './chat'
 import { RolloutIndex, completeRollout, matchRolloutForWorkspaceAgent, unchanged, type RolloutCacheEntry } from './scanner'
@@ -63,6 +64,7 @@ interface PersistedSessionState {
   warnedAt: number | null
   marker?: string
   cliLaunch?: CliLaunch
+  chatLaunchMarker?: string
   observedId?: string
   viaLaunch?: boolean
   warnedUsers?: 'early' | 'done'
@@ -107,7 +109,18 @@ function resumedAfterBrake(d: Defense | undefined, row: RolloutCacheEntry | null
     !!c.followupAt && c.followupAt > d.at && c.followupAt === c.taskAt
 }
 
+interface ChatLaunch {
+  chatId: string
+  workspaceId: string
+  path: string
+  at: number
+  chainCount: number
+  thread?: string
+  fileIdentity?: string
+}
+
 interface PersistedStore {
+  chatLaunches: Record<string, ChatLaunch>
   defenses: Record<string, Defense>
   deliveries: Record<string, true>
   sessions: Record<string, PersistedSessionState>
@@ -121,6 +134,7 @@ export interface GuardEngineOptions {
   now?: () => number
   daysBack?: number
   desktop?: DesktopActions
+  mobile?: MobileReport
 }
 
 // Orca can expose the pane's old start time while a new Chat is binding.
@@ -145,6 +159,7 @@ function stallClock(
 
 function emptyStore(): PersistedStore {
   return {
+    chatLaunches: {},
     defenses: {},
     deliveries: {},
     sessions: {},
@@ -169,6 +184,8 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
   const src = raw ?? {}
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_SETTINGS.enabled,
+    launchSurface: src.launchSurface === 'terminal' ? 'terminal' : 'chat',
+    mobileReport: typeof src.mobileReport === 'boolean' ? src.mobileReport : DEFAULT_SETTINGS.mobileReport,
     autoRelay: typeof src.autoRelay === 'boolean' ? src.autoRelay : DEFAULT_SETTINGS.autoRelay,
     warningRounds: clampInt(src.warningRounds, DEFAULT_SETTINGS.warningRounds, 10, 95),
     warningTokensK: clampInt(src.warningTokensK, DEFAULT_SETTINGS.warningTokensK, 40, 240),
@@ -221,11 +238,18 @@ export function computeUsagePct(rounds: number, contextTokens: number, settings:
 }
 
 function launchWarning(receipt: LaunchReceipt): string | null {
-  if (!receipt.terminalCreated) return '未确认新终端是否已创建，请检查工作区，勿重复启动'
+  if (receipt.surface === 'chat') return receipt.chatId && receipt.promptDelivered ? null :
+    'Chat 地址或首条消息入账未确认，请检查原生对话，勿重复启动'
+  if (!receipt.terminalCreated) return '未确认窗口是否已创建，请检查工作区，勿重复启动'
   if (receipt.promptDelivered && receipt.terminalId) return null
   const delivery = receipt.promptDelivered ? '任务已投递' : '任务投递未确认'
   const binding = receipt.terminalId ? '' : '，无法唯一绑定终端'
-  return `检测到新终端，${delivery}${binding}。请核对已创建的窗口，勿重复启动`
+  return `${receipt.fallback ? '宿主已降级到 CLI，' : ''}检测到新终端，${delivery}${binding}。请核对已创建的窗口，勿重复启动`
+}
+
+function launchLabel(receipt: LaunchReceipt) {
+  return receipt.surface === 'chat' ? '原生 Chat 已入账，等待线程核验' :
+    receipt.fallback ? '宿主已降级到 CLI，请在手机切换至终端' : 'CLI 终端'
 }
 
 export class GuardEngine {
@@ -243,12 +267,15 @@ export class GuardEngine {
 
   private store: PersistedStore = emptyStore()
   private settings: GuardSettings = { ...DEFAULT_SETTINGS }
+  private readonly preferences: Partial<Pick<GuardSettings, 'launchSurface' | 'mobileReport'>> = {}
   private workspaces: WorkspaceOption[] = []
   private activeSessions: MonitoredSession[] = []
   private finishedSessions: MonitoredSession[] = []
   private lastError: string | null = null
   private updatedAt = 0
   private readonly desktop: DesktopActions
+  private readonly mobile: MobileReport
+  private mobileStatus: GuardSnapshot['mobile'] = 'off'
   private readonly workspacePaths = new Map<string, string>()
   private loadPromise: Promise<void> | null = null
   private inFlightCycle: Promise<GuardSnapshot> | null = null
@@ -258,6 +285,7 @@ export class GuardEngine {
 
   constructor(orca: OrcaWorkerApi, options: GuardEngineOptions = {}) {
     this.orca = orca
+    this.mobile = options.mobile ?? new MobileReport()
     this.desktop = options.desktop ?? desktopActions(orca)
     this.getCodexHome = options.codexHome ?? defaultCodexHome
     this.now = options.now ?? (() => Date.now())
@@ -305,6 +333,12 @@ export class GuardEngine {
   }
 
   private async loadState(): Promise<void> {
+    // Panel preferences live outside the safety ledger and survive clearHistory.
+    const [surface, mobile] = await Promise.all([
+      this.orca.storage.get('guard.launchSurface'), this.orca.storage.get('guard.mobileReport')
+    ])
+    if (surface === 'chat' || surface === 'terminal') this.preferences.launchSurface = surface
+    if (typeof mobile === 'boolean') this.preferences.mobileReport = mobile
     await this.reloadSettings()
     try { this.index.restore(await this.orca.storage.get('guard.metrics.v1')) } catch { /* optional cache */ }
     try {
@@ -317,11 +351,17 @@ export class GuardEngine {
         if (!obj.sessions || typeof obj.sessions !== 'object' || Array.isArray(obj.sessions) ||
             (obj.deliveries !== undefined && (!obj.deliveries || typeof obj.deliveries !== 'object' ||
               Array.isArray(obj.deliveries) || Object.values(obj.deliveries).some((v) => v !== true)))) throw Error()
+        if (obj.chatLaunches !== undefined && (!obj.chatLaunches || typeof obj.chatLaunches !== 'object' ||
+            Array.isArray(obj.chatLaunches) || Object.entries(obj.chatLaunches).some(([marker, p]) =>
+              !uuid(marker) || !uuid(p?.chatId) || !p.workspaceId || typeof p.path !== 'string' || !p.path ||
+              !Number.isSafeInteger(p.at) || p.at < 1 || !Number.isSafeInteger(p.chainCount) || p.chainCount < 0 ||
+              ((p.thread !== undefined || p.fileIdentity !== undefined) && (!uuid(p.thread) || !p.fileIdentity))))) throw Error()
         if (obj.defenses !== undefined && (!obj.defenses || typeof obj.defenses !== 'object' ||
             Array.isArray(obj.defenses) || Object.entries(obj.defenses).some(([k, d]) =>
               !obj.deliveries?.[k] || !uuid(d?.marker) || !Number.isFinite(d.at) || d.at <= 0 ||
               !['armed', 'pending', 'sent', 'unknown'].includes(d.status)))) throw Error()
         this.store = {
+          chatLaunches: obj.chatLaunches ?? {},
           defenses: obj.defenses ?? {},
           deliveries: obj.deliveries ?? {},
           sessions: obj.sessions,
@@ -352,9 +392,9 @@ export class GuardEngine {
   async reloadSettings(): Promise<GuardSettings> {
     try {
       const raw = await this.orca.settings.get()
-      this.settings = normalizeSettings(raw)
+      this.settings = normalizeSettings({ ...raw, ...this.preferences })
     } catch {
-      this.settings = { ...DEFAULT_SETTINGS, enabled: false, autoRelay: false }
+      this.settings = { ...DEFAULT_SETTINGS, ...this.preferences, enabled: false, autoRelay: false }
     }
     return this.settings
   }
@@ -385,8 +425,11 @@ export class GuardEngine {
 
   buildSnapshot(): GuardSnapshot {
     const summary = this.computeSummary(this.activeSessions)
-    return {
+    // Orca checks the entire value before transport, including nested optional
+    // properties. Normalize once for both request replies and guard.updated.
+    return JSON.parse(JSON.stringify({
       settings: { ...this.settings },
+      mobile: this.mobileStatus,
       metrics: { ...this.metrics },
       active: this.activeSessions.map((s) => ({ ...s })),
       finished: this.finishedSessions.map((s) => ({ ...s })),
@@ -396,7 +439,7 @@ export class GuardEngine {
       summary,
       updatedAt: this.updatedAt || this.now(),
       lastError: this.lastError
-    }
+    })) as GuardSnapshot
   }
 
   private computeSummary(sessions: readonly MonitoredSession[]): GuardSummary {
@@ -545,6 +588,8 @@ export class GuardEngine {
     const warningTokens = settings.warningTokensK * 1000
     const stallThresholdMs = settings.stallMinutes * 60_000
     let dirty = false
+    const mobileCards: MonitoredSession[] = []
+    let partial = true
 
     try {
       const wsResp = await this.orca.host.call('workspace.list', { includeStatus: true })
@@ -576,6 +621,7 @@ export class GuardEngine {
           return { ws, agents: [] }
         }
       }))
+      partial = !complete
       const counts = new Map<string, number>()
       const sessions = new Set<string>()
       const live = new Set<string>()
@@ -796,9 +842,17 @@ export class GuardEngine {
 
           const thread = agent.sessionId ? threadKey(agent.sessionId) :
             launchBound && rec.sessionId ? threadKey(rec.sessionId) : null
-          const exact = Boolean(complete && matched && completeRollout(matched) && !matched.meter.meta?.subagent &&
+          let exact = Boolean(complete && matched && completeRollout(matched) && !matched.meter.meta?.subagent &&
             thread && counts.get(thread) === 1 && matched.meter.meta?.id === thread.slice(7) &&
             (!agent.terminalId || counts.get('term:' + agent.terminalId) === 1))
+          const launchMarker = matched?.cursor.counting.launchId
+          const chatLaunch = rec.chatLaunchMarker || (launchMarker &&
+            (!agent.terminalId || this.store.chatLaunches[launchMarker]))
+          if (chatLaunch && exact && matched) {
+            const bound = rec.chatLaunchMarker
+            exact = this.bindChatLaunch(rec, matched)
+            if (exact && !bound) dirty = true
+          }
           if (!!rec.viaLaunch !== launchBound) {
             rec.viaLaunch = launchBound
             dirty = true
@@ -921,6 +975,7 @@ export class GuardEngine {
 
           if (health === 'normal' && agent.state === 'working') {
             if (deliveryIssue) healthReason = deliveryIssue
+            else if (chatLaunch && !exact) healthReason = 'Chat 启动回执或线程尚未核验，仅监控'
             else if (previous) healthReason = '上次进度 · 等待本轮日志同步，仅监控'
             else if (!exact && matched && agent.terminalId && !agent.sessionId) healthReason = 'CLI 进度估算 · 缺少当前线程绑定，仅监控'
             else if (!exact) healthReason = '会话或日志无法唯一匹配，仅监控'
@@ -999,7 +1054,7 @@ export class GuardEngine {
             hasHandoff: handoffMtime > 0,
             chainCount: rec.chainCount,
             compacted,
-            binding: exact ? (launchBound ? 'launch' : 'host') : previous ? 'previous' : matched ? 'observed' : 'unknown',
+            binding: exact ? (launchBound || chatLaunch ? 'launch' : 'host') : previous ? 'previous' : matched ? 'observed' : 'unknown',
             brakeTurns: meter?.brakeTurns ?? 0,
             missingTools: agent.state === 'done' && matched?.cursor.counting.closed && completeRollout(matched)
               ? meter?.unmatchedTools : 0,
@@ -1009,6 +1064,8 @@ export class GuardEngine {
               finalAlert ? 'alert' : followup ? 'armed' : undefined,
             pendingLimit: Boolean(pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds)
           }
+          // Include healthy completions, which the desktop review queue intentionally skips.
+          mobileCards.push(card)
           const review = windowReview(card)
           if (finished && !review.issues.length) continue
           cards.push(card)
@@ -1105,9 +1162,47 @@ export class GuardEngine {
     }
 
     const snapshot = this.buildSnapshot()
+    if (!this.stopped) {
+      try {
+        this.mobileStatus = await this.mobile.sync(snapshot, mobileCards, this.workspacePaths.values(), partial)
+      } catch { this.mobileStatus = 'error' }
+      snapshot.mobile = this.mobileStatus
+    }
     await this.updateStatusBar(snapshot)
     this.broadcast(snapshot)
     return snapshot
+  }
+
+  private rememberChat(receipt: LaunchReceipt, marker: string, at: number,
+    workspaceId: string, path: string, chainCount: number) {
+    if (receipt.surface !== 'chat' || !uuid(receipt.chatId) || !receipt.promptDelivered) return
+    this.store.chatLaunches[marker] = { chatId: receipt.chatId, workspaceId, path, at, chainCount }
+  }
+
+  // The journal receipt can arrive well before the first provider event.
+  // Never use a pane delta or a timestamp to guess which Chat got the task.
+  private bindChatLaunch(rec: PersistedSessionState, row: RolloutCacheEntry): boolean {
+    const marker = row.cursor.counting.launchId
+    const meta = row.meter.meta
+    if (!marker || (rec.chatLaunchMarker && rec.chatLaunchMarker !== marker)) return false
+    const p = this.store.chatLaunches[marker]
+    const start = Date.parse(meta?.timestamp ?? '')
+    if (!p || rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' || meta.otherProvider ||
+        (meta.sessionId && meta.sessionId !== meta.id) || !row.name.endsWith('-' + meta.id + '.jsonl') ||
+        !(start >= p.at - 2000 && start <= p.at + 120_000) || p.workspaceId !== rec.workspaceId ||
+        normalizePath(p.path) !== normalizePath(rec.workspacePath)) return false
+    if (p.thread) {
+      if (p.thread !== meta.id || p.fileIdentity !== row.identity) return false
+    } else {
+      try {
+        if (this.desktop.linkedThread?.(p.chatId) !== meta.id) return false
+      } catch { return false }
+      p.thread = meta.id
+      p.fileIdentity = row.identity
+    }
+    rec.chatLaunchMarker = marker
+    rec.chainCount = p.chainCount
+    return true
   }
 
   private hasOtherBrake(rec: PersistedSessionState): boolean {
@@ -1125,6 +1220,8 @@ export class GuardEngine {
   ): Promise<boolean> {
     const id = rec.sessionId
     if (this.stopped || !id || !started || target.meter.meta?.id !== threadKey(id).slice(7)) return false
+    if (rec.chatLaunchMarker && (!this.bindChatLaunch(rec, target) ||
+        (rec.chatId && this.store.chatLaunches[rec.chatLaunchMarker].chatId !== rec.chatId))) return false
     const viaLaunch = !!rec.viaLaunch
     if (viaLaunch) {
       const proof = rec.cliLaunch
@@ -1198,7 +1295,13 @@ export class GuardEngine {
       let link: ChatLink | null = null
       if (!terminal) {
         link = await this.desktop.resolveChat?.(rec.workspacePath, threadKey(id).slice(7)).catch(() => null) ?? null
-        if (!link || !this.desktop.steer || link.threadId !== threadKey(id).slice(7)) {
+        // If the host returns a known launch address but its original first
+        // input is missing, never treat that thread as an ordinary Chat.
+        const knownChat = link && Object.values(this.store.chatLaunches).some(p =>
+          p.chatId === link!.chatId && (!p.thread || p.thread === link!.threadId))
+        if (!link || !this.desktop.steer || link.threadId !== threadKey(id).slice(7) ||
+            (knownChat && !rec.chatLaunchMarker) ||
+            (rec.chatLaunchMarker && this.store.chatLaunches[rec.chatLaunchMarker]?.chatId !== link.chatId)) {
           return deny('无法确认唯一的本机 Chat 绑定，仅监控')
         }
       }
@@ -1387,6 +1490,7 @@ export class GuardEngine {
       launched = await this.desktop.launch({
         workspaceId: rec.workspaceId,
         path: rec.workspacePath,
+        surface: this.settings.launchSurface,
         model: this.settings.defaultModel,
         effort: this.settings.defaultEffort,
         prompt: markedPrompt(launchId, buildRelayLaunchPrompt(rec.project, this.settings)),
@@ -1401,7 +1505,8 @@ export class GuardEngine {
     }
 
     const nextTerminalId = launched.terminalId
-    const nextChain = rec.chainCount + (launched.terminalCreated ? 1 : 0)
+    const nextChain = rec.chainCount + (launched.terminalCreated || launched.chatId ? 1 : 0)
+    this.rememberChat(launched, launchId, launchAt, rec.workspaceId, rec.workspacePath, nextChain)
     if (nextTerminalId) {
       const nextKey = sessionKeyFor(rec.workspaceId, nextTerminalId, null, 'Codex')
       this.store.sessions[nextKey] = {
@@ -1442,11 +1547,13 @@ export class GuardEngine {
       outcome: warning ? 'needs_review' : 'relayed',
       handoffStatus: 'CONTINUE',
       relayedToTerminalId: nextTerminalId,
+      surface: launched.surface,
+      fallback: launched.fallback,
       chainCount: nextChain,
       completedAt: nowMs
     })
-    const msg = warning ?? `已自动开新窗接力（第 ${nextChain} 次，${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
-    this.addLog(warning ? (launched.terminalCreated ? 'warning' : 'danger') : 'success', msg, rec.project)
+    const msg = warning ?? `已自动开新窗接力 · ${launchLabel(launched)}（第 ${nextChain} 次，${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    this.addLog(warning ? (launched.terminalCreated || launched.chatId ? 'warning' : 'danger') : 'success', msg, rec.project)
     await this.saveStore()
     await this.notify(`Codex ${warning ? '接力待核对' : '自动接力成功'} · ${rec.project}`, msg)
   }
@@ -1516,6 +1623,19 @@ export class GuardEngine {
     value: string | number | boolean
   ): Promise<GuardSnapshot> {
     await this.ensureLoaded()
+    if (key === 'launchSurface' || key === 'mobileReport') {
+      if (key === 'launchSurface' && (value === 'chat' || value === 'terminal')) {
+        await this.orca.storage.set('guard.launchSurface', value)
+        this.preferences.launchSurface = value
+      } else if (key === 'mobileReport' && typeof value === 'boolean') {
+        await this.orca.storage.set('guard.mobileReport', value)
+        this.preferences.mobileReport = value
+      } else throw new Error('无效的接力或摘要选项')
+      await this.reloadSettings()
+      // A cycle already collecting cards may still have the earlier options.
+      if (this.inFlightCycle) await this.inFlightCycle
+      return this.refresh()
+    }
     await this.orca.settings.set(key, value)
     await this.reloadSettings()
     this.addLog('info', `更新设置 ${key} = ${String(value)}`)
@@ -1557,11 +1677,12 @@ export class GuardEngine {
     const launchAt = this.now()
     const prompt = markedPrompt(launchId, buildQuickTaskPrompt(project, cleanPrompt, this.settings))
     const launched = await this.desktop.launch({
-      workspaceId, path, prompt,
+      workspaceId, path, prompt, surface: this.settings.launchSurface,
       canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped && this.workspacePaths.get(workspaceId) === path,
       model: this.settings.defaultModel, effort: this.settings.defaultEffort
     })
-    const { instance, ...receipt } = launched
+    this.rememberChat(launched, launchId, launchAt, workspaceId, path, 0)
+    const { instance, chatId: _privateChatId, ...receipt } = launched
     if (instance && launched.terminalId && launched.promptDelivered && launched.terminalCreated) {
       const key = 'term:' + launched.terminalId
       const existing = this.store.sessions[key]
@@ -1580,11 +1701,11 @@ export class GuardEngine {
       }
     }
     const warning = launchWarning(launched)
-    const message = warning ?? `已快捷启动带接力规范的 Codex 任务（${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    const message = warning ?? `已快捷启动带接力规范的 Codex 任务 · ${launchLabel(launched)}（${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
     this.addLog(warning ? 'warning' : 'success', message, project)
     await this.saveStore()
     const snapshot = await this.refresh()
-    return { ...receipt, ok: !warning, message, snapshot }
+    return { ...JSON.parse(JSON.stringify(receipt)), ok: !warning, message, snapshot }
   }
 
   async clearHistory(): Promise<GuardSnapshot> {

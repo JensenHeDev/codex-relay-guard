@@ -14,12 +14,14 @@ export interface LaunchSpec {
   model: string
   effort: EffortLevel
   prompt: string
+  surface?: 'chat' | 'terminal'
   canLaunch?: () => Promise<boolean>
 }
 
 export interface DesktopActions {
   launch(spec: LaunchSpec): Promise<LaunchReceipt>
   openPanel(): Promise<void>
+  linkedThread?(chatId: string): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
   resolveChat?(path: string, threadId: string): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
@@ -27,8 +29,9 @@ export interface DesktopActions {
 }
 
 type LaunchFields = {
-  outcome?: { kind?: string; handle?: string }
-  prompt?: { outcome?: string }
+  outcome?: { kind?: string; handle?: string; sessionId?: string }
+  receipt?: ChatReply['receipt']
+  prompt?: { outcome?: string; delivery?: string; messageId?: string }
 }
 
 type CliResult = ChatReply & Pick<LaunchFields, 'prompt'> & {
@@ -100,6 +103,12 @@ export function desktopActions(
   }
   return {
     terminalInstance,
+    linkedThread(chatId) {
+      if (!canChat() || !uuid(chatId)) return null
+      const rows = links([chatId])
+      return rows.length === 1 && rows[0].chatId === chatId && uuid(rows[0].threadId)
+        ? rows[0].threadId : null
+    },
     async resolveChat(path, threadId) {
       if (!canChat() || !isAbsolute(path)) return null
       return resolveChat(run, links, path, threadId)
@@ -126,7 +135,7 @@ export function desktopActions(
       return result.status === 'done' && result.outcome === 'success' && result.orcaSessionId === chatId &&
         (result.requestId === undefined || result.requestId === requestId)
     },
-    async launch({ workspaceId, path, model, effort, prompt, canLaunch }) {
+    async launch({ workspaceId, path, model, effort, prompt, surface = 'chat', canLaunch }) {
       if (!orca.grantedCapabilities.includes('agent:launch') || !orca.host.has('terminal.list')) {
         throw new Error('缺少启动代理或查看工作区终端的权限')
       }
@@ -144,7 +153,7 @@ export function desktopActions(
       try {
         reply = await run([
           'agent', 'launch', '--agent', 'codex', '--worktree', 'path:' + path,
-          '--surface', 'terminal', '--model', model, '--effort', effort, '--prompt', prompt
+          '--surface', surface, '--model', model, '--effort', effort, '--prompt', prompt
         ])
       } catch (err) {
         if (err instanceof CliUnavailable) throw err
@@ -154,18 +163,35 @@ export function desktopActions(
       // Standalone agent launch returns result.outcome and result.prompt.
       // Also accept a wrapped launch, but never combine evidence across levels.
       const direct = reply?.outcome !== undefined || reply?.prompt !== undefined
-      const mixed = direct && reply?.launch !== undefined
+      const mixed = reply?.launch !== undefined && (direct || reply.receipt !== undefined)
       const launch = direct && typeof reply?.outcome !== 'string' ? reply : reply?.launch
       const outcome = typeof launch?.outcome === 'string' ? undefined : launch?.outcome
+      // A Chat receipt is never evidence about a concurrent terminal. The
+      // Orca address is NOT a provider thread or a Host terminal ID.
+      if ((typeof reply?.outcome === 'object' && reply.outcome?.kind === 'structured') ||
+          reply?.launch?.outcome?.kind === 'structured') {
+        const id = outcome?.sessionId
+        const chatId = !mixed && surface === 'chat' && !reply?.agentTerminalHandle &&
+          uuid(id) && outcome?.handle === 'orca_session_id:' + id &&
+          (launch?.receipt?.mode === undefined || launch.receipt.mode === 'structured') &&
+          (launch?.receipt?.orcaSessionId === undefined || launch.receipt.orcaSessionId === id) &&
+          (reply?.orcaSessionId === undefined || reply.orcaSessionId === id) ? id : undefined
+        const first = launch?.prompt
+        return { surface: 'chat', terminalCreated: false, terminalId: null, chatId,
+          promptDelivered: !!chatId && first?.delivery === 'submit' &&
+            first.outcome === 'journaled' && nonBlank(first.messageId) }
+      }
       const terminal = !mixed && outcome?.kind === 'terminal' && nonBlank(outcome.handle)
       const legacy = !launch && nonBlank(reply?.agentTerminalHandle)
       const delivery = launch?.prompt?.outcome
-      const promptDelivered = terminal && (delivery === 'handed-to-terminal' || delivery === 'journaled')
+      const promptDelivered = terminal && (launch?.receipt?.mode === undefined || launch.receipt.mode === 'terminal') &&
+        (launch?.prompt?.delivery === undefined || launch.prompt.delivery === 'submit') &&
+        (delivery === 'handed-to-terminal' || delivery === 'journaled')
 
       // CLI handles are opaque. A single new host ID can preserve the chain, but
       // cannot prove delivery. Never adopt another terminal for an explicit chat.
       let terminalId: string | null = null
-      if ((typeof reply?.outcome === 'string' || reply?.outcome?.kind !== 'structured') && reply?.launch?.outcome?.kind !== 'structured') {
+      if (surface === 'terminal' || terminal || legacy) {
         try {
           const after = await list()
           const created = after.terminals.filter((t) => !ids.has(t.id))
@@ -181,6 +207,7 @@ export function desktopActions(
       const instance = promptDelivered && terminalId && outcome?.handle === terminalId
         ? await terminalInstance(terminalId, path, true).catch(() => null) : null
       return { terminalCreated: terminal || legacy || terminalId !== null, promptDelivered, terminalId,
+        ...(terminal || legacy || terminalId ? { surface: 'terminal', fallback: surface === 'chat' } : {}),
         ...(instance ? { instance } : {}) }
     },
     async openPanel() {

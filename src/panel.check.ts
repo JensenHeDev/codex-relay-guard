@@ -391,6 +391,17 @@ export default defineCheck({
       'guard.snapshot': () => activeSnapshot
     }
   },
+  mobile_chat: {
+    persisted: { plugin: { recentOpen: true } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...activeSnapshot, mobile: 'ready',
+        active: [{ ...activeSnapshot.active[3], terminalId: null, binding: 'launch' }],
+        recent: [{ ...activeSnapshot.recent[0], surface: 'chat' },
+          { ...activeSnapshot.recent[0], id: 'fallback', surface: 'terminal', fallback: true }]
+      })
+    }
+  },
   unconfirmed_relay: {
     persisted: { plugin: { recentOpen: true, logsOpen: true } },
     requests: {
