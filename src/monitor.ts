@@ -1,0 +1,1599 @@
+// Core Codex monitoring and automatic HANDOFF.md relay engine.
+import { uuid } from './chat'
+import { markedPrompt, observeCli, provenCli, sameDirectory, type CliLaunch } from './cli'
+import type { ChatLink } from './chat'
+import { RolloutIndex, completeRollout, matchRolloutForWorkspaceAgent, unchanged, type RolloutCacheEntry } from './scanner'
+import { basename } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { type DesktopActions, desktopActions } from './desktop'
+import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import {
+  DEFAULT_SETTINGS,
+  FINAL_LIMITS,
+  PIRTEN_LIMITS,
+  roundStatus,
+  windowReview,
+  type AgentRunState,
+  type EffortLevel,
+  type GuardLogEntry,
+  type GuardSettings,
+  type GuardSnapshot,
+  type GuardSummary,
+  type HealthStatus,
+  type LaunchReceipt,
+  type LaunchTaskResult,
+  type LocalMetrics,
+  type LogLevel,
+  type MonitoredSession,
+  type RelayOutcome,
+  type RelayRecord,
+  type WorkspaceOption
+} from './protocol'
+import {
+  buildBrakePrompt,
+  buildQuickTaskPrompt,
+  buildRelayLaunchPrompt,
+  defaultCodexHome,
+  getHandoffMtime,
+  isManagedByProjectRelay,
+  isWslOrRemotePath,
+  normalizePath,
+  readWorkspaceHandoff,
+  type RolloutMeter
+} from './rollout'
+
+const STORAGE_KEY = 'guard.state.v1'
+const MAX_RECENT_RECORDS = 30
+const MAX_LOG_ENTRIES = 60
+const FINISHED_NOTICE_MS = 5 * 60_000
+const INTERRUPTED_CARD_MS = 10 * 60_000
+// Evaluate work *before* a brake so writing HANDOFF itself cannot qualify a short Q&A.
+const MIN_ROUNDS_FOR_AUTO_RELAY = 10
+
+interface PersistedSessionState {
+  key: string
+  workspaceId: string
+  workspacePath: string
+  project: string
+  branch: string | null
+  terminalId: string | null
+  sessionId: string | null
+  title: string
+  warned: boolean
+  warnedAt: number | null
+  marker?: string
+  cliLaunch?: CliLaunch
+  observedId?: string
+  viaLaunch?: boolean
+  warnedUsers?: 'early' | 'done'
+  highAlert?: boolean
+  brakePending?: boolean
+  brakeError?: string
+  chatId?: string
+  requestId?: string
+  canRelay?: boolean
+  handoffIssue?: string
+  manualBrake: boolean
+  handoffMtimeBeforeWarn: number
+  relayed: boolean
+  ignored: boolean
+  chainCount: number
+  rounds: number
+  contextTokens: number
+  lastEventAt: number
+  // Separate from the raw log clock used for interruption expiry and dismissal.
+  stallSince?: number
+  stateStartedAt: number
+  lastState: AgentRunState
+  missingSince?: number
+  dismissedInterruptionAt?: number
+  notifiedAlertKind: 'stalled' | 'interrupted' | null
+  outcomeHint: string | null
+}
+
+interface Defense {
+  marker: string
+  at: number
+  status: 'armed' | 'pending' | 'sent' | 'unknown'
+}
+
+function highWater(rounds: number, context: number) {
+  return rounds >= FINAL_LIMITS.rounds || context >= FINAL_LIMITS.tokens
+}
+
+function resumedAfterBrake(d: Defense | undefined, row: RolloutCacheEntry | null) {
+  const c = row?.cursor.counting
+  return !!d && d.status === 'armed' && !!c && c.followupTo === d.marker &&
+    !!c.followupAt && c.followupAt > d.at && c.followupAt === c.taskAt
+}
+
+interface PersistedStore {
+  defenses: Record<string, Defense>
+  deliveries: Record<string, true>
+  sessions: Record<string, PersistedSessionState>
+  ignoredKeys: string[]
+  recent: RelayRecord[]
+  logs: GuardLogEntry[]
+}
+
+export interface GuardEngineOptions {
+  codexHome?: () => string
+  now?: () => number
+  daysBack?: number
+  desktop?: DesktopActions
+}
+
+// Orca can expose the pane's old start time while a new Chat is binding.
+// Only an open, uniquely matched task provides evidence of inactivity. Never
+// change the host's stateStartedAt: delivery checks use it as a turn identity.
+function stallClock(
+  rec: PersistedSessionState, row: RolloutCacheEntry | null, firstSeen: boolean, resumed: boolean, now: number
+): number | undefined {
+  if (rec.lastState !== 'working' || !row || row.cursor.counting.closed) return undefined
+  const m = row.meter
+  if (!m.userTurns && !m.rounds) return undefined
+  const event = m.lastEventAt
+  if (resumed) return now
+  if (rec.stallSince === undefined || !Number.isFinite(rec.stallSince) || rec.stallSince > now) {
+    // On cold start retain detection of established, already stalled work.
+    // A header, an unanswered first request or a prior turn cannot backdate it.
+    return firstSeen && m.rounds > 0 && rec.stateStartedAt > 0 &&
+      event >= rec.stateStartedAt && event <= now ? event : now
+  }
+  return event > rec.stallSince && event <= now ? event : rec.stallSince
+}
+
+function emptyStore(): PersistedStore {
+  return {
+    defenses: {},
+    deliveries: {},
+    sessions: {},
+    ignoredKeys: [],
+    recent: [],
+    logs: []
+  }
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = typeof value === 'number' ? Math.trunc(value) : Number.parseInt(String(value ?? ''), 10)
+  if (!Number.isFinite(num)) return fallback
+  return Math.min(max, Math.max(min, num))
+}
+
+function normalizeEffort(value: unknown): EffortLevel {
+  if (value === 'medium' || value === 'high' || value === 'xhigh') return value
+  return DEFAULT_SETTINGS.defaultEffort
+}
+
+export function normalizeSettings(raw: Record<string, unknown> | null | undefined): GuardSettings {
+  const src = raw ?? {}
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_SETTINGS.enabled,
+    autoRelay: typeof src.autoRelay === 'boolean' ? src.autoRelay : DEFAULT_SETTINGS.autoRelay,
+    warningRounds: clampInt(src.warningRounds, DEFAULT_SETTINGS.warningRounds, 10, 95),
+    warningTokensK: clampInt(src.warningTokensK, DEFAULT_SETTINGS.warningTokensK, 40, 240),
+    stallMinutes: clampInt(src.stallMinutes, DEFAULT_SETTINGS.stallMinutes, 2, 60),
+    maxRelaysPerChain: clampInt(src.maxRelaysPerChain, DEFAULT_SETTINGS.maxRelaysPerChain, 1, 20),
+    pollIntervalSec: clampInt(src.pollIntervalSec, DEFAULT_SETTINGS.pollIntervalSec, 3, 60),
+    notifyOnEvents:
+      typeof src.notifyOnEvents === 'boolean' ? src.notifyOnEvents : DEFAULT_SETTINGS.notifyOnEvents,
+    defaultModel:
+      typeof src.defaultModel === 'string' && src.defaultModel.trim().length > 0
+        ? src.defaultModel.trim().slice(0, 64)
+        : DEFAULT_SETTINGS.defaultModel,
+    defaultEffort: normalizeEffort(src.defaultEffort)
+  }
+}
+
+function threadKey(id: string): string {
+  return 'thread:' + id.replace(/^orca_session_id:/, '').trim()
+}
+
+function isLocalWorkspace(hostId: string | null, path: string): boolean {
+  if (hostId !== null && hostId !== 'local') return false
+  if (!path || isWslOrRemotePath(path) || /^(?:\\\\|\/\/)/.test(path)) return false
+  return true
+}
+
+function isCodexAgent(agentName: string | null | undefined): boolean {
+  return String(agentName ?? '').trim().toLowerCase() === 'codex'
+}
+
+function sessionKeyFor(workspaceId: string, terminalId: string | null, sessionId: string | null, title: string): string {
+  if (terminalId) return `term:${terminalId}`
+  if (sessionId) return `sess:${sessionId}`
+  return `ws:${workspaceId}:${title || 'codex'}`
+}
+
+export function computeUsagePct(rounds: number, contextTokens: number, settings: GuardSettings): {
+  roundsPct: number
+  contextPct: number
+  maxPct: number
+} {
+  const warningTokens = Math.max(1000, settings.warningTokensK * 1000)
+  const roundsPct = Math.min(100, Math.round((rounds / Math.max(1, settings.warningRounds)) * 100))
+  const contextPct = Math.min(100, Math.round((contextTokens / warningTokens) * 100))
+  return {
+    roundsPct,
+    contextPct,
+    maxPct: Math.max(roundsPct, contextPct)
+  }
+}
+
+function launchWarning(receipt: LaunchReceipt): string | null {
+  if (!receipt.terminalCreated) return '未确认新终端是否已创建，请检查工作区，勿重复启动'
+  if (receipt.promptDelivered && receipt.terminalId) return null
+  const delivery = receipt.promptDelivered ? '任务已投递' : '任务投递未确认'
+  const binding = receipt.terminalId ? '' : '，无法唯一绑定终端'
+  return `检测到新终端，${delivery}${binding}。请核对已创建的窗口，勿重复启动`
+}
+
+export class GuardEngine {
+  private readonly orca: OrcaWorkerApi
+  private readonly getCodexHome: () => string
+  private readonly now: () => number
+  private readonly daysBack: number
+  private readonly index = new RolloutIndex()
+  private metrics: LocalMetrics = { cachePct: null, tokensPerSecond: null, passed: 0, total: 0, failures: {}, samples: [] }
+  private panelSignature = ''
+  private statusSignature = ''
+  private readonly reservations = new Set<string>()
+  private readonly targets = new Map<string, RolloutCacheEntry>()
+  private readonly outcomeHints = new Map<string, { outcome: string; since: number; sessionId?: string }>()
+
+  private store: PersistedStore = emptyStore()
+  private settings: GuardSettings = { ...DEFAULT_SETTINGS }
+  private workspaces: WorkspaceOption[] = []
+  private activeSessions: MonitoredSession[] = []
+  private finishedSessions: MonitoredSession[] = []
+  private lastError: string | null = null
+  private updatedAt = 0
+  private readonly desktop: DesktopActions
+  private readonly workspacePaths = new Map<string, string>()
+  private loadPromise: Promise<void> | null = null
+  private inFlightCycle: Promise<GuardSnapshot> | null = null
+  private saveQueue: Promise<void> = Promise.resolve()
+  private stopped = false
+  private seq = 0
+
+  constructor(orca: OrcaWorkerApi, options: GuardEngineOptions = {}) {
+    this.orca = orca
+    this.desktop = options.desktop ?? desktopActions(orca)
+    this.getCodexHome = options.codexHome ?? defaultCodexHome
+    this.now = options.now ?? (() => Date.now())
+    this.daysBack = options.daysBack ?? 2
+  }
+
+  private nextId(prefix: string): string {
+    this.seq += 1
+    return `${prefix}-${this.now()}-${this.seq}`
+  }
+
+  private addLog(level: LogLevel, message: string, project: string | null = null): void {
+    const entry: GuardLogEntry = {
+      id: this.nextId('log'),
+      at: this.now(),
+      level,
+      project,
+      message
+    }
+    this.store.logs = [entry, ...this.store.logs].slice(0, MAX_LOG_ENTRIES)
+    this.orca.log(`[${level}]${project ? ` [${project}]` : ''} ${message}`)
+  }
+
+  private addRecent(record: Omit<RelayRecord, 'id'>): void {
+    const full: RelayRecord = { id: this.nextId('rel'), ...record }
+    this.store.recent = [full, ...this.store.recent].slice(0, MAX_RECENT_RECORDS)
+  }
+
+  private async notify(title: string, body: string): Promise<void> {
+    if (!this.settings.notifyOnEvents) return
+    if (!this.orca.host.has('notifications.show')) return
+    try {
+      await this.orca.host.call('notifications.show', { title, body })
+    } catch {
+      // Non-fatal: notification failures should not halt monitoring
+    }
+  }
+
+  async ensureLoaded(): Promise<void> {
+    this.loadPromise ??= this.loadState().catch((err) => {
+      this.loadPromise = null
+      throw err
+    })
+    await this.loadPromise
+  }
+
+  private async loadState(): Promise<void> {
+    await this.reloadSettings()
+    try { this.index.restore(await this.orca.storage.get('guard.metrics.v1')) } catch { /* optional cache */ }
+    try {
+      const saved = await this.orca.storage.get(STORAGE_KEY)
+      if (saved != null) {
+        if (typeof saved !== 'object' || Array.isArray(saved)) throw Error()
+        const obj = saved as Partial<PersistedStore>
+        // Missing deliveries is a legacy store. A damaged ledger cannot prove
+        // that the thread has never received a brake.
+        if (!obj.sessions || typeof obj.sessions !== 'object' || Array.isArray(obj.sessions) ||
+            (obj.deliveries !== undefined && (!obj.deliveries || typeof obj.deliveries !== 'object' ||
+              Array.isArray(obj.deliveries) || Object.values(obj.deliveries).some((v) => v !== true)))) throw Error()
+        if (obj.defenses !== undefined && (!obj.defenses || typeof obj.defenses !== 'object' ||
+            Array.isArray(obj.defenses) || Object.entries(obj.defenses).some(([k, d]) =>
+              !obj.deliveries?.[k] || !uuid(d?.marker) || !Number.isFinite(d.at) || d.at <= 0 ||
+              !['armed', 'pending', 'sent', 'unknown'].includes(d.status)))) throw Error()
+        this.store = {
+          defenses: obj.defenses ?? {},
+          deliveries: obj.deliveries ?? {},
+          sessions: obj.sessions,
+          ignoredKeys: Array.isArray(obj.ignoredKeys)
+            ? obj.ignoredKeys.filter((x): x is string => typeof x === 'string')
+            : [],
+          recent: Array.isArray(obj.recent) ? (obj.recent as RelayRecord[]).slice(0, MAX_RECENT_RECORDS) : [],
+          logs: Array.isArray(obj.logs) ? (obj.logs as GuardLogEntry[]).slice(0, MAX_LOG_ENTRIES) : []
+        }
+      }
+      for (const rec of Object.values(this.store.sessions)) {
+        if (rec.sessionId && (rec.warned || rec.brakePending || rec.brakeError)) {
+          const k = threadKey(rec.sessionId)
+          this.store.deliveries[k] = true
+          // Upgrade an acknowledged 0.3 brake only. An old reservation or
+          // unknown receipt never grants a second send.
+          if (!this.store.defenses[k] && rec.warned && !rec.brakePending && !rec.brakeError &&
+              uuid(rec.marker) && rec.warnedAt && rec.warnedAt > 0 && !this.store.deliveries['final:' + k]) {
+            this.store.defenses[k] = { marker: rec.marker, at: rec.warnedAt, status: 'armed' }
+          }
+        }
+      }
+    } catch {
+      throw new Error('无法读取守护记录，已暂停自动操作')
+    }
+  }
+
+  async reloadSettings(): Promise<GuardSettings> {
+    try {
+      const raw = await this.orca.settings.get()
+      this.settings = normalizeSettings(raw)
+    } catch {
+      this.settings = { ...DEFAULT_SETTINGS, enabled: false, autoRelay: false }
+    }
+    return this.settings
+  }
+
+  getSettings(): GuardSettings {
+    return { ...this.settings }
+  }
+
+  stop(): void {
+    this.stopped = true
+  }
+
+  private async saveStore(): Promise<void> {
+    // Manual actions and polling may overlap. Commit immutable snapshots in
+    // order so an older write cannot undo a pending or completed delivery.
+    const value = JSON.parse(JSON.stringify(this.store))
+    const commit = this.saveQueue.then(async () => {
+      if (this.stopped) throw Error()
+      await this.orca.storage.set(STORAGE_KEY, value)
+    })
+    this.saveQueue = commit.catch(() => {})
+    try {
+      await commit
+    } catch {
+      throw new Error('无法保存守护记录，已停止本次操作')
+    }
+  }
+
+  buildSnapshot(): GuardSnapshot {
+    const summary = this.computeSummary(this.activeSessions)
+    return {
+      settings: { ...this.settings },
+      metrics: { ...this.metrics },
+      active: this.activeSessions.map((s) => ({ ...s })),
+      finished: this.finishedSessions.map((s) => ({ ...s })),
+      recent: this.store.recent.map((r) => ({ ...r })),
+      logs: this.store.logs.map((l) => ({ ...l })),
+      workspaces: this.workspaces.map((w) => ({ ...w })),
+      summary,
+      updatedAt: this.updatedAt || this.now(),
+      lastError: this.lastError
+    }
+  }
+
+  private computeSummary(sessions: readonly MonitoredSession[]): GuardSummary {
+    let activeCount = 0
+    let warningCount = 0
+    let alertCount = 0
+    let maxUsagePct = 0
+
+    for (const s of sessions) {
+      if (s.ignored) continue
+      activeCount += 1
+      const { maxPct } = computeUsagePct(s.rounds, s.contextTokens, this.settings)
+      if (maxPct > maxUsagePct) maxUsagePct = maxPct
+      if (s.health === 'interrupted' || s.rounds >= PIRTEN_LIMITS.maxRounds) {
+        alertCount += 1
+      } else if (s.roundStatus === 'below_minimum' || s.health === 'stalled' || s.health === 'braked' || maxPct >= 80) {
+        warningCount += 1
+      }
+    }
+
+    return { activeCount, warningCount, alertCount, maxUsagePct }
+  }
+
+  private async updateStatusBar(snapshot: GuardSnapshot): Promise<void> {
+    if (!this.orca.host.has('statusBar.update')) return
+    const { active, summary, settings } = snapshot
+    let text = 'Codex 空闲'
+    let tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'neutral'
+    let icon: 'gauge' | 'pause' | 'warning' | 'flag' = 'gauge'
+    let tooltip = 'Codex Relay Guard — 点击切换监控侧边栏'
+
+    const atLimit = active.some((s) => !s.ignored && s.rounds >= PIRTEN_LIMITS.maxRounds)
+    const hasInterrupted = active.some((s) => !s.ignored && s.health === 'interrupted')
+    const hasStalled = active.some((s) => !s.ignored && s.health === 'stalled')
+    const hasBraked = active.some((s) => !s.ignored && s.health === 'braked')
+
+    if (!settings.enabled) {
+      text = summary.activeCount > 0 ? `Guard 暂停 · ${summary.activeCount}` : 'Guard 暂停'
+      tone = 'neutral'
+      icon = 'pause'
+      tooltip = `全局自动守护已暂停（当前 ${summary.activeCount} 个活跃 Codex 窗口）`
+    } else if (atLimit) {
+      text = 'Codex · 已达上限'
+      tone = 'danger'
+      icon = 'warning'
+      tooltip = '有会话已达助手 100 轮上限，请勿在原会话继续发送'
+    } else if (hasInterrupted) {
+      text = `Codex ${summary.activeCount} · 异常`
+      tone = 'danger'
+      icon = 'warning'
+      tooltip = `检测到 Codex 窗口异常中断（共 ${summary.activeCount} 个活跃窗口，点击查看）`
+    } else if (hasStalled) {
+      text = `Codex ${summary.activeCount} · 停滞`
+      tone = 'warning'
+      icon = 'warning'
+      tooltip = `检测到 Codex 窗口疑似停滞（共 ${summary.activeCount} 个活跃窗口，点击查看）`
+    } else if (hasBraked) {
+      text = `Codex ${summary.activeCount} · 已刹车`
+      tone = 'warning'
+      icon = 'flag'
+      tooltip = `已有窗口触发硬刹车，等待写出 HANDOFF.md 后接力`
+    } else if (summary.activeCount > 0) {
+      text = `Codex ${summary.activeCount} · ${summary.maxUsagePct}%`
+      tone = summary.maxUsagePct >= 80 ? 'warning' : 'accent'
+      icon = 'gauge'
+      tooltip = `${summary.activeCount} 个活跃 Codex 窗口 · 最高额度占比 ${summary.maxUsagePct}%（阈值 ${settings.warningRounds}轮/${settings.warningTokensK}K）`
+    }
+
+    try {
+      const update = {
+        id: 'guard-summary',
+        text: text.slice(0, 64),
+        tone,
+        icon,
+        tooltip: tooltip.slice(0, 256)
+      }
+      const signature = JSON.stringify(update)
+      if (signature === this.statusSignature) return
+      await this.orca.host.call('statusBar.update', update)
+      this.statusSignature = signature
+    } catch {
+      // Status bar update may fail in headless / check environments
+    }
+  }
+
+  private broadcast(snapshot: GuardSnapshot): void {
+    try {
+      const signature = JSON.stringify({ ...snapshot, updatedAt: 0 })
+      if (signature === this.panelSignature) return
+      this.orca.panels.post('guard.updated', snapshot)
+      this.panelSignature = signature
+    } catch {
+      // Ignore if no panels are open
+    }
+  }
+
+  recordAgentStatusEvent(payload: PluginEvents['agent.status.changed']): void {
+    const outcome = payload.mainAgent?.outcome
+    const keys = [
+      payload.terminalId && 'term:' + payload.terminalId,
+      payload.sessionId && 'sess:' + payload.sessionId
+    ]
+    for (const key of keys) {
+      if (!key) continue
+      const since = payload.mainAgent?.stateStartedAt ?? payload.receivedAt
+      if ((this.outcomeHints.get(key)?.since ?? 0) > since) continue
+      if (outcome) this.outcomeHints.set(key, { outcome, since, sessionId: payload.sessionId })
+      else if (payload.state === 'working') this.outcomeHints.delete(key)
+    }
+  }
+
+  private outcomeFor(rec: PersistedSessionState): string | null {
+    const keys = [rec.key]
+    if (rec.terminalId && rec.sessionId) keys.push('sess:' + rec.sessionId)
+    for (const k of keys) {
+      const hint = this.outcomeHints.get(k)
+      if (!hint || hint.since < rec.stateStartedAt) continue
+      if (hint.sessionId && rec.sessionId && hint.sessionId !== rec.sessionId) continue
+      return hint.outcome
+    }
+    return null
+  }
+
+  async refresh(): Promise<GuardSnapshot> {
+    if (this.stopped) return this.buildSnapshot()
+    if (this.inFlightCycle) return this.inFlightCycle
+    this.inFlightCycle = this.runCycle().finally(() => {
+      this.inFlightCycle = null
+    })
+    return this.inFlightCycle
+  }
+
+  private async runCycle(): Promise<GuardSnapshot> {
+    try {
+      await this.ensureLoaded()
+      await this.reloadSettings()
+    } catch {
+      this.lastError = '无法载入记录，已暂停自动操作。请检查插件存储。'
+      const snapshot = this.buildSnapshot()
+      this.broadcast(snapshot)
+      return snapshot
+    }
+
+    const nowMs = this.now()
+    const settings = this.settings
+    const warningTokens = settings.warningTokensK * 1000
+    const stallThresholdMs = settings.stallMinutes * 60_000
+    let dirty = false
+
+    try {
+      const wsResp = await this.orca.host.call('workspace.list', { includeStatus: true })
+      const rawWorkspaces = Array.isArray(wsResp?.workspaces) ? wsResp.workspaces : []
+      const localWorkspaces = rawWorkspaces.filter((w) => isLocalWorkspace(w.hostId, w.path))
+
+      this.workspacePaths.clear()
+      this.workspaces = localWorkspaces.map((w) => {
+        this.workspacePaths.set(w.id, w.path)
+        const project = w.project || w.name || basename(w.path)
+        return {
+          id: w.id,
+          project,
+          branch: w.branch,
+          label: w.branch ? `${project} (${w.branch})` : project
+        }
+      })
+
+      // Snapshot all local bindings before considering any action. A second
+      // pane on the same thread must block the first, regardless of list order.
+      let complete = wsResp.truncated === false
+      const groups = await Promise.all(localWorkspaces.map(async (ws) => {
+        try {
+          const { agents } = await this.orca.host.call('agents.list', { workspaceId: ws.id })
+          if (!Array.isArray(agents)) throw Error()
+          return { ws, agents: agents.filter((a) => isCodexAgent(a.agent)) }
+        } catch {
+          complete = false
+          return { ws, agents: [] }
+        }
+      }))
+      const counts = new Map<string, number>()
+      const sessions = new Set<string>()
+      const live = new Set<string>()
+      const activeMeters: RolloutMeter[] = []
+      for (const { agents } of groups) for (const a of agents) {
+        if (a.terminalId) counts.set('term:' + a.terminalId, (counts.get('term:' + a.terminalId) ?? 0) + 1)
+        if (!a.sessionId) continue
+        const thread = threadKey(a.sessionId)
+        counts.set(thread, (counts.get(thread) ?? 0) + 1)
+        const id = thread.slice(7)
+        sessions.add(id)
+        if (a.state !== 'done') live.add(id)
+      }
+      // A remembered display thread extends cross-day discovery only. It
+      // never contributes to the authoritative host binding counts above.
+      const watch = new Set(sessions)
+      const cliPaths = new Set<string>()
+      const unbound = new Map<string, number>()
+      for (const { ws, agents } of groups) for (const a of agents) {
+        if (!a.terminalId || a.sessionId) continue
+        const path = normalizePath(ws.path)
+        unbound.set(path, (unbound.get(path) ?? 0) + 1)
+        const old = this.store.sessions['term:' + a.terminalId]
+        if (a.state === 'done' && nowMs - a.stateStartedAt >= INTERRUPTED_CARD_MS &&
+            !(old?.warned && !old.relayed)) continue
+        cliPaths.add(path)
+        const prior = old?.cliLaunch?.thread ?? old?.observedId ?? old?.sessionId
+        if (prior) watch.add(threadKey(prior).slice(7))
+      }
+      const rollouts = localWorkspaces.length
+        ? await this.index.scan(this.getCodexHome(), this.daysBack, nowMs, watch) : []
+      const cliRows = await this.index.cliRows(rollouts, cliPaths)
+      this.targets.clear()
+      const claimedFiles = new Set<string>()
+      const nextActive: MonitoredSession[] = []
+      const nextFinished: MonitoredSession[] = []
+      const seenKeys = new Set<string>()
+
+      for (const { ws, agents } of groups) {
+        const codexAgents = agents
+          .sort((a, b) => Number(Boolean(b.sessionId)) - Number(Boolean(a.sessionId)))
+        if (codexAgents.length === 0) continue
+
+        const project = ws.project || ws.name || basename(ws.path)
+        const handoffMtime = await getHandoffMtime(ws.path)
+        const managedByProjectRelay = await isManagedByProjectRelay(ws.path)
+
+        for (const agent of codexAgents) {
+          const title = agent.title?.trim() || 'Codex'
+          const key = sessionKeyFor(ws.id, agent.terminalId, agent.sessionId ?? null, title)
+          if (seenKeys.has(key)) continue
+          seenKeys.add(key)
+
+          // A terminal can be reused by a completely different Codex session.
+          const existing = this.store.sessions[key]
+          if (existing && (existing.workspaceId !== ws.id ||
+              normalizePath(existing.workspacePath) !== normalizePath(ws.path) ||
+              (agent.sessionId && existing.sessionId && existing.sessionId !== agent.sessionId))) {
+            delete this.store.sessions[key]
+            this.outcomeHints.delete(key)
+            this.store.ignoredKeys = this.store.ignoredKeys.filter((k) => k !== key)
+            dirty = true
+          }
+          let rec = this.store.sessions[key]
+          if (!rec && agent.state === 'done' && ((!agent.sessionId && !agent.terminalId) ||
+              !agent.stateStartedAt || nowMs - agent.stateStartedAt > INTERRUPTED_CARD_MS)) {
+            // Only consider a recently finished, identifiable session on first sight.
+            continue
+          }
+
+          const firstSeen = !rec
+          const stateChanged = !firstSeen && (rec.lastState !== agent.state ||
+            Boolean(agent.stateStartedAt && agent.stateStartedAt !== rec.stateStartedAt))
+          const resumed = !firstSeen && (stateChanged || rec.missingSince !== undefined ||
+            Boolean(agent.sessionId && rec.sessionId !== agent.sessionId))
+          if (!rec) {
+            rec = {
+              key,
+              workspaceId: ws.id,
+              workspacePath: ws.path,
+              project,
+              branch: ws.branch,
+              terminalId: agent.terminalId,
+              sessionId: agent.sessionId ?? null,
+              title,
+              warned: false,
+              warnedAt: null,
+              manualBrake: false,
+              handoffMtimeBeforeWarn: 0,
+              relayed: false,
+              ignored: this.store.ignoredKeys.includes(key),
+              chainCount: 0,
+              rounds: 0,
+              contextTokens: 0,
+              lastEventAt: agent.stateStartedAt || nowMs,
+              stateStartedAt: agent.stateStartedAt || nowMs,
+              lastState: agent.state,
+              notifiedAlertKind: null,
+              outcomeHint: null
+            }
+            this.store.sessions[key] = rec
+            dirty = true
+          } else {
+            if (rec.terminalId !== agent.terminalId) {
+              rec.terminalId = agent.terminalId
+              dirty = true
+            }
+            if (agent.sessionId && rec.sessionId !== agent.sessionId) {
+              rec.sessionId = agent.sessionId
+              dirty = true
+            }
+            if (rec.title !== title) {
+              rec.title = title
+              dirty = true
+            }
+            if (rec.branch !== ws.branch) {
+              rec.branch = ws.branch
+              dirty = true
+            }
+            if (stateChanged) {
+              delete rec.dismissedInterruptionAt
+              rec.lastState = agent.state
+              rec.stateStartedAt = agent.stateStartedAt || nowMs
+              dirty = true
+            }
+            const ignoredNow = this.store.ignoredKeys.includes(key)
+            if (rec.ignored !== ignoredNow) {
+              rec.ignored = ignoredNow
+              dirty = true
+            }
+          }
+
+          const hint = this.outcomeFor(rec)
+          if (rec.outcomeHint !== hint && (hint || agent.state === 'working')) {
+            rec.outcomeHint = hint
+            dirty = true
+          }
+
+          let matched: RolloutCacheEntry | null = null
+          let launchBound = false
+          let previous = false
+          const path = normalizePath(ws.path)
+          if (agent.terminalId && !agent.sessionId) {
+            const candidates = sameDirectory(cliRows, path)
+            const alone = unbound.get(path) === 1
+            const proof = rec.cliLaunch
+            const proven = proof && alone && complete && counts.get(key) === 1
+              ? provenCli(candidates, proof, agent) : null
+            const id = proven?.meter.meta?.id
+            if (proof && proven && id && (!rec.sessionId || rec.sessionId === id) &&
+                !counts.has(threadKey(id)) && !claimedFiles.has(proven.file) &&
+                rollouts.filter((f) => f.name.endsWith('-' + id + '.jsonl')).length === 1 &&
+                await this.desktop.terminalInstance?.(agent.terminalId, ws.path).catch(() => null) === proof.instance) {
+              matched = proven
+              launchBound = true
+              counts.set(threadKey(id), 1)
+              if (agent.state !== 'done') live.add(id)
+              if (!proof.thread) {
+                proof.thread = rec.sessionId = id
+                proof.fileIdentity = proven.identity
+                dirty = true
+              }
+            } else {
+              const free = candidates.filter((r) => !counts.has(threadKey(r.meter.meta!.id!)))
+              // Two indistinguishable unbound panes may not split the
+              // available files by iteration order, even for the preview.
+              const overlap = !alone && groups.some((g) => normalizePath(g.ws.path) === path &&
+                g.agents.some((a) => a !== agent && a.terminalId && !a.sessionId &&
+                  a.state === agent.state && Math.abs(a.stateStartedAt - agent.stateStartedAt) <= 30_000))
+              const observed = overlap ? null :
+                observeCli(free, agent, rec.observedId ?? rec.sessionId ?? undefined, alone)
+              if (observed && !claimedFiles.has(observed.row.file)) {
+                matched = observed.row
+                previous = observed.previous
+              }
+            }
+            if (proof && agent.state === 'done') {
+              const log = candidates.find((r) => r.cursor.counting.launchId === proof.marker &&
+                (!proof.thread || proof.thread === r.meter.meta?.id))
+              const task = log?.cursor.counting.lastTaskId
+              if (task && task !== proof.doneTask) {
+                proof.doneTask = task
+                dirty = true
+              }
+            }
+            if (matched && !previous && completeRollout(matched) && rec.observedId !== matched.meter.meta?.id) {
+              rec.observedId = matched.meter.meta?.id
+              dirty = true
+            }
+          } else if (agent.sessionId) {
+            matched = await matchRolloutForWorkspaceAgent({
+              workspacePath: ws.path, sessionId: agent.sessionId, stateStartedAt: rec.stateStartedAt, claimedFiles
+            }, rollouts, this.index.cache)
+          }
+
+          let compacted = false
+          let interrupted = false
+          let failed = false
+
+          if (matched) {
+            claimedFiles.add(matched.file)
+            if (
+              rec.rounds !== matched.meter.rounds ||
+              rec.contextTokens !== matched.meter.context ||
+              (matched.meter.lastEventAt > 0 && rec.lastEventAt !== matched.meter.lastEventAt)
+            ) {
+              rec.rounds = matched.meter.rounds
+              rec.contextTokens = matched.meter.context
+              if (matched.meter.lastEventAt > 0) {
+                rec.lastEventAt = matched.meter.lastEventAt
+              }
+              dirty = true
+            }
+            compacted = matched.meter.compacted
+            interrupted = matched.meter.interrupted || matched.meter.turnFailure != null
+            failed = matched.meter.failed
+          }
+
+          const thread = agent.sessionId ? threadKey(agent.sessionId) :
+            launchBound && rec.sessionId ? threadKey(rec.sessionId) : null
+          const exact = Boolean(complete && matched && completeRollout(matched) && !matched.meter.meta?.subagent &&
+            thread && counts.get(thread) === 1 && matched.meter.meta?.id === thread.slice(7) &&
+            (!agent.terminalId || counts.get('term:' + agent.terminalId) === 1))
+          if (!!rec.viaLaunch !== launchBound) {
+            rec.viaLaunch = launchBound
+            dirty = true
+          }
+          const stallSince = stallClock(rec, exact ? matched : null, firstSeen, resumed, nowMs)
+          if (rec.stallSince !== stallSince) {
+            rec.stallSince = stallSince
+            dirty = true
+          }
+          if (matched && exact && agent.state !== 'done') activeMeters.push(matched.meter)
+          const recorded = Boolean(thread && this.store.deliveries[thread])
+          const route = agent.terminalId ? this.orca.host.has('terminal.sendText')
+            : Boolean(this.desktop.resolveChat && this.desktop.steer)
+          // The usage record precedes its mirrored token_count, sometimes by
+          // an entire tool wait. Do not add a turn in that last-response gap.
+          const pendingRound = matched?.cursor.counting.usageSeen && matched.cursor.counting.awaitingSnapshot ? 1 : 0
+          const defense = thread ? this.store.defenses[thread] : undefined
+          const finalFence = !!thread && !!this.store.deliveries['final:' + thread]
+          const followup = exact && resumedAfterBrake(defense, matched)
+          // A new request supersedes an unconsumed HANDOFF from the earlier
+          // task. Never launch the stale continuation on its next done event.
+          if (followup && rec.warned && !rec.relayed) {
+            rec.relayed = true
+            delete rec.handoffIssue
+            dirty = true
+          }
+          const pressure = Math.max(rec.contextTokens, matched?.cursor.counting.awaitingSnapshot
+            ? matched.cursor.counting.pendingTokens ?? 0 : 0)
+          const safe = exact && route && pressure < FINAL_LIMITS.hardTokens &&
+            !rec.brakeError && !rec.brakePending && !managedByProjectRelay && !rec.ignored &&
+            !interrupted && !failed && !matched?.meter.ended && !matched?.cursor.counting.closed && agent.state === 'working' &&
+            rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds
+          if (!rec.warned && !rec.brakePending && !rec.brakeError) {
+            rec.canRelay = Boolean(exact && matched && matched.meter.toolCalls > 0 &&
+              rec.rounds >= MIN_ROUNDS_FOR_AUTO_RELAY)
+          }
+          const otherBrake = this.hasOtherBrake(rec)
+          const outcomeInterrupted = !!rec.outcomeHint && rec.outcomeHint !== 'success'
+
+          const canSend = safe && !otherBrake && !rec.outcomeHint
+          const eligible = canSend && !recorded && !rec.relayed && !rec.warned
+          const high = highWater(rec.rounds, pressure)
+          const canDefend = canSend && recorded && followup && !finalFence && high &&
+            !matched?.meter.abnormal && rec.rounds + pendingRound < PIRTEN_LIMITS.maxRounds - 1
+          let deliveryIssue: string | null = null
+          if ((eligible || canDefend) && matched) {
+            if (eligible) this.targets.set(key, matched)
+            if (settings.enabled && (canDefend || rec.rounds >= settings.warningRounds || rec.contextTokens >= warningTokens)) {
+              dirty = true
+              const result = await this.triggerBrake(rec, canDefend ? 'final' : 'auto', nowMs, matched)
+              if (!result.ok) deliveryIssue = result.message
+            }
+          }
+
+          const finalSent = defense?.status === 'sent'
+          const finalUnknown = defense?.status === 'pending' || defense?.status === 'unknown' ||
+            (finalFence && !finalSent)
+          const finalAlert = high && agent.state === 'working' && matched && !previous &&
+            (recorded || !eligible || rec.contextTokens >= FINAL_LIMITS.hardTokens) && !finalSent
+          if (finalAlert && !finalUnknown && !rec.highAlert && settings.enabled && settings.notifyOnEvents &&
+              !rec.ignored && !managedByProjectRelay) {
+            rec.highAlert = true
+            dirty = true
+            await this.notify('Codex 高水位 · ' + project,
+              '已达最后防线。请核对原窗口并自然收尾，勿强行中断、压缩或重复发送。')
+          }
+
+          // 2) After brake + window done, inspect fresh HANDOFF.md for relay decision
+          if (
+            rec.warned && !rec.brakePending && !rec.brakeError &&
+            !rec.relayed &&
+            !rec.ignored &&
+            !managedByProjectRelay &&
+            agent.state === 'done'
+          ) {
+            if (handoffMtime > rec.handoffMtimeBeforeWarn) {
+              dirty = true
+              await this.handleHandoffAfterBrake(rec, nowMs, handoffMtime,
+                exact && !otherBrake && !interrupted && !failed && !outcomeInterrupted &&
+                (rec.terminalId || (rec.chatId && rec.requestId && matched?.meter.ended &&
+                  await this.desktop.completed?.(rec.chatId, rec.requestId).catch(() => false))) ? matched : null)
+            }
+          }
+
+          // Determine visible health status
+          let health: HealthStatus = 'normal'
+          let healthReason: string | null = null
+
+          if (managedByProjectRelay) {
+            health = 'managed'
+            healthReason = '检测到 .codex-relay/running，已自动避让'
+          } else if (rec.ignored) {
+            health = 'ignored'
+            healthReason = '已手动忽略，暂停自动刹车与接力'
+          } else if (finalUnknown) {
+            health = 'interrupted'
+            healthReason = '终极刹车回执不明，请人工核对，已禁止重发'
+          } else if (finalSent && agent.state === 'working') {
+            health = 'braked'
+            healthReason = '本线程已用完终极刹车，请核对收尾，不再重发'
+          } else if (rec.brakeError || rec.brakePending || rec.handoffIssue) {
+            health = 'interrupted'
+            healthReason = rec.brakeError || rec.handoffIssue || '上次刹车投递结果不明，请人工核对'
+          } else if (rec.warned && !rec.relayed) {
+            health = 'braked'
+            healthReason =
+              agent.state === 'done'
+                ? '已发刹车，等待写入新版 HANDOFF.md'
+                : '已发送硬刹车，等待当前轮收尾'
+          } else if (interrupted || failed || outcomeInterrupted) {
+            health = 'interrupted'
+            healthReason = compacted
+              ? '检测到上下文压缩或错误，请人工复核'
+              : '检测到 turn_aborted 或异常中断'
+          } else if (stallSince !== undefined && nowMs - stallSince >= stallThresholdMs) {
+            health = 'stalled'
+            const mins = Math.floor((nowMs - stallSince) / 60_000)
+            healthReason = `已持续 ${mins} 分钟无新会话事件`
+          }
+
+          if (health === 'normal' && agent.state === 'working') {
+            if (deliveryIssue) healthReason = deliveryIssue
+            else if (previous) healthReason = '上次进度 · 等待本轮日志同步，仅监控'
+            else if (!exact && matched && agent.terminalId && !agent.sessionId) healthReason = 'CLI 进度估算 · 缺少当前线程绑定，仅监控'
+            else if (!exact) healthReason = '会话或日志无法唯一匹配，仅监控'
+            else if (followup && !high) healthReason = '已在刹车后续发 · 终极保护 85 轮 / 225K'
+            else if (recorded) healthReason = '已有刹车记录，未核实新的续发任务，仅监控'
+            else if (!route) healthReason = '当前环境不支持安全投递，仅监控'
+            else if (pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds) {
+              healthReason = '已检测到第 100 次响应，等待用量快照同步'
+            } else if (matched?.cursor.counting.closed || matched?.meter.ended) healthReason = '日志显示已收尾，等待状态同步'
+            else if (otherBrake) healthReason = '同目录已有窗口交接，暂缓刹车'
+          }
+
+          // A dismissed/expired interruption only leaves the display. Keep the
+          // session's safety state and never touch the terminal or workspace.
+          if (agent.state === 'done' && health === 'interrupted' &&
+              (nowMs - rec.lastEventAt > INTERRUPTED_CARD_MS ||
+               rec.dismissedInterruptionAt === rec.lastEventAt)) continue
+
+          // Deduplicated alert notifications for stalled / interrupted windows
+          if (
+            (health === 'interrupted' || health === 'stalled') &&
+            rec.notifiedAlertKind !== health
+          ) {
+            rec.notifiedAlertKind = health
+            dirty = true
+            const label = health === 'interrupted' ? '异常中断' : '疑似停滞'
+            this.addLog(
+              health === 'interrupted' ? 'danger' : 'warning',
+              `${label}：${rec.rounds} 轮 / ${Math.round(rec.contextTokens / 1000)}K（${healthReason ?? ''}）`,
+              rec.project
+            )
+            await this.notify(
+              `Codex ${label} · ${rec.project}`,
+              `${healthReason ?? label}（${rec.rounds} 轮 / ${Math.round(rec.contextTokens / 1000)}K）`
+            )
+          } else if (health === 'normal' && rec.notifiedAlertKind !== null) {
+            rec.notifiedAlertKind = null
+            dirty = true
+          }
+
+          const meter = matched?.meter
+          const status = meter ? roundStatus(meter.userTurns, meter.rounds) : 'unknown'
+          const finished = agent.state === 'done' &&
+            (rec.relayed || (!rec.warned && health !== 'interrupted'))
+          if (finished && nowMs - rec.stateStartedAt >= FINISHED_NOTICE_MS) continue
+
+          const activityAt = agent.state === 'working' && (health === 'normal' || health === 'stalled')
+            ? stallSince : rec.lastEventAt
+          const cards = finished ? nextFinished : nextActive
+          const card: MonitoredSession = {
+            key: rec.key,
+            workspaceId: rec.workspaceId,
+            workspacePath: rec.workspacePath,
+            project: rec.project,
+            branch: rec.branch,
+            terminalId: rec.terminalId,
+            sessionId: exact ? rec.sessionId : agent.sessionId ?? null,
+            title: rec.title,
+            agentState: agent.state,
+            health,
+            healthReason,
+            userTurns: meter?.userTurns ?? 0,
+            rounds: meter?.rounds ?? 0,
+            toolCalls: meter?.toolCalls ?? 0,
+            roundStatus: status,
+            contextTokens: meter ? pressure : 0,
+            lastEventAt: activityAt ?? rec.lastEventAt,
+            showActivityTime: activityAt !== undefined && nowMs - activityAt >= 60_000,
+            stateStartedAt: rec.stateStartedAt,
+            warned: rec.warned,
+            brakeUnavailable: !eligible || Boolean(rec.warned || rec.brakePending || rec.brakeError),
+            warnedAt: rec.warnedAt,
+            manualBrake: rec.manualBrake,
+            ignored: rec.ignored,
+            managedByProjectRelay,
+            hasHandoff: handoffMtime > 0,
+            chainCount: rec.chainCount,
+            compacted,
+            binding: exact ? (launchBound ? 'launch' : 'host') : previous ? 'previous' : matched ? 'observed' : 'unknown',
+            brakeTurns: meter?.brakeTurns ?? 0,
+            missingTools: agent.state === 'done' && matched?.cursor.counting.closed && completeRollout(matched)
+              ? meter?.unmatchedTools : 0,
+            priorAbnormal: meter?.abnormal,
+            incomplete: !!matched && !completeRollout(matched),
+            defense: finalUnknown ? 'unconfirmed' : finalSent ? 'sent' :
+              finalAlert ? 'alert' : followup ? 'armed' : undefined,
+            pendingLimit: Boolean(pendingRound && rec.rounds + pendingRound >= PIRTEN_LIMITS.maxRounds)
+          }
+          const review = windowReview(card)
+          if (finished && !review.issues.length) continue
+          cards.push(card)
+
+          // Once before the usual brake and once at completion. A desktop
+          // notice is never routed through either agent input channel.
+          const early = agent.state === 'working' && !rec.warned &&
+            (card.rounds >= 10 || computeUsagePct(card.rounds, card.contextTokens, settings).maxPct >= 70)
+          if (settings.enabled && settings.notifyOnEvents && !rec.ignored && !managedByProjectRelay &&
+              health === 'normal' && !review.urgent && !review.unknown && !card.brakeTurns &&
+              card.userTurns === 1 && (exact || (card.binding === 'observed' && !!matched?.cursor.counting.taskAt)) &&
+              ((early && !rec.warnedUsers) || (finished && rec.warnedUsers !== 'done'))) {
+            rec.warnedUsers = finished ? 'done' : 'early'
+            dirty = true
+            await this.notify(`Codex ${finished ? '已结束' : '进行中'} · ${project}`,
+              `${exact ? '' : '估算 · '}用户仅 1 轮。如有实际需求、纠错或验收反馈，请在原会话沟通，勿为轮数补发。`)
+          }
+        }
+      }
+
+      // A closed pane may disappear without a final done event. Keep transient
+      // absences and newly launched children, but never hold a workspace forever.
+      // Delivery fences outlive the heavier per-pane state.
+      if (complete) {
+        for (const [k, rec] of Object.entries(this.store.sessions)) {
+          if (seenKeys.has(k)) {
+            if (rec.missingSince !== undefined) {
+              delete rec.missingSince
+              dirty = true
+            }
+          } else if (!this.reservations.has(normalizePath(rec.workspacePath))) {
+            if (rec.relayed || rec.lastState === 'done' ||
+                (rec.missingSince !== undefined && nowMs - rec.missingSince >= INTERRUPTED_CARD_MS &&
+                  (!rec.chainCount || rec.warned || rec.brakePending || rec.brakeError))) {
+              delete this.store.sessions[k]
+              dirty = true
+            } else if (rec.missingSince === undefined) {
+              rec.missingSince = nowMs
+              dirty = true
+            }
+          }
+        }
+        for (const k of this.outcomeHints.keys()) {
+          if (!seenKeys.has(k) && !(k.startsWith('sess:') && sessions.has(threadKey(k.slice(5)).slice(7)))) {
+            this.outcomeHints.delete(k)
+          }
+        }
+      }
+
+      // Sort active windows: alerts first, then braked, then highest usage, then ignored/managed last
+      const priority = (h: HealthStatus): number => {
+        switch (h) {
+          case 'interrupted':
+            return 0
+          case 'stalled':
+            return 1
+          case 'braked':
+            return 2
+          case 'normal':
+            return 3
+          case 'managed':
+            return 4
+          case 'ignored':
+            return 5
+        }
+      }
+
+      nextActive.sort((a, b) => {
+        const dp = priority(a.health) - priority(b.health)
+        if (dp !== 0) return dp
+        const pctA = computeUsagePct(a.rounds, a.contextTokens, settings).maxPct
+        const pctB = computeUsagePct(b.rounds, b.contextTokens, settings).maxPct
+        if (pctA !== pctB) return pctB - pctA
+        return a.project.localeCompare(b.project)
+      })
+
+      if (localWorkspaces.length) {
+        this.metrics = await this.index.metrics(live, activeMeters)
+        await this.index.persist((rows) => this.orca.storage.set('guard.metrics.v1',
+          JSON.parse(JSON.stringify(rows)))).catch(() => {})
+      }
+      this.activeSessions = nextActive
+      this.finishedSessions = nextFinished.sort((a, b) => b.stateStartedAt - a.stateStartedAt)
+      this.lastError = null
+      this.updatedAt = nowMs
+
+      if (dirty) {
+        await this.saveStore()
+      }
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err)
+      this.updatedAt = nowMs
+      this.orca.log(`monitor cycle error: ${this.lastError}`)
+    }
+
+    const snapshot = this.buildSnapshot()
+    await this.updateStatusBar(snapshot)
+    this.broadcast(snapshot)
+    return snapshot
+  }
+
+  private hasOtherBrake(rec: PersistedSessionState): boolean {
+    return Object.values(this.store.sessions).some((other) =>
+      other.key !== rec.key && !other.relayed && !other.ignored &&
+      (other.warned || other.brakePending || other.brakeError) &&
+      normalizePath(other.workspacePath) === normalizePath(rec.workspacePath))
+  }
+
+  // Recheck across all local workspaces. A second pane can attach to the
+  // thread while Chat resolution, storage or a completion receipt is pending.
+  private async currentBinding(
+    rec: PersistedSessionState, state: 'working' | 'done', started: number,
+    target: RolloutCacheEntry, handoffTime?: number
+  ): Promise<boolean> {
+    const id = rec.sessionId
+    if (this.stopped || !id || !started || target.meter.meta?.id !== threadKey(id).slice(7)) return false
+    const viaLaunch = !!rec.viaLaunch
+    if (viaLaunch) {
+      const proof = rec.cliLaunch
+      if (!proof || !rec.terminalId || proof.thread !== id ||
+          proof.fileIdentity !== target.identity) return false
+      const index = new RolloutIndex()
+      const files = await index.scan(this.getCodexHome(), this.daysBack, this.now(), new Set([id]))
+      if (files.filter((f) => f.name.endsWith('-' + id + '.jsonl')).length !== 1) return false
+      const rows = await index.cliRows(files, new Set([normalizePath(rec.workspacePath)]))
+      if (provenCli(rows, proof, { state, stateStartedAt: started })?.file !== target.file ||
+          await this.desktop.terminalInstance?.(rec.terminalId, rec.workspacePath) !== proof.instance) return false
+    }
+    // List all workspaces last, after the slower CLI and filesystem checks.
+    const list = await this.orca.host.call('workspace.list', { includeStatus: true })
+    if (list.truncated !== false) return false
+    const local = list.workspaces.filter((ws) => isLocalWorkspace(ws.hostId, ws.path))
+    const groups = await Promise.all(local.map(async (ws) => {
+      // Both the thread and the current terminal must be unique.
+      const { agents } = await this.orca.host.call('agents.list', { workspaceId: ws.id })
+      return agents.filter((a) => (a.sessionId && threadKey(a.sessionId) === threadKey(id)) ||
+        (rec.cliLaunch && !a.sessionId && a.terminalId && isCodexAgent(a.agent) &&
+          normalizePath(ws.path) === normalizePath(rec.workspacePath)) ||
+        (rec.terminalId && a.terminalId === rec.terminalId)).map((agent) => ({ ws, agent }))
+    }))
+    const matches = groups.flat()
+    if (matches.length !== 1) return false
+    const { ws, agent } = matches[0]
+    if (ws.id !== rec.workspaceId || normalizePath(ws.path) !== normalizePath(rec.workspacePath) ||
+        !isCodexAgent(agent.agent) || agent.terminalId !== rec.terminalId ||
+        agent.state !== state || agent.stateStartedAt !== started) return false
+    if (viaLaunch !== !!rec.viaLaunch || (viaLaunch ? !!agent.sessionId : agent.sessionId !== id)) return false
+    if (handoffTime !== undefined && await getHandoffMtime(rec.workspacePath) !== handoffTime) return false
+    if (await isManagedByProjectRelay(rec.workspacePath) || !await unchanged(target)) return false
+    const hint = this.outcomeFor(rec)
+    return !this.stopped && this.store.sessions[rec.key] === rec && !rec.ignored &&
+      !this.hasOtherBrake(rec) && rec.sessionId === id && rec.stateStartedAt === started &&
+      rec.lastState === state && (!hint || (state === 'done' && hint === 'success'))
+  }
+
+  private async triggerBrake(
+    rec: PersistedSessionState,
+    reason: 'auto' | 'manual' | 'final',
+    nowMs: number,
+    target: RolloutCacheEntry
+  ): Promise<{ ok: boolean; message: string }> {
+    const deny = (message: string) => ({ ok: false, message })
+    const path = normalizePath(rec.workspacePath)
+    const id = rec.sessionId
+    if (!id) return deny('缺少会话标识')
+    const thread = threadKey(id)
+    const final = reason === 'final'
+    const fence = final ? 'final:' + thread : thread
+    const defense = this.store.defenses[thread]
+    const context = Math.max(rec.contextTokens, target.cursor.counting.awaitingSnapshot
+      ? target.cursor.counting.pendingTokens ?? 0 : 0)
+    const allowed = final
+      ? this.store.deliveries[thread] && resumedAfterBrake(defense, target) &&
+        highWater(rec.rounds, context) && !target.meter.abnormal
+      : !rec.warned && !rec.relayed && this.targets.get(rec.key) === target
+    if (this.stopped || !allowed || rec.rounds >= PIRTEN_LIMITS.maxRounds ||
+        context >= FINAL_LIMITS.hardTokens || rec.ignored ||
+        rec.lastState !== 'working' || rec.brakePending || rec.brakeError ||
+        this.hasOtherBrake(rec) || this.store.deliveries[fence] || this.reservations.has(path) ||
+        target.meter.meta?.id !== thread.slice(7)) {
+      return deny('会话已变化、已达上限或存在交接记录，已停止投递')
+    }
+    this.reservations.add(path)
+    const started = rec.stateStartedAt
+    const terminal = rec.terminalId
+    try {
+      let link: ChatLink | null = null
+      if (!terminal) {
+        link = await this.desktop.resolveChat?.(rec.workspacePath, threadKey(id).slice(7)).catch(() => null) ?? null
+        if (!link || !this.desktop.steer || link.threadId !== threadKey(id).slice(7)) {
+          return deny('无法确认唯一的本机 Chat 绑定，仅监控')
+        }
+      }
+      if (!final) rec.handoffMtimeBeforeWarn = await getHandoffMtime(rec.workspacePath)
+      if (this.stopped || this.store.sessions[rec.key] !== rec || rec.ignored || this.hasOtherBrake(rec) ||
+          this.store.deliveries[fence]) return deny('会话绑定已变化，已停止投递')
+      const marker = randomUUID()
+      if (final) defense.status = 'pending'
+      else {
+        rec.marker = marker
+        rec.manualBrake = reason === 'manual'
+        if (link) rec.chatId = link.chatId
+      }
+      rec.brakePending = true
+      this.store.deliveries[fence] = true
+      const release = () => {
+        rec.brakePending = false
+        if (final) defense.status = 'armed'
+        else {
+          delete rec.chatId
+          delete rec.marker
+          rec.manualBrake = false
+        }
+        delete this.store.deliveries[fence]
+      }
+      try {
+        await this.saveStore()
+      } catch (err) {
+        release()
+        throw err
+      }
+
+      // Recheck the host after the durable reservation. A changed log can
+      // already contain a 100th response, abort or compaction.
+      const cancelUnsent = async () => {
+        release()
+        await this.saveStore()
+        return deny('投递前会话或日志发生变化，等待重新核对')
+      }
+      if (!await this.index.confirmForAction(target) ||
+          !await this.currentBinding(rec, 'working', started, target).catch(() => false) ||
+          (final && (!this.settings.enabled || defense.status !== 'pending' ||
+            this.store.defenses[thread] !== defense || !highWater(rec.rounds, context))) ||
+          (reason === 'auto' && (!this.settings.enabled || (rec.rounds < this.settings.warningRounds &&
+            rec.contextTokens < this.settings.warningTokensK * 1000)))) return await cancelUnsent()
+      const prompt = buildBrakePrompt(rec.rounds, context, rec.project, reason, marker)
+      try {
+        if (terminal) {
+          const sent = await this.orca.host.call('terminal.sendText', { terminalId: terminal, text: prompt, enter: true })
+          if (sent?.accepted !== true) rec.brakeError = '终端未接受刹车，请人工核对'
+        } else {
+          const result = await this.desktop.steer!(link!, prompt)
+          if (!result.attempted) return cancelUnsent()
+          if (result.requestId) {
+            if (!final) rec.requestId = result.requestId
+          } else rec.brakeError = 'Chat 引导回执不完整，请人工核对，已禁止重发'
+        }
+      } catch {
+        rec.brakeError = '刹车投递结果不明，请人工核对，已禁止自动重发'
+      }
+      rec.brakePending = false
+      if (final) defense.status = rec.brakeError ? 'unknown' : 'sent'
+      if (rec.brakeError) {
+        this.addLog('danger', rec.brakeError, rec.project)
+        await this.saveStore()
+        return deny(rec.brakeError)
+      }
+      if (!final) {
+        rec.warned = true
+        rec.warnedAt = nowMs
+        this.store.defenses[thread] = { marker, at: nowMs, status: 'armed' }
+      }
+      const label = final ? '终极刹车 · 仅此一次' : reason === 'manual' ? '手动提前刹车' : '触发自动刹车'
+      const detail = `${label}（${rec.rounds} 轮 / ${Math.round(context / 1000)}K），等待写出 HANDOFF.md`
+      this.addLog('warning', detail, rec.project)
+      await this.saveStore()
+      await this.notify(`Codex ${label} · ${rec.project}`, detail)
+      return { ok: true, message: detail }
+    } finally {
+      this.reservations.delete(path)
+    }
+  }
+
+  private async handleHandoffAfterBrake(
+    rec: PersistedSessionState, nowMs: number, handoffTime: number, target: RolloutCacheEntry | null
+  ): Promise<void> {
+    const doc = await readWorkspaceHandoff(rec.workspacePath)
+    if (!doc?.validHead || doc.project !== rec.project || doc.status === 'NONE') {
+      rec.handoffIssue = '交接首行或项目不匹配，等待修正'
+      return
+    }
+    const status = doc.status
+    if (status === 'CONTINUE' &&
+        (!rec.marker || doc.marker !== rec.marker || doc.sectionsFound.length !== 4)) {
+      rec.handoffIssue = '交接标记或四节内容不完整，等待修正'
+      return
+    }
+    delete rec.handoffIssue
+    // Commit once before any launch. If storage fails, no new window can start.
+    rec.relayed = true
+    try {
+      await this.saveStore()
+    } catch (err) {
+      rec.relayed = false
+      throw err
+    }
+
+    if (status === 'DONE' || status === 'BLOCKED') {
+      const outcome: RelayOutcome = status === 'DONE' ? 'done' : 'blocked'
+      this.addRecent({
+        project: rec.project,
+        workspaceId: rec.workspaceId,
+        branch: rec.branch,
+        rounds: rec.rounds,
+        contextTokens: rec.contextTokens,
+        outcome,
+        handoffStatus: status,
+        relayedToTerminalId: null,
+        chainCount: rec.chainCount,
+        completedAt: nowMs
+      })
+      const level: LogLevel = status === 'DONE' ? 'success' : 'danger'
+      const msg =
+        status === 'DONE'
+          ? `任务交接标记为 DONE，停止自动接力（${rec.rounds} 轮）`
+          : `任务交接标记为 BLOCKED，已暂停接力等待人工介入`
+      this.addLog(level, msg, rec.project)
+      await this.notify(`Codex 交接 ${status} · ${rec.project}`, msg)
+      await this.saveStore()
+      return
+    }
+
+    const started = rec.stateStartedAt
+    const stillDone = async () => !!target &&
+      await this.currentBinding(rec, 'done', started, target, handoffTime).catch(() => false) &&
+      this.settings.enabled && this.settings.autoRelay
+    const verified = target && rec.canRelay && this.settings.enabled && this.settings.autoRelay &&
+      await this.index.confirmForAction(target) && await stillDone()
+    if (!verified || !this.settings.enabled || !this.settings.autoRelay) {
+      this.addRecent({
+        project: rec.project,
+        workspaceId: rec.workspaceId,
+        branch: rec.branch,
+        rounds: rec.rounds,
+        contextTokens: rec.contextTokens,
+        outcome: 'manual_stop',
+        handoffStatus: status,
+        relayedToTerminalId: null,
+        chainCount: rec.chainCount,
+        completedAt: nowMs
+      })
+      const msg = !this.settings.enabled || !this.settings.autoRelay
+        ? '自动守护或自动开窗已关闭，交接文件留待手动处理'
+        : !rec.canRelay ? '刹车前不足 10 轮或无工具调用，跳过自动续窗'
+        : '会话归属或结束状态未确认，请人工检查交接文件'
+      this.addLog('info', msg, rec.project)
+      await this.notify(`HANDOFF 就绪 · ${rec.project}`, msg)
+      await this.saveStore()
+      return
+    }
+
+    if (rec.chainCount >= this.settings.maxRelaysPerChain) {
+      this.addRecent({
+        project: rec.project,
+        workspaceId: rec.workspaceId,
+        branch: rec.branch,
+        rounds: rec.rounds,
+        contextTokens: rec.contextTokens,
+        outcome: 'chain_limit',
+        handoffStatus: status,
+        relayedToTerminalId: null,
+        chainCount: rec.chainCount,
+        completedAt: nowMs
+      })
+      const msg = `已达单链连续接力上限 (${this.settings.maxRelaysPerChain} 次)，暂停自动开窗`
+      this.addLog('warning', msg, rec.project)
+      await this.notify(`接力达到上限 · ${rec.project}`, msg)
+      await this.saveStore()
+      return
+    }
+
+    const launchId = randomUUID()
+    const launchAt = this.now()
+    let launched: LaunchReceipt
+    try {
+      launched = await this.desktop.launch({
+        workspaceId: rec.workspaceId,
+        path: rec.workspacePath,
+        model: this.settings.defaultModel,
+        effort: this.settings.defaultEffort,
+        prompt: markedPrompt(launchId, buildRelayLaunchPrompt(rec.project, this.settings)),
+        canLaunch: async () => await stillDone() && rec.chainCount < this.settings.maxRelaysPerChain
+      })
+    } catch (err) {
+      const msg = `自动开新窗接力失败：${err instanceof Error ? err.message : String(err)}`
+      this.addLog('danger', msg, rec.project)
+      await this.notify(`Codex 接力失败 · ${rec.project}`, msg)
+      await this.saveStore()
+      return
+    }
+
+    const nextTerminalId = launched.terminalId
+    const nextChain = rec.chainCount + (launched.terminalCreated ? 1 : 0)
+    if (nextTerminalId) {
+      const nextKey = sessionKeyFor(rec.workspaceId, nextTerminalId, null, 'Codex')
+      this.store.sessions[nextKey] = {
+        key: nextKey,
+        workspaceId: rec.workspaceId,
+        workspacePath: rec.workspacePath,
+        project: rec.project,
+        branch: rec.branch,
+        terminalId: nextTerminalId,
+        sessionId: null,
+        cliLaunch: launched.instance && launched.promptDelivered && launched.terminalCreated
+          ? { marker: launchId, instance: launched.instance, at: launchAt } : undefined,
+        title: `Codex #${nextChain + 1}`,
+        warned: false,
+        warnedAt: null,
+        manualBrake: false,
+        handoffMtimeBeforeWarn: 0,
+        relayed: false,
+        ignored: false,
+        chainCount: nextChain,
+        rounds: 0,
+        contextTokens: 0,
+        lastEventAt: nowMs,
+        stateStartedAt: nowMs,
+        lastState: 'working',
+        notifiedAlertKind: null,
+        outcomeHint: null
+      }
+    }
+
+    const warning = launchWarning(launched)
+    this.addRecent({
+      project: rec.project,
+      workspaceId: rec.workspaceId,
+      branch: rec.branch,
+      rounds: rec.rounds,
+      contextTokens: rec.contextTokens,
+      outcome: warning ? 'needs_review' : 'relayed',
+      handoffStatus: 'CONTINUE',
+      relayedToTerminalId: nextTerminalId,
+      chainCount: nextChain,
+      completedAt: nowMs
+    })
+    const msg = warning ?? `已自动开新窗接力（第 ${nextChain} 次，${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    this.addLog(warning ? (launched.terminalCreated ? 'warning' : 'danger') : 'success', msg, rec.project)
+    await this.saveStore()
+    await this.notify(`Codex ${warning ? '接力待核对' : '自动接力成功'} · ${rec.project}`, msg)
+  }
+
+  async manualBrake(key: string, sessionId?: string | null, startedAt?: number): Promise<{ ok: boolean; message: string; snapshot: GuardSnapshot }> {
+    const snapshot = await this.refresh()
+    const rec = this.store.sessions[key]
+    if (!rec || snapshot.lastError || !snapshot.active.some((s) => s.key === key && s.agentState === 'working')) {
+      return { ok: false, message: '未找到可刹车的运行中窗口', snapshot }
+    }
+    if (rec.warned) {
+      return { ok: true, message: '该窗口已发送过刹车指令', snapshot: this.buildSnapshot() }
+    }
+    const target = this.targets.get(key)
+    if (!target || (sessionId !== undefined && rec.sessionId !== sessionId) ||
+        (startedAt !== undefined && rec.stateStartedAt !== startedAt)) {
+      return {
+        ok: false,
+        message: '会话已变化或当前受保护，无法刹车',
+        snapshot: this.buildSnapshot()
+      }
+    }
+    const result = await this.triggerBrake(rec, 'manual', this.now(), target)
+    return { ...result, snapshot: await this.refresh() }
+  }
+
+  async dismissInterrupted(key: string, lastEventAt: number): Promise<GuardSnapshot> {
+    await this.ensureLoaded()
+    const rec = this.store.sessions[key]
+    const card = this.activeSessions.find((s) => s.key === key)
+    if (!rec || !card || card.health !== 'interrupted' || card.agentState !== 'done' ||
+        rec.lastState !== 'done' || rec.lastEventAt !== lastEventAt || card.lastEventAt !== lastEventAt) {
+      return this.buildSnapshot()
+    }
+    rec.dismissedInterruptionAt = lastEventAt
+    try {
+      await this.saveStore()
+    } catch (err) {
+      delete rec.dismissedInterruptionAt
+      throw err
+    }
+    // A display action must not trigger a monitoring/relay cycle.
+    this.activeSessions = this.activeSessions.filter((s) => s !== card)
+    const snapshot = this.buildSnapshot()
+    this.broadcast(snapshot)
+    await this.updateStatusBar(snapshot)
+    return snapshot
+  }
+
+  async toggleIgnore(key: string, ignored: boolean): Promise<GuardSnapshot> {
+    await this.ensureLoaded()
+    const set = new Set(this.store.ignoredKeys)
+    if (ignored) set.add(key)
+    else set.delete(key)
+    this.store.ignoredKeys = Array.from(set)
+    const rec = this.store.sessions[key]
+    if (rec) {
+      rec.ignored = ignored
+      this.addLog('info', ignored ? '已忽略该窗口的自动监控' : '已恢复该窗口的自动监控', rec.project)
+    }
+    await this.saveStore()
+    return this.refresh()
+  }
+
+  async setSetting(
+    key: keyof GuardSettings,
+    value: string | number | boolean
+  ): Promise<GuardSnapshot> {
+    await this.ensureLoaded()
+    await this.orca.settings.set(key, value)
+    await this.reloadSettings()
+    this.addLog('info', `更新设置 ${key} = ${String(value)}`)
+    await this.saveStore()
+    return this.refresh()
+  }
+
+  async focusTerminal(terminalId: string): Promise<{ focused: boolean }> {
+    if (!terminalId || !this.orca.host.has('terminal.focus')) return { focused: false }
+    const res = await this.orca.host.call('terminal.focus', { terminalId })
+    return { focused: Boolean(res?.focused) }
+  }
+
+  async openHandoff(workspaceId: string): Promise<{ opened: boolean }> {
+    if (!workspaceId || !this.orca.host.has('editor.open')) return { opened: false }
+    const res = await this.orca.host.call('editor.open', {
+      workspaceId,
+      path: 'HANDOFF.md'
+    })
+    return { opened: Boolean(res?.opened) }
+  }
+
+  async launchTask(
+    workspaceId: string,
+    taskPrompt: string
+  ): Promise<LaunchTaskResult> {
+    await this.ensureLoaded()
+    const cleanPrompt = String(taskPrompt || '').trim()
+    if (!workspaceId || !cleanPrompt) {
+      throw Object.assign(new Error('请选择工作区并填写任务目标'), { code: 'invalid_params' })
+    }
+    const ws = this.workspaces.find((w) => w.id === workspaceId)
+    const path = this.workspacePaths.get(workspaceId)
+    if (!ws || !path || cleanPrompt.length > 2000 || await isManagedByProjectRelay(path)) {
+      throw new Error('请选择未被项目接力托管的本地工作区，任务限 2000 字')
+    }
+    const project = ws.project
+    const launchId = randomUUID()
+    const launchAt = this.now()
+    const prompt = markedPrompt(launchId, buildQuickTaskPrompt(project, cleanPrompt, this.settings))
+    const launched = await this.desktop.launch({
+      workspaceId, path, prompt,
+      canLaunch: async () => !await isManagedByProjectRelay(path) && !this.stopped && this.workspacePaths.get(workspaceId) === path,
+      model: this.settings.defaultModel, effort: this.settings.defaultEffort
+    })
+    const { instance, ...receipt } = launched
+    if (instance && launched.terminalId && launched.promptDelivered && launched.terminalCreated) {
+      const key = 'term:' + launched.terminalId
+      const existing = this.store.sessions[key]
+      if (!existing) {
+        this.store.sessions[key] = {
+          key, workspaceId, workspacePath: path, project, branch: ws.branch, title: 'Codex',
+          terminalId: launched.terminalId, sessionId: null, warned: false, warnedAt: null,
+          manualBrake: false, handoffMtimeBeforeWarn: 0, relayed: false, ignored: false,
+          chainCount: 0, rounds: 0, contextTokens: 0, lastEventAt: launchAt, stateStartedAt: launchAt,
+          lastState: 'working', notifiedAlertKind: null, outcomeHint: null
+        }
+      }
+      const child = this.store.sessions[key]
+      if (child.workspaceId === workspaceId && !child.sessionId && !child.cliLaunch && !child.warned) {
+        child.cliLaunch = { marker: launchId, instance, at: launchAt }
+      }
+    }
+    const warning = launchWarning(launched)
+    const message = warning ?? `已快捷启动带接力规范的 Codex 任务（${this.settings.defaultModel} / ${this.settings.defaultEffort}）`
+    this.addLog(warning ? 'warning' : 'success', message, project)
+    await this.saveStore()
+    const snapshot = await this.refresh()
+    return { ...receipt, ok: !warning, message, snapshot }
+  }
+
+  async clearHistory(): Promise<GuardSnapshot> {
+    await this.ensureLoaded()
+    this.store.recent = []
+    this.store.logs = []
+    await this.saveStore()
+    const snapshot = this.buildSnapshot()
+    this.broadcast(snapshot)
+    return snapshot
+  }
+}

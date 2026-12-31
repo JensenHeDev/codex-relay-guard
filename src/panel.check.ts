@@ -1,0 +1,415 @@
+// Named scenarios for `orca plugin check` and `orca plugin shot --scenario <name>`.
+// Uses synthetic, anonymized data only.
+import { defineCheck } from 'orca/testing'
+import { DEFAULT_SETTINGS, type ComplianceSample, type GuardSnapshot } from './protocol'
+
+const NOW = Date.now()
+const samples = (passed: number, ...reasons: ComplianceSample['reason'][]): ComplianceSample[] =>
+  [...Array<null>(passed).fill(null), ...reasons].map((reason, i) => ({ reason, startedAt: NOW - (i + 1) * 60_000 }))
+
+const emptySnapshot: GuardSnapshot = {
+  settings: { ...DEFAULT_SETTINGS },
+  active: [],
+  finished: [],
+  recent: [],
+  logs: [],
+  workspaces: [
+    { id: 'ws-demo-1', label: 'demo-service (main)', project: 'demo-service', branch: 'main' },
+    { id: 'ws-demo-2', label: 'demo-web (feat/ui)', project: 'demo-web', branch: 'feat/ui' }
+  ],
+  summary: { activeCount: 0, warningCount: 0, alertCount: 0, maxUsagePct: 0 },
+  updatedAt: NOW,
+  lastError: null
+}
+
+const activeSnapshot: GuardSnapshot = {
+  settings: { ...DEFAULT_SETTINGS },
+  finished: [],
+  active: [
+    {
+      key: 'term:t-alert',
+      workspaceId: 'ws-demo-1',
+      workspacePath: '/workspace/demo-api',
+      project: 'demo-api',
+      branch: 'feat/auth',
+      terminalId: 't-alert',
+      sessionId: '00000000-0000-4000-8000-000000000001',
+      title: 'Codex',
+      agentState: 'working',
+      health: 'interrupted',
+      healthReason: '检测到 turn_aborted 或异常中断',
+      userTurns: 2,
+      rounds: 44,
+      toolCalls: 42,
+      roundStatus: 'in_range',
+      contextTokens: 136_000,
+      lastEventAt: NOW - 180_000,
+      stateStartedAt: NOW - 900_000,
+      warned: false,
+      warnedAt: null,
+      manualBrake: false,
+      ignored: false,
+      managedByProjectRelay: false,
+      hasHandoff: true,
+      chainCount: 1,
+      compacted: false
+    },
+    {
+      key: 'term:t-stall',
+      workspaceId: 'ws-demo-2',
+      workspacePath: '/workspace/demo-web',
+      project: 'demo-web',
+      branch: 'fix/layout',
+      terminalId: 't-stall',
+      sessionId: '00000000-0000-4000-8000-000000000002',
+      title: 'Codex',
+      agentState: 'working',
+      health: 'stalled',
+      healthReason: '已持续 7 分钟无新会话事件',
+      userTurns: 2,
+      rounds: 31,
+      toolCalls: 29,
+      roundStatus: 'in_range',
+      contextTokens: 98_000,
+      lastEventAt: NOW - 420_000,
+      stateStartedAt: NOW - 1_200_000,
+      warned: false,
+      warnedAt: null,
+      manualBrake: false,
+      ignored: false,
+      managedByProjectRelay: false,
+      hasHandoff: false,
+      chainCount: 0,
+      compacted: false
+    },
+    {
+      key: 'term:t-braked',
+      workspaceId: 'ws-demo-3',
+      workspacePath: '/workspace/demo-cli',
+      project: 'demo-cli',
+      branch: 'main',
+      terminalId: 't-braked',
+      sessionId: '00000000-0000-4000-8000-000000000003',
+      title: 'Codex',
+      agentState: 'working',
+      health: 'braked',
+      healthReason: '已发送硬刹车，等待当前轮收尾',
+      userTurns: 2,
+      rounds: 51,
+      toolCalls: 49,
+      roundStatus: 'in_range',
+      contextTokens: 152_000,
+      lastEventAt: NOW - 25_000,
+      stateStartedAt: NOW - 1_800_000,
+      warned: true,
+      warnedAt: NOW - 30_000,
+      manualBrake: false,
+      ignored: false,
+      managedByProjectRelay: false,
+      hasHandoff: true,
+      chainCount: 2,
+      compacted: false
+    },
+    {
+      key: 'term:t-normal',
+      workspaceId: 'ws-demo-4',
+      workspacePath: '/workspace/demo-docs',
+      project: 'demo-docs',
+      branch: 'docs/v2',
+      terminalId: 't-normal',
+      sessionId: '00000000-0000-4000-8000-000000000004',
+      title: 'Codex',
+      agentState: 'working',
+      health: 'normal',
+      healthReason: null,
+      userTurns: 1,
+      rounds: 18,
+      toolCalls: 16,
+      roundStatus: 'below_minimum',
+      contextTokens: 54_000,
+      lastEventAt: NOW - 12_000,
+      stateStartedAt: NOW - 300_000,
+      warned: false,
+      warnedAt: null,
+      manualBrake: false,
+      ignored: false,
+      managedByProjectRelay: false,
+      hasHandoff: false,
+      chainCount: 0,
+      compacted: false
+    }
+  ],
+  recent: [
+    {
+      id: 'rel-1',
+      project: 'demo-cli',
+      workspaceId: 'ws-demo-3',
+      branch: 'main',
+      rounds: 50,
+      contextTokens: 149_000,
+      outcome: 'relayed',
+      handoffStatus: 'CONTINUE',
+      relayedToTerminalId: 't-braked',
+      chainCount: 2,
+      completedAt: NOW - 1_900_000
+    },
+    {
+      id: 'rel-2',
+      project: 'demo-sdk',
+      workspaceId: 'ws-demo-5',
+      branch: 'release/1.0',
+      rounds: 34,
+      contextTokens: 112_000,
+      outcome: 'done',
+      handoffStatus: 'DONE',
+      relayedToTerminalId: null,
+      chainCount: 1,
+      completedAt: NOW - 3_600_000
+    }
+  ],
+  logs: [
+    {
+      id: 'log-1',
+      at: NOW - 30_000,
+      level: 'warning',
+      project: 'demo-cli',
+      message: '触发自动刹车（51 轮 / 152K），等待写出 HANDOFF.md'
+    },
+    {
+      id: 'log-2',
+      at: NOW - 180_000,
+      level: 'danger',
+      project: 'demo-api',
+      message: '异常中断：44 轮 / 136K（检测到 turn_aborted 或异常中断）'
+    },
+    {
+      id: 'log-3',
+      at: NOW - 1_900_000,
+      level: 'success',
+      project: 'demo-cli',
+      message: '已自动开新窗接力（第 2 次，gpt-6.3-astra / xhigh）'
+    }
+  ],
+  workspaces: [
+    { id: 'ws-demo-1', label: 'demo-api (feat/auth)', project: 'demo-api', branch: 'feat/auth' },
+    { id: 'ws-demo-2', label: 'demo-web (fix/layout)', project: 'demo-web', branch: 'fix/layout' }
+  ],
+  summary: { activeCount: 4, warningCount: 3, alertCount: 1, maxUsagePct: 100 },
+  updatedAt: NOW,
+  lastError: null
+}
+
+const pausedSnapshot: GuardSnapshot = {
+  settings: { ...DEFAULT_SETTINGS, enabled: false, autoRelay: false },
+  finished: [],
+  active: [
+    {
+      key: 'term:t-managed',
+      workspaceId: 'ws-demo-6',
+      workspacePath: '/workspace/demo-core',
+      project: 'demo-core',
+      branch: 'main',
+      terminalId: 't-managed',
+      sessionId: '00000000-0000-4000-8000-000000000006',
+      title: 'Codex',
+      agentState: 'working',
+      health: 'managed',
+      healthReason: '检测到 .codex-relay/running，已自动避让',
+      userTurns: 2,
+      rounds: 22,
+      toolCalls: 20,
+      roundStatus: 'in_range',
+      contextTokens: 78_000,
+      lastEventAt: NOW - 20_000,
+      stateStartedAt: NOW - 500_000,
+      warned: false,
+      warnedAt: null,
+      manualBrake: false,
+      ignored: false,
+      managedByProjectRelay: true,
+      hasHandoff: true,
+      chainCount: 0,
+      compacted: false
+    },
+    {
+      key: 'term:t-ignored',
+      workspaceId: 'ws-demo-7',
+      workspacePath: '/workspace/demo-lab',
+      project: 'demo-lab',
+      branch: 'exp/bench',
+      terminalId: 't-ignored',
+      sessionId: '00000000-0000-4000-8000-000000000007',
+      title: 'Codex',
+      agentState: 'waiting',
+      health: 'ignored',
+      healthReason: '已手动忽略，暂停自动刹车与接力',
+      userTurns: 2,
+      rounds: 12,
+      toolCalls: 10,
+      roundStatus: 'below_minimum',
+      contextTokens: 32_000,
+      lastEventAt: NOW - 60_000,
+      stateStartedAt: NOW - 400_000,
+      warned: false,
+      warnedAt: null,
+      manualBrake: false,
+      ignored: true,
+      managedByProjectRelay: false,
+      hasHandoff: false,
+      chainCount: 0,
+      compacted: false
+    }
+  ],
+  recent: [],
+  logs: [
+    {
+      id: 'log-p1',
+      at: NOW - 10_000,
+      level: 'info',
+      project: null,
+      message: '更新设置 enabled = false'
+    }
+  ],
+  workspaces: [
+    { id: 'ws-demo-6', label: 'demo-core (main)', project: 'demo-core', branch: 'main' }
+  ],
+  summary: { activeCount: 1, warningCount: 0, alertCount: 0, maxUsagePct: 52 },
+  updatedAt: NOW,
+  lastError: null
+}
+
+export default defineCheck({
+  window_review: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...activeSnapshot,
+        active: [
+          { ...activeSnapshot.active[3], project: 'demo-long-project-name-for-narrow-sidebars', binding: 'observed',
+            brakeUnavailable: true, sessionId: null },
+          { ...activeSnapshot.active[2], rounds: 86, contextTokens: 228_000, defense: 'sent', brakeTurns: 1,
+            healthReason: '终极刹车已发送一次，等待自然收尾，不再重发' },
+          { ...activeSnapshot.active[1], terminalId: null, binding: 'unknown', roundStatus: 'unknown',
+            health: 'normal', healthReason: '会话或日志无法唯一匹配，仅监控', brakeUnavailable: true }
+        ],
+        finished: [{ ...activeSnapshot.active[0], agentState: 'done', health: 'normal', healthReason: null,
+          missingTools: 1, userTurns: 1, rounds: 13, roundStatus: 'below_minimum' }],
+        summary: { activeCount: 3, warningCount: 2, alertCount: 0, maxUsagePct: 100 }
+      })
+    }
+  },
+  local_overview: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        settings: { ...DEFAULT_SETTINGS, warningTokensK: 180 },
+        metrics: { cachePct: 87, tokensPerSecond: 42.6, passed: 47, total: 50, failures: { fewUsers: 3 },
+          samples: samples(19, 'fewUsers') },
+        active: [
+          { ...activeSnapshot.active[3], key: 'sess:sample', terminalId: null, project: 'demo-service',
+            rounds: 3, toolCalls: 2, contextTokens: 12_000, lastEventAt: NOW, branch: 'main' },
+          { ...activeSnapshot.active[1], showActivityTime: true, rounds: 63, contextTokens: 158_000 }
+        ],
+        summary: { activeCount: 2, warningCount: 2, alertCount: 0, maxUsagePct: 88 }
+      })
+    }
+  },
+  compliance_details: {
+    persisted: { plugin: { complianceOpen: true } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        metrics: {
+          cachePct: 91, tokensPerSecond: 32.8, passed: 24, total: 50,
+          failures: { fewUsers: 15, error: 6, priorAbnormal: 3, interrupted: 1, fewRounds: 1 },
+          samples: samples(13, 'fewBoth', 'fewBoth', 'fewUsers', 'fewRounds', 'error', 'interrupted', 'priorAbnormal')
+        }
+      })
+    }
+  },
+  compliance_calibrated: {
+    persisted: { plugin: { complianceOpen: true, complianceSince: NOW - 150_000 } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        metrics: { cachePct: 96, tokensPerSecond: 38.7, passed: 1, total: 4,
+          failures: { interrupted: 1, error: 1, fewUsers: 1 },
+          samples: [...samples(0, 'error', 'interrupted', 'fewUsers'), { startedAt: null, reason: null }] }
+      })
+    }
+  },
+  chat_starting: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        active: [{ ...activeSnapshot.active[3], terminalId: null, key: 'sess:first', health: 'normal',
+          healthReason: '会话或日志无法唯一匹配，仅监控', project: 'demo-service', branch: 'main',
+          rounds: 0, contextTokens: 0, toolCalls: 0, userTurns: 0, roundStatus: 'unknown', brakeUnavailable: true,
+          stateStartedAt: NOW - 130 * 60_000, lastEventAt: NOW - 130 * 60_000, showActivityTime: false }],
+        summary: { activeCount: 1, warningCount: 0, alertCount: 0, maxUsagePct: 0 }
+      })
+    }
+  },
+  worker_idle: {
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  },
+  empty: {
+    requests: {
+      'guard.snapshot': () => emptySnapshot
+    }
+  },
+  interrupted_done: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        active: [{ ...activeSnapshot.active[0], agentState: 'done', stateStartedAt: NOW - 180_000 }],
+        summary: { activeCount: 1, warningCount: 0, alertCount: 1, maxUsagePct: 91 }
+      })
+    }
+  },
+  pirten_thresholds: {
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        active: [{ ...activeSnapshot.active[3], hasHandoff: true }],
+        finished: [{
+          ...activeSnapshot.active[3], key: 'term:t-done', terminalId: 't-done',
+          project: 'demo-api', branch: 'main', agentState: 'done', userTurns: 2,
+          rounds: 14, toolCalls: 11, contextTokens: 38_000, stateStartedAt: NOW - 12_000
+        }],
+        summary: { activeCount: 1, warningCount: 1, alertCount: 0, maxUsagePct: 36 }
+      })
+    }
+  },
+  active_mixed: {
+    persisted: {
+      plugin: { recentOpen: true, logsOpen: true }
+    },
+    requests: {
+      'guard.snapshot': () => activeSnapshot
+    }
+  },
+  unconfirmed_relay: {
+    persisted: { plugin: { recentOpen: true, logsOpen: true } },
+    requests: {
+      'guard.snapshot': (): GuardSnapshot => ({
+        ...emptySnapshot,
+        recent: [{ ...activeSnapshot.recent[0], outcome: 'needs_review' }],
+        logs: [{
+          id: 'log-review', at: NOW, level: 'warning', project: 'demo-cli',
+          message: '检测到新终端，任务投递未确认。请核对已创建的窗口，勿重复启动'
+        }]
+      })
+    }
+  },
+  paused_and_new_task: {
+    persisted: {
+      plugin: { recentOpen: false, logsOpen: false, showNewTask: true }
+    },
+    requests: {
+      'guard.snapshot': () => pausedSnapshot
+    }
+  }
+})

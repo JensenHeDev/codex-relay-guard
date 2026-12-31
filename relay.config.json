@@ -1,0 +1,17 @@
+{
+  "model": "gpt-6.3-astra",
+  "effort": "xhigh",
+  "stages": [
+    {
+      "title": "修复 Orca 已创建终端时的回执误判",
+      "prompt": "先读 HANDOFF.md，按下一步清单修复已安装插件实测发现的回执误报，保留去重和接力计数，补匿名测试并复验。严禁自动重试启动、真实开窗、重装或代批新的权限。"
+    }
+  ],
+  "project": "codex-relay-guard",
+  "checks": [
+    "orca plugin validate . --json",
+    "orca plugin test . --json",
+    "orca plugin check . --json",
+    "orca plugin inspect . --json"
+  ]
+}

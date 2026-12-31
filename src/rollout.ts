@@ -1,0 +1,565 @@
+// Read-only local Codex session JSONL parser, rollout matcher, project-relay avoidance,
+// HANDOFF.md classifier, and Pirten-compliant prompt builders.
+import { readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import type { GuardSettings, HandoffStatus } from './protocol'
+
+export interface RolloutMeta {
+  id?: string
+  sessionId?: string
+  source?: 'cli' | 'other'
+  subagent?: boolean
+  otherProvider?: boolean
+  cwd?: string
+  timestamp?: string
+}
+
+export interface RolloutMeter {
+  rounds: number
+  userTurns: number
+  brakeTurns: number
+  context: number
+  meta: RolloutMeta | null
+  toolCalls: number
+  lastEventAt: number
+  ended: boolean
+  interrupted: boolean
+  failed: boolean
+  compacted: boolean
+  abnormal: boolean
+  unmatchedTools: number
+  input: number
+  cached: number
+  output: number
+  responseMs: number
+  turnFailure: 'filtered' | 'error' | null
+}
+
+export interface HandoffEvaluation {
+  status: HandoffStatus
+  sectionsFound: string[]
+  validHead: boolean
+  project: string | null
+  marker: string | null
+}
+
+const REQUIRED_SECTIONS = ['当前进度', '已改文件', '验证结果', '下一步清单'] as const
+
+export function normalizePath(input: string): string {
+  if (!input) return ''
+  const path = resolve(String(input)).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? path.toLowerCase() : path
+}
+
+export function isWslOrRemotePath(input: string): boolean {
+  const lower = String(input || '').trim().toLowerCase()
+  return (
+    lower.startsWith('\\\\wsl.localhost\\') ||
+    lower.startsWith('\\\\wsl$\\') ||
+    lower.startsWith('//wsl.localhost/') ||
+    lower.startsWith('//wsl$/')
+  )
+}
+
+export function defaultCodexHome(): string {
+  return process.env.CODEX_HOME || join(homedir(), '.codex')
+}
+
+function classifyTurnFailure(error: unknown): 'filtered' | 'error' {
+  if (!error || typeof error !== 'object') return 'error'
+  const rawMessage = (error as { message?: unknown }).message
+  if (typeof rawMessage !== 'string') return 'error'
+  let body: { status?: unknown; error?: { code?: unknown; message?: unknown } } | null = null
+  try {
+    body = JSON.parse(rawMessage)
+  } catch {
+    return 'error'
+  }
+  const message = body?.error?.message
+  if (
+    body?.status === 400 &&
+    body?.error?.code === 'invalid_request_error' &&
+    typeof message === 'string' &&
+    message.includes('疑似真实密钥/私钥/凭据') &&
+    message.includes('已拦截未转发') &&
+    message.includes('新开会话')
+  ) {
+    return 'filtered'
+  }
+  return 'error'
+}
+
+// A task spans many API responses. Incremental scans must preserve response boundaries.
+export interface RolloutCursor extends RolloutMeter {
+  counting: {
+    pending: Map<string, number>
+    userSources: Set<'task' | 'item' | 'event'>
+    lastTaskId?: string
+    taskAt?: number
+    completedAt?: number
+    launchId?: string
+    firstInputSeen?: boolean
+    brakeCounted?: boolean
+    guardMarker?: string
+    guardTask?: string
+    closedGuard?: string
+    closedTask?: string
+    followupTo?: string
+    followupAt?: number
+    usageSeen: boolean
+    cumulative?: number
+    replyOpen: boolean
+    responseId?: string
+    // Historical completion includes explicit final answers. It never authorizes a relay.
+    closed: boolean
+    startedAt?: number
+    replyAt?: number
+    returnedAt?: number
+    recordId?: string
+    recordTotal?: number
+    awaitingSnapshot?: boolean
+    pendingTokens?: number
+    invalidLine?: boolean
+  }
+}
+
+export function createEmptyMeter(): RolloutCursor {
+  return {
+    rounds: 0,
+    userTurns: 0,
+    brakeTurns: 0,
+    counting: { pending: new Map(), userSources: new Set(), usageSeen: false, replyOpen: false, closed: false },
+    context: 0,
+    meta: null,
+    toolCalls: 0,
+    lastEventAt: 0,
+    ended: false,
+    interrupted: false,
+    failed: false,
+    compacted: false,
+    abnormal: false, unmatchedTools: 0,
+    input: 0, cached: 0, output: 0, responseMs: 0,
+    turnFailure: null
+  }
+}
+
+function isUserInput(content: unknown): boolean {
+  // Older rollouts may only have role markers. Codex also wraps project and
+  // environment instructions in user-role items before the actual request.
+  if (content === undefined) return true
+  const parts = Array.isArray(content) ? content : [content]
+  return parts.some((part) => {
+    if (part?.type === 'input_image') return true
+    const text = typeof part === 'string' ? part : part?.text
+    return typeof text === 'string' && text.trim() !== '' &&
+      !/^(?:# AGENTS\.md instructions\b|<(?:environment_context|instructions|permissions|system|developer|subagent_notification|turn_aborted|skill|collaboration_mode)\b)/i.test(text.trimStart())
+  })
+}
+
+function startResponse(meter: RolloutCursor, timestamp: number): void {
+  const c = meter.counting
+  c.startedAt = timestamp > 0 ? timestamp : undefined
+  c.replyAt = c.returnedAt = undefined
+}
+
+function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event', timestamp: number, content?: unknown): void {
+  const c = meter.counting
+  // A submission can appear in three streams. Pair only adjacent representations,
+  // so a missing stream in a later turn cannot hide a real follow-up.
+  if (c.userSources.has(source)) c.userSources.clear()
+  if (!c.userSources.size) {
+    meter.userTurns++
+    c.brakeCounted = false
+    c.taskAt = timestamp > 0 ? timestamp : undefined
+    c.completedAt = undefined
+  }
+  if (source !== 'task') {
+    const first = Array.isArray(content) ? content[0] : content
+    const text = typeof first === 'string' ? first : first?.text
+    if (typeof text === 'string') {
+      // Only a standalone Guard header in the first real submission can
+      // identify a launch. Never search assistant text, tool output or quotes.
+      if (!c.firstInputSeen && meter.userTurns === 1) {
+        c.launchId = /^【Codex Relay Guard 启动标记｜([\da-f-]{36})】\r?\n【[^\r\n]+(?:自动接力窗口|接力规范任务)｜Codex Relay Guard】\r?\n/.exec(text)?.[1]
+      }
+      if (/^【Codex Relay Guard (?:自动|手动|终极)刹车｜[^\r\n]+】/.test(text.trimStart())) {
+        if (!c.brakeCounted) meter.brakeTurns++
+        c.brakeCounted = true
+        c.guardTask = c.lastTaskId
+        c.guardMarker = /<!-- codex-relay-guard: ([\da-f-]{36}) -->/.exec(text)?.[1]
+        c.closedGuard = c.followupTo = undefined
+      } else if (text.trim() && c.closedGuard && c.lastTaskId && c.closedTask !== c.lastTaskId &&
+          c.taskAt && timestamp >= c.taskAt && !/^【(?:Codex Relay Guard|[^\n】]+｜Codex Relay Guard】)/.test(text.trimStart())) {
+        c.followupTo = c.closedGuard
+        c.followupAt = c.taskAt
+      }
+    }
+    c.firstInputSeen = true
+  }
+  c.userSources.add(source)
+  // Some resumed logs omit task_started. A previous completion cannot authorize
+  // a relay or suppress braking the new request.
+  meter.ended = false
+  c.closed = false
+  c.awaitingSnapshot = false
+  startResponse(meter, timestamp)
+  c.replyOpen = false
+  c.responseId = undefined
+}
+
+function positiveCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+interface TokenUsage {
+  total_tokens?: unknown
+  input_tokens?: unknown
+  cached_input_tokens?: unknown
+  output_tokens?: unknown
+  reasoning_output_tokens?: unknown
+}
+
+// Current Codex writes token_usage_record at response completion, then the
+// tool result, then a token_count snapshot of the SAME response. Older logs
+// may only have the latter two. In that case time up to the call itself.
+function timeOutput(meter: RolloutCursor, tokens: TokenUsage | undefined, timestamp: number): void {
+  const c = meter.counting
+  const end = c.returnedAt === undefined ? timestamp : c.replyAt
+  const elapsed = (end ?? NaN) - (c.startedAt ?? NaN)
+  startResponse(meter, c.returnedAt ?? timestamp)
+
+  const output = tokens?.output_tokens
+  const reasoning = tokens?.reasoning_output_tokens === undefined ? 0 : tokens.reasoning_output_tokens
+  if (!positiveCount(output) || !(reasoning === 0 || positiveCount(reasoning)) || reasoning >= output) return
+  const visible = output - reasoning
+  // Reject batched timestamps, idle gaps and implausible bursts, never clamp.
+  if (!(elapsed >= 500 && elapsed <= 5 * 60_000) || visible * 1000 > elapsed * 500) return
+  meter.output += visible
+  meter.responseMs += elapsed
+}
+
+function observeRecord(meter: RolloutCursor, payload: Record<string, unknown>, timestamp: number): void {
+  const c = meter.counting
+  const id = typeof payload.response_id === 'string' ? payload.response_id : undefined
+  const total = (payload.thread_token_usage as TokenUsage | undefined)?.total_tokens
+  const tokens = payload.usage as TokenUsage | undefined
+  if (!positiveCount(tokens?.output_tokens) || (id && id === c.recordId)) return
+  if (positiveCount(total) && total <= Math.max(c.recordTotal ?? 0, c.cumulative ?? 0)) return
+  c.recordTotal = positiveCount(total) ? total : undefined
+  c.recordId = id
+  c.awaitingSnapshot = true
+  c.pendingTokens = positiveCount(tokens.total_tokens) ? tokens.total_tokens : undefined
+  timeOutput(meter, tokens, timestamp)
+}
+
+function observeUsage(meter: RolloutCursor, info: unknown, timestamp: number): void {
+  const usage = info as {
+    last_token_usage?: TokenUsage
+    total_token_usage?: { total_tokens?: unknown }
+  } | null
+  const last = usage?.last_token_usage?.total_tokens
+  const total = usage?.total_token_usage?.total_tokens
+  if (positiveCount(last)) meter.context = Math.max(meter.context, last)
+  if (!positiveCount(last) && (last !== undefined || !positiveCount(total))) return
+
+  // Codex can re-emit the previous cumulative snapshot on a rate-limit update.
+  // Equal per-response sizes alone are NOT duplicates.
+  const c = meter.counting
+  if (positiveCount(total)) {
+    if (total === c.cumulative) return
+    c.cumulative = total
+  }
+  c.userSources.clear()
+  meter.rounds = c.usageSeen ? meter.rounds + 1 : 1
+  c.usageSeen = true
+  const tokens = usage?.last_token_usage
+  const input = tokens?.input_tokens
+  const cached = tokens?.cached_input_tokens
+  if (positiveCount(input) && (cached === 0 || positiveCount(cached)) && cached <= input) {
+    meter.input += input
+    meter.cached += cached
+  }
+  // Keep cache accounting and the guard's round counter on the original stream.
+  const covered = positiveCount(total) && c.recordTotal !== undefined
+    ? total <= c.recordTotal : c.awaitingSnapshot
+  if (!covered) timeOutput(meter, tokens, timestamp)
+  c.awaitingSnapshot = false
+}
+
+export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, unknown>): void {
+  const tsRaw = event.timestamp
+  const ts = typeof tsRaw === 'string' ? Date.parse(tsRaw) : typeof tsRaw === 'number' ? tsRaw : NaN
+  if (Number.isFinite(ts) && ts > meter.lastEventAt) meter.lastEventAt = ts
+
+  const type = event.type
+  const payload =
+    event.payload && typeof event.payload === 'object'
+      ? (event.payload as Record<string, unknown>)
+      : {}
+
+  if (type === 'session_meta' && !meter.meta) {
+    // A fork can replay the parent's session_meta after its own header.
+    const source = payload.source
+    const provider = typeof payload.model_provider === 'string' ? payload.model_provider.trim().toLowerCase() : ''
+    meter.meta = {
+      id: typeof payload.id === 'string' ? payload.id : undefined,
+      sessionId: typeof payload.session_id === 'string' ? payload.session_id : undefined,
+      source: source === 'cli' ? 'cli' : source == null ? undefined : 'other',
+      subagent: source === 'subagent' || payload.thread_source === 'subagent' ||
+        !!(source && typeof source === 'object' && 'subagent' in source) || !!payload.parent_thread_id,
+      otherProvider: !!provider && provider !== 'pirten',
+      cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
+      timestamp: typeof payload.timestamp === 'string' ? payload.timestamp : undefined
+    }
+    return
+  }
+
+  if (type === 'token_usage_record') {
+    observeRecord(meter, payload, ts)
+    return
+  }
+
+  if (type === 'response_item') {
+    const itemType = payload.type
+    const c = meter.counting
+    const tool = itemType === 'function_call' || itemType === 'custom_tool_call' || itemType === 'web_search_call'
+    const assistant = itemType === 'message' && payload.role === 'assistant'
+    // Keep the original function/custom-call signal for relay eligibility.
+    const call = itemType === 'function_call' || itemType === 'custom_tool_call'
+    const result = itemType === 'function_call_output' || itemType === 'custom_tool_call_output'
+    if (call || result) {
+      // Parallel tools may finish out of order. Never let a foreign or duplicate
+      // result close another call. Older logs pair anonymous calls only by kind.
+      const kind = String(itemType).replace(/_output$/, '')
+      const key = kind + ':' + (typeof payload.call_id === 'string' ? payload.call_id : '')
+      const pending = c.pending.get(key) ?? 0
+      if (call) {
+        meter.toolCalls++
+        meter.unmatchedTools++
+        c.pending.set(key, pending + 1)
+      } else if (pending) {
+        meter.unmatchedTools--
+        if (pending === 1) c.pending.delete(key)
+        else c.pending.set(key, pending - 1)
+      }
+    }
+    if (assistant || tool || itemType === 'reasoning') meter.ended = false
+    if (assistant || tool) {
+      c.userSources.clear()
+      if (c.returnedAt !== undefined) startResponse(meter, c.returnedAt)
+      c.replyAt = ts
+      c.closed = assistant && payload.phase === 'final_answer' &&
+        (payload.status == null || payload.status === 'completed')
+    }
+    if (itemType === 'reasoning') c.closed = false
+    if (itemType === 'message' && payload.role === 'user' && isUserInput(payload.content)) {
+      observeUserTurn(meter, 'item', ts, payload.content)
+    } else if (result) {
+      if (c.replyAt !== undefined) c.returnedAt = ts
+      else startResponse(meter, ts)
+      c.replyOpen = false
+      c.responseId = undefined
+    } else if (!c.usageSeen && (assistant || tool)) {
+      // Without usage, group introductory text and parallel calls until a
+      // result or a new assistant reply. An explicit response ID takes priority.
+      const id = typeof payload.response_id === 'string' ? payload.response_id : undefined
+      const startsReply = id && c.responseId ? id !== c.responseId : assistant || !c.replyOpen
+      if (startsReply) meter.rounds++
+      c.replyOpen = true
+      c.responseId = id
+    }
+    return
+  }
+
+  if (type === 'event_msg') {
+    const msgType = payload.type
+    if (msgType === 'token_count') {
+      observeUsage(meter, payload.info, ts)
+    }
+    if (msgType === 'user_message' && isUserInput(payload.message)) {
+      observeUserTurn(meter, 'event', ts, payload.message)
+    }
+    if (msgType === 'task_started') {
+      const id = typeof payload.turn_id === 'string' ? payload.turn_id : undefined
+      if (!id || id !== meter.counting.lastTaskId) {
+        meter.counting.followupTo = undefined
+        meter.counting.followupAt = undefined
+        observeUserTurn(meter, 'task', ts)
+      }
+      meter.counting.lastTaskId = id
+      meter.ended = false
+      meter.interrupted = false
+      meter.failed = meter.compacted
+      meter.turnFailure = null
+    }
+    if (msgType === 'task_complete' || msgType === 'turn_aborted') {
+      meter.counting.userSources.clear()
+      meter.counting.closed = true
+      meter.counting.completedAt = ts > 0 ? ts : undefined
+      startResponse(meter, 0)
+      meter.counting.replyOpen = false
+      meter.counting.responseId = undefined
+    }
+    if (msgType === 'turn_aborted') {
+      meter.ended = false
+      meter.interrupted = true
+      meter.counting.guardMarker = undefined
+      meter.abnormal = true
+    }
+    if (msgType === 'task_complete' && !meter.interrupted) {
+      if (payload.error != null) {
+        meter.counting.guardMarker = undefined
+        meter.ended = false
+        meter.abnormal = true
+        meter.turnFailure = classifyTurnFailure(payload.error)
+      } else if (!meter.turnFailure) {
+        meter.ended = true
+        const c = meter.counting
+        if (c.guardMarker && c.guardTask === c.lastTaskId && c.lastTaskId &&
+            (!payload.turn_id || payload.turn_id === c.lastTaskId)) {
+          c.closedGuard = c.guardMarker
+          c.closedTask = c.lastTaskId
+          c.guardMarker = undefined
+        }
+      }
+    }
+    if (msgType === 'context_compacted' || msgType === 'compacted') {
+      meter.compacted = meter.failed = true
+    }
+    if (msgType === 'error') {
+      meter.abnormal = meter.failed = true
+    }
+    return
+  }
+
+  if (type === 'compacted' || type === 'context_compacted') {
+    meter.compacted = true
+    meter.failed = true
+  }
+}
+
+export function observeLine(cursor: RolloutCursor, line: string): boolean {
+  if (!line.trim()) return true
+  try {
+    const value = JSON.parse(line)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    observeRolloutEvent(cursor, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function isManagedByProjectRelay(workspacePath: string, _sessionId?: string | null): Promise<boolean> {
+  if (!workspacePath) return false
+  const relayDir = join(workspacePath, '.codex-relay')
+  try {
+    await stat(join(relayDir, 'running'))
+  } catch (error) {
+    return (error as { code?: string }).code !== 'ENOENT'
+  }
+  try {
+    return JSON.parse(await readFile(join(relayDir, 'state.json'), 'utf8'))?.status !== 'complete'
+  } catch {
+    return true
+  }
+}
+
+export async function getHandoffMtime(workspacePath: string): Promise<number> {
+  try {
+    return (await stat(join(workspacePath, 'HANDOFF.md'))).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+export async function readWorkspaceHandoff(workspacePath: string): Promise<HandoffEvaluation | null> {
+  try {
+    return evaluateHandoffText(await readFile(join(workspacePath, 'HANDOFF.md'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+export function evaluateHandoffText(text: string): HandoffEvaluation {
+  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  const head = /^#\s+(.+?)\s+([1-9]\d*)\/([1-9]\d*)\s+(DONE|CONTINUE|BLOCKED)$/.exec(lines[0].trim())
+  const validHead = Boolean(head && Number(head[2]) <= Number(head[3]))
+  const markers = lines.map((line) => /^<!-- codex-relay-guard: ([\da-f-]+) -->$/.exec(line.trim()))
+    .filter((match) => match !== null)
+  const sectionsFound: string[] = []
+  for (const heading of REQUIRED_SECTIONS) {
+    const at = lines.findIndex((line) => line.trim() === `## ${heading}`)
+    if (at < 0) continue
+    const body = lines.slice(at + 1).find((line) => line.trim() && !line.trim().startsWith('<!--'))
+    if (body && !/^#/.test(body.trim())) {
+      sectionsFound.push(heading)
+    }
+  }
+
+  return {
+    status: validHead && head ? (head[4] as HandoffStatus) : 'NONE',
+    project: validHead && head ? head[1] : null,
+    marker: markers.length === 1 ? markers[0]?.[1] ?? null : null,
+    sectionsFound,
+    validHead
+  }
+}
+
+export function buildBrakePrompt(
+  rounds: number,
+  contextTokens: number,
+  project: string,
+  reason: 'auto' | 'manual' | 'final',
+  marker?: string
+): string {
+  const contextK = Math.round(contextTokens / 1000)
+  const header =
+    reason === 'final'
+      ? `【Codex Relay Guard 终极刹车｜${project}】续发后已达最后防线（${rounds} 轮 / ${contextK}K）。`
+      : reason === 'manual'
+      ? `【Codex Relay Guard 手动刹车｜${project}】用户要求提前收尾并交接（当前 ${rounds} 轮 / ${contextK}K 上下文）。`
+      : `【Codex Relay Guard 自动刹车｜${project}】当前窗口已达到安全阈值（${rounds} 轮 / ${contextK}K 上下文）。`
+  return [
+    header,
+    '先等待已发出的工具全部返回，不要打断执行。本提醒只用于安全收尾，不代表用户追加需求。',
+    '请立即停止新功能开发、新增测试或重复编译，在 1～2 次调用内完成交接（请勿执行 /compact 或切换模型）：',
+    `1. 将当前进度、已改文件、验证结果与下一步清单写入根目录 HANDOFF.md（首行严格写为 # ${project} 1/1 CONTINUE；若已全部完成写 DONE，遇阻塞写 BLOCKED）。`,
+    ...(marker ? [`首行下方单独一行原样写入交接标记 <!-- codex-relay-guard: ${marker} -->，替换旧标记。`] : []),
+    '四节分别使用 ## 当前进度、## 已改文件、## 验证结果、## 下一步清单 作为标题，每节填写实质内容。',
+    reason === 'final'
+      ? '2. 仅写交接并简短汇报，随后自然结束。请勿自行开窗、继续发消息、压缩或强行中断进程。此轮留待人工复核。'
+      : '2. 写完 HANDOFF.md 后简短汇报并立刻结束本轮回复，不要继续调用工具，等待自动开新窗口接力。'
+  ].join('\n')
+}
+
+export function buildRelayLaunchPrompt(project: string, settings: GuardSettings): string {
+  return [
+    `【${project} 自动接力窗口｜Codex Relay Guard】`,
+    `模型要求：${settings.defaultModel}（推理等级：${settings.defaultEffort}），请勿压缩上下文（禁止 /compact）、不换模型、不对短问答凑轮数。`,
+    '',
+    '仅在确有需求歧义、风险决策或验收问题时，尽早请用户确认。不要为了轮数提问或自动代答。',
+    '1. 先读取根目录 HANDOFF.md 和当前工作区未提交改动，核对状态后继续完成「下一步清单」中的任务。',
+    `2. 接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文或收到刹车提醒时，立即停手更新根目录 HANDOFF.md（首行写 # ${project} 1/1 CONTINUE、DONE 或 BLOCKED，含「当前进度 / 已改文件 / 验证结果 / 下一步清单」四节），随后结束本轮等待自动接力。`
+  ].join('\n')
+}
+
+export function buildQuickTaskPrompt(
+  project: string,
+  taskPrompt: string,
+  settings: GuardSettings
+): string {
+  return [
+    `【${project} 接力规范任务｜Codex Relay Guard】`,
+    `模型要求：${settings.defaultModel}（推理等级：${settings.defaultEffort}），严禁 /compact 或中途切换模型。`,
+    '',
+    '任务目标：',
+    taskPrompt.trim(),
+    '',
+    '交接底线：',
+    '- 如有影响结果的需求歧义或风险决策，尽早请用户确认。不要为了轮数提问或自动代答。',
+    `- 如根目录已存在 HANDOFF.md，先读取并衔接未完成进度。`,
+    `- 接近 ${settings.warningRounds} 轮 / ${settings.warningTokensK}K 上下文或收到刹车指令时，立刻停手更新根目录 HANDOFF.md（首行 # ${project} 1/1 CONTINUE / DONE / BLOCKED，含四节），简短汇报后结束本轮，等待自动接力。`
+  ].join('\n')
+}

@@ -1,0 +1,183 @@
+{
+  "manifestVersion": 2,
+  "id": "codex-relay-guard",
+  "name": "Codex Relay Guard",
+  "version": "0.4.0",
+  "icon": "assets/icon.png",
+  "description": "全局监控本机 Codex 会话与用量，提供 Pirten 轮数护栏、本地性能与合规估算。支持原生 Chat 和 CLI 终端双路径刹车，核验 HANDOFF.md 后自动接力。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "codex-relay-guard",
+        "title": "Codex Relay Guard",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "guard-summary",
+        "text": "Codex 空闲",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Codex Relay Guard — 点击打开右侧监控面板",
+        "command": "codex-relay-guard.openPanel"
+      }
+    ],
+    "commands": [
+      {
+        "id": "codex-relay-guard.openPanel",
+        "title": "Codex Relay Guard: 打开监控侧边栏"
+      },
+      {
+        "id": "codex-relay-guard.refresh",
+        "title": "Codex Relay Guard: 立即刷新监控"
+      },
+      {
+        "id": "codex-relay-guard.toggleGuard",
+        "title": "Codex Relay Guard: 切换全局自动守护"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "启用全局自动守护",
+        "description": "关闭后仅保留只读监控，不自动发送刹车指令或开新窗接力。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoRelay",
+        "title": "自动开新窗接力",
+        "description": "确认窗口结束、交接标记及四节内容后，通过本机 Orca CLI 启动新终端。短问答仅手动接力。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "warningRounds",
+        "title": "自动刹车轮数阈值",
+        "description": "活跃 Codex 窗口达到该轮数时自动发送硬刹车提醒写入 HANDOFF.md。",
+        "type": "integer",
+        "default": 75,
+        "minimum": 10,
+        "maximum": 95
+      },
+      {
+        "key": "warningTokensK",
+        "title": "自动刹车上下文阈值 (K)",
+        "description": "峰值上下文 Token 占用达到该值（单位 K）时自动发送硬刹车提醒。",
+        "type": "integer",
+        "default": 150,
+        "minimum": 40,
+        "maximum": 240
+      },
+      {
+        "key": "stallMinutes",
+        "title": "疑似停滞判定时长 (分钟)",
+        "description": "运行中窗口超过该时长无新会话事件时标记为疑似停滞。",
+        "type": "integer",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 60
+      },
+      {
+        "key": "maxRelaysPerChain",
+        "title": "单链最大连续接力次数",
+        "description": "防止异常任务无限循环开窗，达到上限后自动暂停并通知。",
+        "type": "integer",
+        "default": 6,
+        "minimum": 1,
+        "maximum": 20
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "监控轮询间隔 (秒)",
+        "description": "后台读取本地会话记录与检查交接文件的周期。",
+        "type": "integer",
+        "default": 5,
+        "minimum": 3,
+        "maximum": 60
+      },
+      {
+        "key": "notifyOnEvents",
+        "title": "关键事件桌面通知",
+        "description": "触发自动刹车、新窗接力、DONE/BLOCKED 或异常中断时发送桌面通知。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "defaultModel",
+        "title": "新窗口模型",
+        "description": "通过本机 Orca CLI 的 --model 参数指定新窗口模型，不更改当前窗口。",
+        "type": "string",
+        "default": "gpt-6.3-astra",
+        "maxLength": 64
+      },
+      {
+        "key": "defaultEffort",
+        "title": "接力推理档位",
+        "description": "通过本机 Orca CLI 的 --effort 参数指定新窗口推理等级。",
+        "type": "string",
+        "default": "xhigh",
+        "enum": [
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "enumLabels": [
+          "medium",
+          "high",
+          "xhigh (推荐)"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

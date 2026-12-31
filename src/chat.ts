@@ -1,0 +1,120 @@
+// Orca 1.4.328 exposes the provider thread to agents.list and the chat address to
+// the CLI. Neither ID can substitute for the other. Only project the current,
+// proven link from the local v2 session index. Never read prompts or credentials.
+import { join } from 'node:path'
+
+export interface ChatLink {
+  chatId: string
+  threadId: string
+  worktreeId: string
+  fence: number
+  turnAt: number
+}
+
+export type ReadLinks = (ids: string[]) => ChatLink[]
+
+const projection = `
+  SELECT r.session_id AS chatId,
+         json_extract(h.value, '$.handle.threadId') AS threadId,
+         json_extract(r.record_json, '$.location.workspaceId') AS worktreeId,
+         json_extract(r.record_json, '$.lease.runtimeFence') AS fence,
+         json_extract(r.record_json, '$.lastTurn.at') AS turnAt
+  FROM agent_session_records r, json_each(r.record_json, '$.providerHandleChain') h
+  WHERE r.session_id = ?
+    AND json_extract(r.record_json, '$.sessionId') = r.session_id
+    AND json_extract(r.record_json, '$.schemaVersion') = 2
+    AND json_extract(r.record_json, '$.provider') = 'codex'
+    AND json_extract(r.record_json, '$.location.executionHostId') = 'local'
+    AND json_extract(r.record_json, '$.location.wslDistro') IS NULL
+    AND json_extract(r.record_json, '$.lastTurn.state') = 'open'
+    AND json_extract(r.record_json, '$.lease.sessionId') = r.session_id
+    AND json_extract(r.record_json, '$.lease.unreconciled') = 0
+    AND json_extract(r.record_json, '$.lease.handoffStage') IS NULL
+    AND json_extract(h.value, '$.handle.provider') = 'codex'
+    AND json_extract(h.value, '$.linkId') = json_extract(r.record_json, '$.lease.provenHandleLinkId')
+    AND h.key = json_array_length(r.record_json, '$.providerHandleChain') - 1`
+
+export function readLocalLinks(ids: string[]): ChatLink[] {
+  const base = process.env.APPDATA
+  if (process.platform !== 'win32' || !base || !/^[a-z]:[\\/]/i.test(base)) return []
+  const sqlite = process.getBuiltinModule?.('node:sqlite')
+  if (!sqlite) return []
+  // Indexed point reads only at brake time, no busy wait or database creation.
+  const db = new sqlite.DatabaseSync(join(base, 'Orca', 'agent-session-domain.db'), { readOnly: true })
+  try {
+    const statement = db.prepare(projection)
+    return ids.flatMap((id) => statement.all(id) as ChatLink[])
+  } finally {
+    db.close()
+  }
+}
+
+interface Place {
+  kind?: string
+  agent?: string
+  hostId?: string
+  state?: string
+  mainAgentState?: string
+  worktreeId?: string
+  orcaSessionId?: string
+  paneKey?: string
+}
+
+export interface ChatReply {
+  agents?: Place[]
+  truncated?: boolean
+  places?: Place[]
+  kind?: string
+  orcaSessionId?: string
+  status?: string
+  requestId?: string
+  outcome?: string | { kind?: string; handle?: string }
+  receipt?: { detail?: string; orcaSessionId?: string; requestId?: string; delivery?: string }
+}
+
+export const uuid = (id: unknown): id is string =>
+  typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)
+
+function running(p: Place): boolean {
+  return p.kind === 'chat' && p.agent === 'codex' && p.hostId === 'local' &&
+    p.state === 'working' && p.mainAgentState === 'working' && !!p.paneKey &&
+    !!p.worktreeId && uuid(p.orcaSessionId)
+}
+
+export async function resolveChat(
+  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, threadId: string
+): Promise<ChatLink | null> {
+  if (!uuid(threadId)) return null
+  const list = await run(['agent', 'list', '--worktree', 'path:' + path])
+  if (list.truncated !== false || !Array.isArray(list.agents)) return null
+  const rows = list.agents.filter((a) => a.kind === 'chat' && a.agent === 'codex')
+  if (!rows.length || rows.some((a) => !uuid(a.orcaSessionId))) return null
+  const matches = links(rows.map((a) => a.orcaSessionId!)).filter((l) => l.threadId === threadId)
+  if (matches.length !== 1) return null
+  const link = matches[0]
+  const found = rows.filter((a) => a.orcaSessionId === link.chatId)
+  if (found.length !== 1 || !running(found[0]) || found[0].worktreeId !== link.worktreeId ||
+      !Number.isSafeInteger(link.fence) || !Number.isSafeInteger(link.turnAt) || link.turnAt <= 0) return null
+  const show = await run(['agent', 'show', 'orca_session_id:' + link.chatId])
+  if (show.kind !== 'chat' || show.orcaSessionId !== link.chatId ||
+      !Array.isArray(show.places) || show.places.length !== 1) return null
+  const place = show.places[0]
+  return running(place) && place.orcaSessionId === link.chatId &&
+    place.worktreeId === link.worktreeId && place.paneKey === found[0].paneKey ? link : null
+}
+
+export function currentLink(links: ReadLinks, expected: ChatLink): boolean {
+  const rows = links([expected.chatId])
+  return rows.length === 1 && rows[0].chatId === expected.chatId &&
+    rows[0].threadId === expected.threadId && rows[0].worktreeId === expected.worktreeId &&
+    rows[0].fence === expected.fence && rows[0].turnAt === expected.turnAt
+}
+
+export function acceptedSteer(reply: ChatReply, link: ChatLink): string | null {
+  const receipt = reply.receipt
+  // A fresh personal turn is not evidence that the running turn was steered.
+  return reply.status === 'accepted' && receipt?.orcaSessionId === link.chatId &&
+    (reply.orcaSessionId === undefined || reply.orcaSessionId === link.chatId) &&
+    (reply.requestId === undefined || reply.requestId === receipt.requestId) &&
+    receipt.delivery === 'admitted_queued' && uuid(receipt.requestId) ? receipt.requestId : null
+}

@@ -1,0 +1,262 @@
+// Shared panel <-> worker contract and domain models for Codex Relay Guard.
+
+export type HealthStatus =
+  | 'normal'
+  | 'stalled'
+  | 'interrupted'
+  | 'braked'
+  | 'managed'
+  | 'ignored'
+
+export const PIRTEN_LIMITS = { minUsers: 2, minRounds: 15, maxRounds: 100 } as const
+export const FINAL_LIMITS = { rounds: 85, tokens: 225_000, hardTokens: 250_000 } as const
+
+export type RoundStatus = 'unknown' | 'below_minimum' | 'in_range' | 'over_limit'
+
+export function roundStatus(userTurns: number, rounds: number): RoundStatus {
+  if (rounds > PIRTEN_LIMITS.maxRounds) return 'over_limit'
+  if (userTurns < PIRTEN_LIMITS.minUsers || rounds < PIRTEN_LIMITS.minRounds) return 'below_minimum'
+  return 'in_range'
+}
+
+export type AgentRunState = 'working' | 'blocked' | 'waiting' | 'done'
+export type EffortLevel = 'medium' | 'high' | 'xhigh'
+export type HandoffStatus = 'CONTINUE' | 'DONE' | 'BLOCKED' | 'NONE'
+export type RelayOutcome = 'relayed' | 'needs_review' | 'done' | 'blocked' | 'chain_limit' | 'manual_stop'
+export type LogLevel = 'info' | 'warning' | 'danger' | 'success'
+
+export interface GuardSettings {
+  enabled: boolean
+  autoRelay: boolean
+  warningRounds: number
+  warningTokensK: number
+  stallMinutes: number
+  maxRelaysPerChain: number
+  pollIntervalSec: number
+  notifyOnEvents: boolean
+  defaultModel: string
+  defaultEffort: EffortLevel
+}
+
+export interface MonitoredSession {
+  key: string
+  workspaceId: string
+  workspacePath: string
+  project: string
+  branch: string | null
+  terminalId: string | null
+  sessionId: string | null
+  title: string
+  agentState: AgentRunState
+  health: HealthStatus
+  healthReason: string | null
+  userTurns: number
+  rounds: number
+  toolCalls: number
+  roundStatus: RoundStatus
+  contextTokens: number
+  lastEventAt: number
+  stateStartedAt: number
+  warned: boolean
+  brakeUnavailable?: boolean
+  showActivityTime?: boolean
+  warnedAt: number | null
+  manualBrake: boolean
+  ignored: boolean
+  managedByProjectRelay: boolean
+  hasHandoff: boolean
+  chainCount: number
+  compacted: boolean
+  binding?: 'host' | 'launch' | 'observed' | 'previous' | 'unknown'
+  brakeTurns?: number
+  missingTools?: number
+  priorAbnormal?: boolean
+  incomplete?: boolean
+  pendingLimit?: boolean
+  defense?: 'armed' | 'sent' | 'unconfirmed' | 'alert'
+}
+
+// Live reminders are deliberately independent of the rolling historical
+// denominator. Guard input is visible in raw counts, never proof of a reply.
+export function windowReview(s: MonitoredSession) {
+  const issues: string[] = []
+  const unknown = s.roundStatus === 'unknown' || s.binding === 'previous' || s.incomplete
+  const hard = s.rounds >= PIRTEN_LIMITS.maxRounds || s.pendingLimit || s.contextTokens >= FINAL_LIMITS.hardTokens
+  const high = s.rounds >= FINAL_LIMITS.rounds || s.contextTokens >= FINAL_LIMITS.tokens
+  if (hard) issues.push(s.contextTokens >= FINAL_LIMITS.hardTokens ? '已达 250K，勿续发' :
+    s.rounds > PIRTEN_LIMITS.maxRounds ? '超过 100 轮，勿续发' : '已到 100 轮边界，勿续发')
+  else if (high && s.agentState !== 'done') issues.push(s.defense === 'sent' ? '终极刹车已发' : '高水位，请自然收尾')
+  if (s.compacted) issues.push('已压缩')
+  if (s.missingTools) issues.push(`缺 ${s.missingTools} 个工具返回`)
+  if (s.health === 'interrupted') issues.push('异常待核对')
+  else if (s.priorAbnormal) issues.push('曾中断或报错')
+  if (unknown) issues.push(s.incomplete ? '日志不完整' : s.binding === 'previous' ? '等待本轮日志' : '尚未匹配')
+  else {
+    if (s.userTurns < PIRTEN_LIMITS.minUsers) issues.push(`用户差 ${PIRTEN_LIMITS.minUsers - s.userTurns} 轮`)
+    else if (s.brakeTurns && s.userTurns - s.brakeTurns < PIRTEN_LIMITS.minUsers) issues.push('含刹车，需核对用户轮')
+    if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(`助手差 ${PIRTEN_LIMITS.minRounds - s.rounds} 轮`)
+  }
+  const urgent = !!(hard || s.compacted || s.missingTools || (high && s.agentState !== 'done'))
+  return { issues, urgent, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+}
+
+export interface LaunchReceipt {
+  instance?: string
+  terminalCreated: boolean
+  promptDelivered: boolean
+  terminalId: string | null
+}
+
+export interface LaunchTaskResult extends LaunchReceipt {
+  ok: boolean
+  message: string
+  snapshot: GuardSnapshot
+}
+
+export interface RelayRecord {
+  id: string
+  project: string
+  workspaceId: string
+  branch: string | null
+  rounds: number
+  contextTokens: number
+  outcome: RelayOutcome
+  handoffStatus: HandoffStatus
+  relayedToTerminalId: string | null
+  chainCount: number
+  completedAt: number
+}
+
+export interface GuardLogEntry {
+  id: string
+  at: number
+  level: LogLevel
+  project: string | null
+  message: string
+}
+
+export interface WorkspaceOption {
+  id: string
+  label: string
+  project: string
+  branch: string | null
+}
+
+export interface GuardSummary {
+  activeCount: number
+  warningCount: number
+  alertCount: number
+  maxUsagePct: number
+}
+
+export type ComplianceReason = 'compacted' | 'missingTool' | 'overLimit' | 'error' |
+  'interrupted' | 'priorAbnormal' | 'fewUsers' | 'fewRounds' | 'fewBoth'
+
+export const RECENT_LIMIT = 20
+export const HISTORY_LIMIT = 50
+export type ReasonCounts = Partial<Record<ComplianceReason, number>>
+export interface ComplianceSample {
+  startedAt: number | null
+  reason: ComplianceReason | null
+}
+
+export interface LocalMetrics {
+  cachePct: number | null
+  tokensPerSecond: number | null
+  // Strict history remains comparable with earlier versions.
+  passed: number
+  total: number
+  failures: ReasonCounts
+  samples: ComplianceSample[]
+}
+
+// Apply the optional local boundary *after* taking the recent window. Neither
+// uncertain outcomes nor older sessions pull in replacements from the archive.
+export function recentCompliance(samples: readonly ComplianceSample[], since = 0) {
+  const failures: ReasonCounts = {}
+  const uncertain: ReasonCounts = {}
+  let passed = 0, missed = 0, unknown = 0, before = 0, undated = 0
+  for (const { startedAt, reason } of samples) {
+    if (since > 0 && startedAt === null) undated++
+    else if (since > 0 && startedAt !== null && startedAt < since) before++
+    else if (reason === null) passed++
+    else if (reason === 'error' || reason === 'interrupted' || reason === 'priorAbnormal') {
+      unknown++
+      uncertain[reason] = (uncertain[reason] ?? 0) + 1
+    } else {
+      missed++
+      failures[reason] = (failures[reason] ?? 0) + 1
+    }
+  }
+  const counted = passed + missed
+  return { passed, missed, unknown, before, undated, counted, failures, uncertain,
+    percent: counted ? Math.round(100 * passed / counted) : null }
+}
+
+export interface GuardSnapshot {
+  metrics?: LocalMetrics
+  settings: GuardSettings
+  active: MonitoredSession[]
+  finished: MonitoredSession[]
+  recent: RelayRecord[]
+  logs: GuardLogEntry[]
+  workspaces: WorkspaceOption[]
+  summary: GuardSummary
+  updatedAt: number
+  lastError: string | null
+}
+
+export const DEFAULT_SETTINGS: GuardSettings = {
+  enabled: true,
+  autoRelay: true,
+  warningRounds: 75,
+  warningTokensK: 150,
+  stallMinutes: 5,
+  maxRelaysPerChain: 6,
+  pollIntervalSec: 5,
+  notifyOnEvents: true,
+  defaultModel: 'gpt-6.3-astra',
+  defaultEffort: 'xhigh'
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'guard.snapshot': { output: GuardSnapshot }
+    'guard.refresh': { output: GuardSnapshot }
+    'guard.setSetting': {
+      input: { key: keyof GuardSettings; value: string | number | boolean }
+      output: GuardSnapshot
+    }
+    'guard.brake': {
+      input: { key: string; sessionId?: string | null; stateStartedAt?: number }
+      output: { ok: boolean; message: string; snapshot: GuardSnapshot }
+    }
+    'guard.dismissInterrupted': {
+      input: { key: string; lastEventAt: number }
+      output: GuardSnapshot
+    }
+    'guard.toggleIgnore': {
+      input: { key: string; ignored: boolean }
+      output: GuardSnapshot
+    }
+    'guard.focusTerminal': {
+      input: { terminalId: string }
+      output: { focused: boolean }
+    }
+    'guard.openHandoff': {
+      input: { workspaceId: string }
+      output: { opened: boolean }
+    }
+    'guard.launchTask': {
+      input: { workspaceId: string; taskPrompt: string }
+      output: LaunchTaskResult
+    }
+    'guard.clearHistory': {
+      output: GuardSnapshot
+    }
+  }
+
+  interface PluginPanelEvents {
+    'guard.updated': GuardSnapshot
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "codex-relay-guard",
+  "version": "0.4.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Local Codex monitoring, Pirten guardrails and verified handoffs for Orca.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "orca plugin test . --json"
+  },
+  "devDependencies": { "typescript": "5.9.3" }
+}
