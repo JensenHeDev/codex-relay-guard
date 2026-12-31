@@ -6,7 +6,11 @@
 
 Select a local workspace and choose a handoff, feature, read-only audit or final review preset. Each has its own draft. Read-only audits report in chat without creating a handoff or opening a successor. This is a prompt convention. Worker permissions remain unchanged.
 
-Strict models include the GPT-6.3 family and exact, case-insensitive aliases separated by commas or whitespace. Strict launches lock effort to `xhigh`. A regular strict first turn proposes a plan and awaits confirmation. Ordinary general models may proceed directly and accept `auto`, `low`, `medium`, `high`, `xhigh` or `max` when supported. With `auto`, the worker omits an explicit effort. Relays prefer a verified model and its associated effort. A launch request is separate from observed runtime evidence.
+Strict models include the GPT-6.3 family and exact, case-insensitive aliases separated by commas or whitespace. Strict launches lock effort to `xhigh`. Run directly is the default. Review plan first requests a read-only proposal and waits for approval. Ordinary general models may proceed directly and accept `auto`, `low`, `medium`, `high`, `xhigh` or `max` when supported. With `auto`, the worker omits an explicit effort. Relays prefer a verified model and its associated effort. A launch request is separate from observed runtime evidence.
+
+**Submitted** merges adjacent task, message and user events for the same input and excludes recognized Guard stops. **User records** counts messages logged with the user role. A single qualifying project instruction before the first response can count once. Environment blocks, stop prompts and task events alone do not count as user records.
+
+For example, one submission plus a project instruction can show “1 submitted” and “User records 2 · Local minimum met (2+)”. This meets only the local two-record threshold. It cannot establish who typed the messages or guarantee platform acceptance.
 
 | Condition | Action |
 | --- | --- |

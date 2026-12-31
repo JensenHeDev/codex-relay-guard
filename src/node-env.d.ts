@@ -7,7 +7,12 @@ declare module 'node:child_process' {
 }
 declare module 'node:crypto' {
   export function randomUUID(): string
-  export function createHash(name: 'sha256'): { update(value: string): { digest(encoding: 'hex'): string } }
+  interface Hash {
+    update(value: string | Uint8Array): Hash
+    copy(): Hash
+    digest(encoding: 'hex'): string
+  }
+  export function createHash(name: 'sha256'): Hash
 }
 
 // Minimal Node built-in ambient declarations for type-checking build-less worker code

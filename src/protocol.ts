@@ -3,6 +3,7 @@ import { translator } from './messages'
 
 import { runtimeIssues, type ModelRule, type RuntimeSummary } from './runtime'
 import type { EffortChoice, TaskOptions } from './launch'
+import type { DispatchRequest, DispatchResult } from './dispatch'
 
 export type HealthStatus =
   | 'normal'
@@ -74,11 +75,16 @@ export interface MonitoredSession {
   rolloutId?: string | null
   canAuthorize?: boolean
   directTicket?: string
+  canReviewLock?: boolean
+  reauthorization?: string
+  lockNearLimit?: boolean
   chain?: { direct?: true; id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
   canBind?: boolean
   detached?: boolean
   brakeReason?: string
   followUp?: boolean
+  dispatchTicket?: string
+  reviewId?: string
   title: string
   agentState: AgentRunState
   health: HealthStatus
@@ -205,12 +211,13 @@ export function needsFollowUp(s: MonitoredSession) {
 }
 
 export type WindowRef = Pick<MonitoredSession,
-  'key' | 'workspaceId' | 'terminalId' | 'sessionId' | 'agentState' | 'stateStartedAt' | 'lastEventAt'> &
+  'key' | 'workspaceId' | 'terminalId' | 'sessionId' | 'agentState' | 'stateStartedAt' | 'lastEventAt' | 'reauthorization'> &
   { rolloutId: string | null }
 
 export function windowRef(item: MonitoredSession): WindowRef {
   const { key, workspaceId, terminalId, sessionId, agentState, stateStartedAt, lastEventAt } = item
-  return { key, workspaceId, terminalId, sessionId, agentState, stateStartedAt, lastEventAt, rolloutId: item.rolloutId ?? null }
+  return { key, workspaceId, terminalId, sessionId, agentState, stateStartedAt, lastEventAt, rolloutId: item.rolloutId ?? null,
+    ...(item.reauthorization ? { reauthorization: item.reauthorization } : {}) }
 }
 
 export interface LaunchReceipt {
@@ -260,6 +267,9 @@ export interface GuardLogEntry {
 
 export interface WorkspaceOption {
   id: string
+  name?: string
+  path?: string
+  dispatchStamp?: string
   label: string
   project: string
   branch: string | null
@@ -329,7 +339,33 @@ export function recentCompliance(samples: readonly ComplianceSample[], since = 0
     percent: counted ? Math.round(100 * passed / counted) : null }
 }
 
+// Desktop only. Never remove an authorization or a dispatch candidate from
+// the worker just because the main list has stopped showing its card.
+export const PANEL_GRACE_MS = 3 * 60_000
+
+export function retireCard(s: MonitoredSession, now: number) {
+  if (s.agentState !== 'done' || s.health === 'braked' || s.closing || (s.chain && !s.chain.issue && !s.detached)) return false
+  if (s.detached && s.followUp) return true
+  if (!s.stateStartedAt || now - s.stateStartedAt < PANEL_GRACE_MS) return false
+  if (s.ignored || s.managedByProjectRelay) return true
+  // Do not discard unresolved evidence or an error from an older worker
+  // unless the separate review entry can carry it.
+  if (!s.reviewId && (s.incomplete || s.health === 'interrupted' || s.chain?.issue || windowReview(s).urgent)) return false
+  return true
+}
+
+export interface EndedReview {
+  id: string
+  at: number
+  project: string
+  reason: string
+  suffix: string
+  // Only attached by a fresh scan. Historical notices carry no controls.
+  ref?: WindowRef
+}
+
 export interface GuardSnapshot {
+  reviews?: EndedReview[]
   mobile?: 'off' | 'missing' | 'ready' | 'partial' | 'error'
   metrics?: LocalMetrics
   settings: GuardSettings
@@ -372,6 +408,8 @@ declare module 'orca' {
       input: { key: string; sessionId?: string | null; stateStartedAt?: number }
       output: { ok: boolean; message: string; snapshot: GuardSnapshot }
     }
+    'guard.reviewLock': { input: { ref: WindowRef; id: string }; output: { ticket: string } }
+    'guard.unlock': { input: { ref: WindowRef; id: string; ticket: string }; output: GuardSnapshot }
     'guard.authorize': { input: { ref: WindowRef; plan: string }; output: GuardSnapshot }
     'guard.authorizeDirect': { input: { ref: WindowRef; ticket: string; scope: string; acceptance: string }; output: GuardSnapshot }
     'guard.stopChain': { input: { id: string }; output: GuardSnapshot }
@@ -391,8 +429,9 @@ declare module 'orca' {
       input: WindowRef
       output: GuardSnapshot
     }
+    'guard.acknowledgeReview': { input: { id: string }; output: GuardSnapshot }
     'guard.dismissInterrupted': {
-      input: { key: string; lastEventAt: number }
+      input: { key: string; lastEventAt: number; reviewId?: string }
       output: GuardSnapshot
     }
     'guard.toggleIgnore': {
@@ -403,6 +442,7 @@ declare module 'orca' {
       input: { workspaceId: string }
       output: { opened: boolean }
     }
+    'guard.dispatch': { input: DispatchRequest; output: DispatchResult }
     'guard.launchTask': {
       input: { workspaceId: string; taskPrompt: string } & TaskOptions
       output: LaunchTaskResult

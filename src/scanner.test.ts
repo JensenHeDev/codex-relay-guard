@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSy
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, assert, test } from 'orca/testing'
-import { aggregate, listRecentRollouts, readMeter, RolloutIndex, type RolloutCacheEntry } from './scanner'
+import { aggregate, listRecentRollouts, readForDirectGrant, readMeter, RolloutIndex, type RolloutCacheEntry } from './scanner'
 import { createEmptyMeter, observeLine } from './rollout'
 import { recentCompliance, type ComplianceReason } from './protocol'
 
@@ -435,6 +435,44 @@ test('preflight rereads the audit restriction and the previous model pair before
     runtime: { ...row.meter.runtime!, previousSelection: { model: 'lab/other', effort: 'medium' } } } }), false)
   assert.equal(await index.confirmForAction({ ...row, cursor: { ...row.cursor,
     counting: { ...row.cursor.counting, readOnlyAudit: true } } }), false)
+})
+
+test('only direct grants catch up across split writes, without changing a cached action target', async () => {
+  const { home, dir } = fixture()
+  const file = join(dir, 'rollout-live.jsonl')
+  const index = new RolloutIndex()
+  const scan = async () => (await readMeter((await listRecentRollouts(home, 2, now))[0], index.cache))!
+  writeFileSync(file, session('live'))
+  const first = await scan()
+  appendFileSync(file, usage(5000))
+  const row = await scan()
+  const last = new TextEncoder().encode(line('event_msg', { type: 'agent_reasoning', text: '进度' }))
+  const split = last.indexOf(0xe8) + 1
+  assert.ok(split > 1)
+  appendFileSync(file, last.subarray(0, split))
+  let attempts = 0
+  const fresh = await readForDirectGrant(row, async () => {
+    attempts++
+    appendFileSync(file, last.subarray(split))
+    appendFileSync(file, usage(6000))
+  })
+  assert.equal(attempts, 1)
+  assert.equal(fresh?.meter.rounds, first.meter.rounds + 2)
+  assert.equal(row.meter.rounds, first.meter.rounds + 1)
+  assert.equal(index.cache.get(file), row)
+  assert.equal(await index.confirmForAction(row), false)
+  assert.equal((await readForDirectGrant(first))?.meter.rounds, fresh?.meter.rounds)
+})
+
+test('a direct grant rejects an interior rewrite even with identical counts, head, tail and later growth', async () => {
+  const { home, dir } = fixture()
+  const file = join(dir, 'rollout-middle.jsonl')
+  const padding = line('event_msg', { type: 'agent_reasoning', text: 'x'.repeat(6000) })
+  const text = padding + session('live') + padding
+  writeFileSync(file, text)
+  const row = (await readMeter((await listRecentRollouts(home, 2, now))[0], new Map()))!
+  writeFileSync(file, text.replace('Review the change', 'Change the branch') + usage(5000))
+  assert.equal(await readForDirectGrant(row), null)
 })
 
 test('truncate and regrow with the same old tail must discard the previous thread and cursor', async () => {

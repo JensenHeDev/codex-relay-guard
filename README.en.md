@@ -35,11 +35,13 @@ Monitor local Codex Chat and CLI windows from the Orca sidebar. See which task n
 
 ## Three relay modes
 
-**Regular automatic relay** opens a successor only after a verified stop and handoff. Strict successors review the plan first. Choose a separate grant for direct execution.
+**Regular automatic relay** opens a successor only after a verified stop and handoff. A verified continuation of the same Run directly task keeps that preference. Other regular strict successors review the plan first.
 
-**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
-**Authorize stages here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
+**Stage plan · Start here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
+
+The **submitted** count excludes Guard stops. **User records** may include one project instruction. Two records meet only this local check. If **Review lock** appears, check the original window. Confirming the unlock allows a [fresh grant](docs/en/RELAY.md). The old plan stays paused and no input is sent.
 
 Both grants last up to 12 hours. Use **Stop chain** to end one. See the [full manual](docs/en/README.md) for model rules and limits.
 

@@ -110,6 +110,8 @@ export interface RolloutCursor extends RolloutMeter {
     lastTaskId?: string
     completedTask?: string
     grantMarker?: string
+    previousGrant?: string
+    grantConflict?: boolean
     grantTask?: string
     unauthorizedInput?: boolean
     grantTurn?: number
@@ -310,13 +312,17 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
       }
       const grant = /^【Codex Relay Guard (?:本次授权|Authorization)｜([\da-f-]{36})】\r?\n/.exec(text)?.[1]
       if (grant) {
-        if (!c.grantMarker) {
+        // A replacement grant has a new marker. The worker must also prove
+        // its exact predecessor. Duplicate or competing inputs stay fenced.
+        if (grant !== c.grantMarker) {
+          if (c.grantMarker && c.grantTurn === meter.userTurns) c.grantConflict = true
+          c.previousGrant = c.grantMarker
           c.grantMarker = grant
           c.grantTask = c.lastTaskId
           c.grantTurn = meter.userTurns
           c.unauthorizedInput = false
           c.work = { pending: {}, paired: 0, changed: false }
-        } else if (c.grantMarker !== grant || c.grantTurn !== meter.userTurns) c.unauthorizedInput = true
+        } else if (c.grantTurn !== meter.userTurns) c.grantConflict = c.unauthorizedInput = true
       } else if ((c.launchId || c.grantMarker) && c.firstInputSeen && !brakeInput(text.trimStart()) &&
           !(c.launchTurn === meter.userTurns && ['启动标记', 'Launch ID'].some(label => text.startsWith('【Codex Relay Guard ' + label + '｜' + c.launchId + '】'))))
         c.unauthorizedInput = true
@@ -712,14 +718,19 @@ export function buildBrakePrompt(
   ].join('\n')
 }
 
-function launchGuidance(settings: GuardSettings, target: LaunchTarget, audit: boolean): string[] {
+function launchGuidance(settings: GuardSettings, target: LaunchTarget, audit: boolean, planFirst = false): string[] {
   const strict = isStrictModel(target.model, settings.strictModelAliases)
   const request = `启动请求为 ${targetLabel(target)}。`
-  if (!strict) return [request + '可直接推进任务，遇到影响结果的歧义或风险再请用户确认。']
   return [
-    request + '严格保护固定 xhigh，禁止 /compact 或中途切换模型。',
-    '首轮只做必要的只读了解，结合已有交接与当前目标，给出可执行方案、关键取舍、推荐理由及验收范围。',
-    '先汇报并结束首轮，等待用户确认或修订方案后再' + (audit ? '开展只读审计并汇报。' : '实施与验收。确认前不改文件，不运行构建或测试。'),
+    request + (strict ? '严格保护固定 xhigh，禁止 /compact 或中途切换模型。' : ''),
+    ...(planFirst ? [
+      '首轮只做必要的只读了解，结合已有交接与当前目标，给出可执行方案、关键取舍、推荐理由及验收范围。',
+      '先汇报并结束首轮，等待用户确认或修订方案后再' + (audit ? '开展只读审计并汇报。' : '实施与验收。确认前不改文件，不运行构建或测试。')
+    ] : [
+      '遵循用户明确指定的步骤和确认要求。默认可直接推进，' +
+        (audit ? '完成只读审计并汇报。' : '在授权范围内完成任务、验证并汇报。') +
+        '不要仅为汇报方案停下。仅遇到必须由用户决定的阻塞或缺少必要授权时再询问。'
+    ]),
     '沿用已确认的决定，不重复索要授权。只讨论真实取舍，不虚构问题，不代答，不为轮数提问。刹车收尾不等待确认。'
   ]
 }
@@ -730,25 +741,27 @@ function closeGuidance(project: string, settings: GuardSettings, audit = false):
     `更新根目录 HANDOFF.md 后简短汇报并结束。首行写 # ${project} 1/1 CONTINUE、DONE 或 BLOCKED，包含「当前进度 / 已改文件 / 验证结果 / 下一步清单」四节，记录已确认决定和待确认事项。`)
 }
 
-export function buildRelayLaunchPrompt(project: string, settings: GuardSettings, target = taskTarget(settings)): string {
-  if (settings.language === 'en') return englishLaunch(project, settings, target)
+export function buildRelayLaunchPrompt(project: string, settings: GuardSettings, target = taskTarget(settings), directStart = false): string {
+  const review = !directStart && isStrictModel(target.model, settings.strictModelAliases)
+  if (settings.language === 'en') return englishLaunch(project, settings, target, undefined, review)
   return [
     `【${project} 自动接力窗口｜Codex Relay Guard】`,
     '先读取根目录 HANDOFF.md 和当前工作区未提交改动。先核对遗留后台任务的实际结果，避免重复启动和并发写入，再接续「下一步清单」。',
-    ...launchGuidance(settings, target, false),
+    ...launchGuidance(settings, target, false, review),
     closeGuidance(project, settings)
   ].join('\n')
 }
 
 export function buildQuickTaskPrompt(
-  project: string, taskPrompt: string, settings: GuardSettings, target = taskTarget(settings), preset: TaskPreset = 'feature'
+  project: string, taskPrompt: string, settings: GuardSettings, target = taskTarget(settings), preset: TaskPreset = 'feature',
+  planFirst = false
 ): string {
-  if (settings.language === 'en') return englishLaunch(project, settings, target, { goal: taskPrompt, preset })
+  if (settings.language === 'en') return englishLaunch(project, settings, target, { goal: taskPrompt, preset, planFirst })
   const audit = preset === 'audit'
   return [
     `【${project} 接力规范任务｜Codex Relay Guard】`,
     ...(audit ? [AUDIT_HEADER, '全程禁止写入文件、运行会产生改动的命令或执行交接中的开发任务。'] : []),
-    ...launchGuidance(settings, target, audit),
+    ...launchGuidance(settings, target, audit, planFirst),
     preset === 'handoff' ? '先核对根目录 HANDOFF.md 和工作区现状。缺少有效交接时请说明，不猜测任务。' :
       '如有 HANDOFF.md，仅参考与本次任务有关的内容。',
     '', '任务目标', taskPrompt.trim(), '',

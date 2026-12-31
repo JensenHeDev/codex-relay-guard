@@ -9,6 +9,7 @@ export interface ChatLink {
   worktreeId: string
   fence: number
   turnAt: number
+  turnState?: 'open' | 'settled'
 }
 
 export type ReadLinks = (ids: string[], includeSettled?: boolean) => ChatLink[]
@@ -19,7 +20,8 @@ const projection = (includeSettled: boolean) => `
          json_extract(h.value, '$.handle.threadId') AS threadId,
          json_extract(r.record_json, '$.location.workspaceId') AS worktreeId,
          json_extract(r.record_json, '$.lease.runtimeFence') AS fence,
-         json_extract(r.record_json, '$.lastTurn.at') AS turnAt
+         json_extract(r.record_json, '$.lastTurn.at') AS turnAt,
+         json_extract(r.record_json, '$.lastTurn.state') AS turnState
   FROM agent_session_records r, json_each(r.record_json, '$.providerHandleChain') h
   WHERE r.session_id = ?
     AND json_extract(r.record_json, '$.sessionId') = r.session_id
@@ -95,6 +97,7 @@ export async function resolveChat(
   const matches = links(rows.map((a) => a.orcaSessionId!), done).filter((l) => l.threadId === threadId)
   if (matches.length !== 1) return null
   const link = matches[0]
+  if (done && link.turnState === 'open') return null
   const found = rows.filter((a) => a.orcaSessionId === link.chatId)
   if (found.length !== 1 || !running(found[0], state) || found[0].worktreeId !== link.worktreeId ||
       !Number.isSafeInteger(link.fence) || !Number.isSafeInteger(link.turnAt) || link.turnAt <= 0) return null
@@ -110,7 +113,8 @@ export function currentLink(links: ReadLinks, expected: ChatLink, done = false):
   const rows = links([expected.chatId], done)
   return rows.length === 1 && rows[0].chatId === expected.chatId &&
     rows[0].threadId === expected.threadId && rows[0].worktreeId === expected.worktreeId &&
-    rows[0].fence === expected.fence && rows[0].turnAt === expected.turnAt
+    rows[0].fence === expected.fence && rows[0].turnAt === expected.turnAt &&
+    rows[0].turnState === expected.turnState
 }
 
 export function acceptedSteer(reply: ChatReply, link: ChatLink, settled = false): string | null {

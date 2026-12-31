@@ -44,6 +44,8 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     }),
     orca.panels.handle('guard.brake', async ({ key, sessionId, stateStartedAt }) =>
       wake().manualBrake(key, sessionId, stateStartedAt)),
+    orca.panels.handle('guard.reviewLock', ({ ref, id }) => wake().reviewLock(ref, id)),
+    orca.panels.handle('guard.unlock', ({ ref, id, ticket }) => wake().unlock(ref, id, ticket)),
     orca.panels.handle('guard.authorize', ({ ref, plan }) => wake().authorize(ref, plan)),
     orca.panels.handle('guard.authorizeDirect', ({ ref, ticket, scope, acceptance }) =>
       wake().authorizeDirect(ref, ticket, scope, acceptance)),
@@ -52,8 +54,9 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     orca.panels.handle('guard.bindCli', ({ ticket, thread }) => wake().bindCli(ticket, thread)),
     orca.panels.handle('guard.locate', (ref) => wake().locate(ref)),
     orca.panels.handle('guard.dismissFollowUp', (ref) => wake().dismissFollowUp(ref)),
-    orca.panels.handle('guard.dismissInterrupted', async ({ key, lastEventAt }) =>
-      wake().dismissInterrupted(key, lastEventAt)
+    orca.panels.handle('guard.acknowledgeReview', ({ id }) => wake().acknowledgeReview(id)),
+    orca.panels.handle('guard.dismissInterrupted', async ({ key, lastEventAt, reviewId }) =>
+      wake().dismissInterrupted(key, lastEventAt, reviewId)
     ),
     orca.panels.handle('guard.toggleIgnore', async ({ key, ignored }) =>
       wake().toggleIgnore(key, ignored)
@@ -61,6 +64,7 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     orca.panels.handle('guard.openHandoff', async ({ workspaceId }) =>
       wake().openHandoff(workspaceId)
     ),
+    orca.panels.handle('guard.dispatch', request => wake().dispatch(request)),
     orca.panels.handle('guard.launchTask', async ({ workspaceId, taskPrompt, ...options }) =>
       wake().launchTask(workspaceId, taskPrompt, options)
     ),

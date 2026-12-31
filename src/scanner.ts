@@ -1,5 +1,6 @@
 import { open, readdir, stat, type FileStat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { assessRuntime, isStrictModel, modelName, runtimeEffort, type LaunchExpectation } from './runtime'
 import { HISTORY_LIMIT, PIRTEN_LIMITS, RECENT_LIMIT, type ComplianceReason, type LocalMetrics } from './protocol'
 import { createEmptyMeter, normalizePath, observeLine, type RolloutCursor, type RolloutMeter } from './rollout'
@@ -103,6 +104,45 @@ async function sample(handle: Awaited<ReturnType<typeof open>>, offset: number, 
   return value
 }
 
+// Only keep a live prefix digest in memory. A later grant must prove that the
+// entire displayed log is still present, even after a same-inode rewrite.
+type PrefixHash = ReturnType<typeof createHash>
+const prefixes = new WeakMap<RolloutCacheEntry, PrefixHash>()
+type Reader = Awaited<ReturnType<typeof open>>
+
+async function readRecords(handle: Reader, cursor: RolloutCursor, offset: number, end: number, hash?: PrefixHash) {
+  const bytes = new Uint8Array(Math.min(128 * 1024, end - offset))
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let fragment = ''
+  let pos = offset
+  while (pos < end) {
+    const { bytesRead } = await handle.read(bytes, 0, Math.min(bytes.length, end - pos), pos)
+    if (!bytesRead) throw Error()
+    hash?.update(bytes.subarray(0, bytesRead))
+    let start = 0
+    for (let i = 0; i < bytesRead; i++) {
+      if (bytes[i] !== 10) continue
+      if (!observeLine(cursor, fragment + decoder.decode(bytes.subarray(start, i)))) {
+        cursor.counting.invalidLine = true
+      }
+      fragment = ''
+      start = i + 1
+      offset = pos + start
+    }
+    fragment += decoder.decode(bytes.subarray(start, bytesRead), { stream: true })
+    pos += bytesRead
+  }
+  // Allow a complete final record without LF. Retry an incomplete UTF-8
+  // sequence from the preceding line boundary when the writer appends.
+  try {
+    if (observeLine(cursor, fragment + decoder.decode())) offset = pos
+  } catch {
+    // A multibyte character split at EOF is not a corrupt completed line.
+    // The next pass resumes from the previous complete byte boundary.
+  }
+  return offset
+}
+
 export async function readMeter(entry: RolloutFileEntry, cache: Cache): Promise<RolloutCacheEntry | null> {
   const old = cache.get(entry.file)
   if (old && sameFile(old, entry)) return old
@@ -111,45 +151,20 @@ export async function readMeter(entry: RolloutFileEntry, cache: Cache): Promise<
     try {
       const before = entryOf(entry.file, entry.name, await handle.stat())
       if (before.identity !== entry.identity || before.size < entry.size) return null
-      const append = old && old.identity === before.identity && old.size < before.size &&
+      const prior = old && prefixes.get(old)
+      const append = old && prior && old.identity === before.identity && old.size < before.size &&
         old.mtimeMs <= before.mtimeMs && old.head === await sample(handle, old.offset, true) &&
         old.tail === await sample(handle, old.offset, false)
       const cursor = append ? { ...old.cursor, counting: { ...old.cursor.counting, pending: new Map(old.cursor.counting.pending),
         userSources: new Set(old.cursor.counting.userSources) } } : createEmptyMeter()
-      let offset = append ? old.offset : 0
-      const bytes = new Uint8Array(Math.min(128 * 1024, before.size - offset))
-      const decoder = new TextDecoder('utf-8', { fatal: true })
-      let fragment = ''
-      let pos = offset
-      while (pos < before.size) {
-        const { bytesRead } = await handle.read(bytes, 0, Math.min(bytes.length, before.size - pos), pos)
-        if (!bytesRead) return null
-        let start = 0
-        for (let i = 0; i < bytesRead; i++) {
-          if (bytes[i] !== 10) continue
-          if (!observeLine(cursor, fragment + decoder.decode(bytes.subarray(start, i)))) {
-            cursor.counting.invalidLine = true
-          }
-          fragment = ''
-          start = i + 1
-          offset = pos + start
-        }
-        fragment += decoder.decode(bytes.subarray(start, bytesRead), { stream: true })
-        pos += bytesRead
-      }
-      // Allow a complete final record without LF. Retry an incomplete UTF-8
-      // sequence from the preceding line boundary when the writer appends.
-      try {
-        if (observeLine(cursor, fragment + decoder.decode())) offset = pos
-      } catch {
-        // A multibyte character split at EOF is not a corrupt completed line.
-        // The next pass resumes from the previous complete byte boundary.
-      }
+      const hash = append ? prior.copy() : createHash('sha256')
+      const offset = await readRecords(handle, cursor, append ? old.offset : 0, before.size, hash)
       const head = await sample(handle, offset, true)
       const tail = await sample(handle, offset, false)
       const after = entryOf(entry.file, entry.name, await handle.stat())
       if (!sameFile(after, before)) return null
       const result = snapshot(before, cursor, offset, head, tail)
+      if (offset === before.size && !cursor.counting.closed) prefixes.set(result, hash)
       cache.set(entry.file, result)
       return result
     } finally {
@@ -162,6 +177,61 @@ export async function readMeter(entry: RolloutFileEntry, cache: Cache): Promise<
 
 export function completeRollout(entry: RolloutCacheEntry): boolean {
   return entry.offset === entry.size && !entry.cursor.counting.invalidLine
+}
+
+// Only successor-only authorization may follow a growing log. Reparse the
+// exact displayed prefix first, then catch up on the same handle. Never publish
+// an intermediate cursor into the polling cache or approve a partial last line.
+export async function readForDirectGrant(
+  target: RolloutCacheEntry, waitForAppend = () => new Promise<void>(resolve => setTimeout(resolve, 10))
+): Promise<RolloutCacheEntry | null> {
+  const prefix = prefixes.get(target)
+  if (!prefix || !completeRollout(target)) return null
+  const { file, name } = target
+  try {
+    const handle = await open(file, 'r')
+    try {
+      const start = entryOf(file, name, await handle.stat())
+      if (start.identity !== target.identity || start.size < target.size) return null
+      const cursor = createEmptyMeter()
+      const hash = createHash('sha256')
+      let offset = await readRecords(handle, cursor, 0, target.size, hash)
+      if (offset !== target.size || cursor.counting.invalidLine ||
+          hash.digest('hex') !== prefix.copy().digest('hex')) return null
+
+      let previous = start
+      const attempts = 6
+      for (let pass = 0; pass < attempts; pass++) {
+        const end = entryOf(file, name, await handle.stat())
+        if (end.identity !== target.identity || end.size < previous.size ||
+            (end.size === previous.size && !sameFile(end, previous))) return null
+        previous = end
+        if (end.size > offset) {
+          // A complete JSON record without a trailing LF must still be
+          // separated from the next record when the writer resumes.
+          const boundary = new Uint8Array(2)
+          if (!offset || (await handle.read(boundary, 0, 2, offset - 1)).bytesRead !== 2 ||
+              (boundary[0] !== 10 && boundary[1] !== 10 && boundary[1] !== 13)) return null
+          offset = await readRecords(handle, cursor, offset, end.size)
+        }
+        if (cursor.counting.invalidLine) return null
+        if (offset < end.size) {
+          if (pass + 1 < attempts) await waitForAppend()
+          continue
+        }
+        const tail = await sample(handle, offset, false)
+        const head = await sample(handle, offset, true)
+        const latest = await describe(file, name)
+        if (!latest || latest.identity !== end.identity || latest.size < end.size) return null
+        if (sameFile(latest, end)) return snapshot(end, cursor, offset, head, tail)
+        if (latest.size === end.size) return null
+        previous = latest
+      }
+      return null
+    } finally {
+      await handle.close()
+    }
+  } catch { return null }
 }
 
 export async function unchanged(entry: RolloutFileEntry): Promise<boolean> {
@@ -477,7 +547,7 @@ export class RolloutIndex {
     if (!fresh || !sameFile(fresh, target) || !await unchanged(fresh)) return false
     const evidence = ({ meter: m, cursor: { counting: c } }: RolloutCacheEntry) => [
       m.meta?.id, m.meta?.cwd, m.meta?.source, m.meta?.subagent, m.meta?.sessionId, m.meta?.timestamp,
-      c.launchId, c.readOnlyAudit, c.taskAt, c.completedAt, m.userTurns, m.userRoles, m.instructionRoles, m.programTools, m.runtime?.pirten, c.completedTask, c.grantTask, c.grantMarker, c.unauthorizedInput, c.grantTurn, c.launchTurn, c.launchTask, c.guardTask, c.guardMarker, c.closedTask, c.work,
+      c.launchId, c.readOnlyAudit, c.taskAt, c.completedAt, m.userTurns, m.userRoles, m.instructionRoles, m.programTools, m.runtime?.pirten, c.completedTask, c.grantTask, c.grantMarker, c.previousGrant, c.grantConflict, c.unauthorizedInput, c.grantTurn, c.launchTurn, c.launchTask, c.guardTask, c.guardMarker, c.closedTask, c.work,
       m.brakeTurns, m.rounds, m.context, m.toolCalls, m.unmatchedTools,
       m.ended, m.compacted, m.failed, m.turnFailure, m.interrupted, m.abnormal,
       m.runtime?.model, m.runtime?.effort, m.runtime?.previousSelection, m.runtime?.models, m.runtime?.overflow,

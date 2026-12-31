@@ -45,13 +45,18 @@ test('a metadata-free brake can inherit the previous verified pair without inven
   assert.deepEqual(relayTarget(settings, facts), { model: 'test/b' })
 })
 
-test('editing a preset does not remove the audit boundary or invoke strict confirmation for general tasks', () => {
+test('the startup choice is independent of preset, model and the read-only boundary', () => {
   assert.equal(new Set(TASK_PRESETS.map(p => p.value)).size, 4)
   for (const preset of TASK_PRESETS) {
     for (const config of [settings, general]) {
       const text = buildQuickTaskPrompt('demo', 'custom goal', config, taskTarget(config), preset.value)
       assert.ok(text.includes('custom goal') && !text.includes(preset.text))
-      assert.equal(text.includes('等待用户确认或修订'), config === settings)
+      assert.ok(text.includes('可直接推进') && !text.includes('等待用户确认或修订'))
+      const plan = buildQuickTaskPrompt('demo', 'custom goal', config, taskTarget(config), preset.value, true)
+      assert.ok(plan.includes('等待用户确认或修订') && !plan.includes('可直接推进'))
+      assert.equal(plan.includes('全程禁止写入'), preset.value === 'audit')
+      assert.equal(plan.includes('确认前不改文件'), preset.value !== 'audit')
+      assert.equal(plan.includes('固定 xhigh'), config === settings)
       assert.equal(text.includes('全程禁止写入'), preset.value === 'audit')
       assert.equal(text.includes('更新根目录 HANDOFF.md'), preset.value !== 'audit')
       if (preset.value === 'audit') assert.ok(!text.includes('实施与验收'))

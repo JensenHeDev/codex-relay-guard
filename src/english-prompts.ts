@@ -32,7 +32,7 @@ export function englishBrake(rounds: number, contextK: number, project: string, 
 }
 
 export function englishLaunch(project: string, settings: GuardSettings, target: LaunchTarget,
-  task?: { goal: string; preset: TaskPreset }) {
+  task?: { goal: string; preset: TaskPreset; planFirst: boolean }, reviewRelay = false) {
   const audit = task?.preset === 'audit'
   const strict = isStrictModel(target.model, settings.strictModelAliases)
   return [
@@ -40,12 +40,16 @@ export function englishLaunch(project: string, settings: GuardSettings, target: 
     ...(audit ? [AUDIT_EN, 'Never write files, run commands with side effects or implement work from a handoff.'] : []),
     ...(!task ? ['Read root HANDOFF.md and inspect uncommitted changes. Verify any background work before continuing Next Steps. Avoid duplicate commands and concurrent writes.'] : []),
     'Requested model and effort ' + target.model + ' / ' + (target.effort ?? 'model default') + '.',
-    ...(strict ? [
-      'Keep xhigh fixed. Do not use /compact or change models.',
+    ...(strict ? ['Keep xhigh fixed. Do not use /compact or change models.'] : []),
+    ...((task?.planFirst ?? reviewRelay) ? [
       'On the first turn, inspect only what is necessary in read-only mode. Report a plan, real trade-offs, reasons and acceptance criteria, then end the turn.',
       'Wait for confirmation or revisions before ' + (audit ? 'performing the audit.' : 'implementation and validation. Do not edit, build or test before confirmation.'),
-      'Keep prior decisions. Do not seek duplicate approval, invent questions or answer for the user. Stop requests take priority and need no confirmation.'
-    ] : ['Proceed directly. Ask only about ambiguity or risk that affects the outcome.']),
+    ] : [
+      'Respect the user’s explicit steps and approval requirements. Proceed directly by default. ' +
+        (audit ? 'Complete the read-only audit and report.' : 'Complete the authorized task, verify and report.') +
+        ' Do not pause just to present a plan. Ask only for a blocking decision or required permission.'
+    ]),
+    'Keep prior decisions. Do not seek duplicate approval, invent questions or answer for the user. Stop requests take priority and need no confirmation.',
     ...(task ? [task.preset === 'handoff' ? 'Check root HANDOFF.md and the workspace first. Report a missing or invalid handoff without guessing the task.' :
       'Use only relevant information from HANDOFF.md, if present.', '', 'Task goal', task.goal.trim(), ''] : []),
     'On a stop request or near ' + settings.warningRounds + ' rounds / ' + settings.warningTokensK + 'K context, stop new work. ' + CLOSE_EN,

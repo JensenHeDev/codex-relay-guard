@@ -280,11 +280,12 @@ test('evaluates HANDOFF.md status and required sections', () => {
   assert.equal(evaluateHandoffText('# DONE 1/1 BLOCKED').status, 'BLOCKED')
 })
 
-test('strict starts align on real decisions before work, general starts can continue directly', () => {
+test('strict and general launches run directly, including automatic successors', () => {
   const alias = { ...DEFAULT_SETTINGS, defaultModel: 'local/review', strictModelAliases: 'Local/Review' }
   const general = { ...alias, strictModelAliases: '', defaultEffort: 'auto' as const }
   for (const settings of [DEFAULT_SETTINGS, alias, general]) {
-    for (const prompt of [buildQuickTaskPrompt('demo', 'Check changes', settings), buildRelayLaunchPrompt('demo', settings)]) {
+    assert.equal(buildRelayLaunchPrompt('demo', settings).includes('等待用户确认或修订'), settings !== general)
+    for (const prompt of [buildQuickTaskPrompt('demo', 'Check changes', settings), buildRelayLaunchPrompt('demo', settings, undefined, true)]) {
       assert.ok(prompt.includes('HANDOFF.md'))
       assert.ok(prompt.includes('刹车优先'))
       assert.ok(!prompt.includes('undefined'))
@@ -293,8 +294,8 @@ test('strict starts align on real decisions before work, general starts can cont
         assert.ok(prompt.includes('模型默认'))
         assert.ok(!/xhigh|首轮|禁止压缩|\/compact|凑轮数/.test(prompt))
       } else {
-        for (const text of ['首轮只做必要的只读了解', '可执行方案', '关键取舍', '推荐理由', '验收范围',
-          '等待用户确认或修订', '沿用已确认', '不代答', '不为轮数', 'xhigh']) assert.ok(prompt.includes(text), text)
+        for (const text of ['可直接推进', '沿用已确认', '不代答', '不为轮数', '固定 xhigh', '禁止 /compact']) assert.ok(prompt.includes(text), text)
+        assert.ok(!/首轮只做|等待用户确认|确认前不改文件/.test(prompt))
       }
     }
   }

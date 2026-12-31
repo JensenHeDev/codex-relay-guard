@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
 import { Box } from 'orca'
 import * as panelModule from './panel'
-import { chainCard, dashboard, manyWindows, sixWindows, relayIssues, relayWindows } from './panel.check'
+import { chainCard, lockCard, dashboard, manyWindows, sixWindows, relayIssues, relayWindows, standby } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -172,6 +172,7 @@ test('language changes preserve drafts, effort locks and the selected workspace'
     }
   } }) })
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   await view.type({ label: '任务目标' }, draft, { replace: true })
   await view.toggle({ label: '守护设置 / Settings' })
   await view.select({ label: '语言 / Language' }, 'en')
@@ -208,6 +209,9 @@ test('renders empty state and launches a new relay-norm Codex task', async () =>
 
   await view.press({ text: '新建接力任务' })
   await view.type({ label: '任务目标' }, 'Implement schema migration', { replace: true })
+  assert.equal(view.find({ label: '目标工作区' })?.props.value, '')
+  assert.ok(view.find({ text: '启动 Codex' })?.props.disabled)
+  await view.select({ label: '目标工作区' }, 'ws-1')
   await view.press({ text: '启动 Codex' })
 
   assert.equal(launchedPrompt, 'Implement schema migration')
@@ -228,6 +232,7 @@ test('continuous launch consumes the switch and never splits the feature templat
     }
   } }) })
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   const choice = { label: '已确认方案，本次连续执行' }
   await view.toggle(choice)
   assert.equal(view.find({ label: '任务目标' })?.props.value, '')
@@ -239,6 +244,7 @@ test('continuous launch consumes the switch and never splits the feature templat
   assert.deepEqual(calls, [{ workspaceId: 'ws-1', taskPrompt: 'implement\nverify', preset: 'feature',
     model: 'gpt-6.3-astra', effort: 'xhigh', continuous: true }])
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   assert.equal(view.find(choice)?.props.checked, false)
   await view.select({ label: '任务预设' }, 'audit')
   assert.ok(!view.find(choice))
@@ -260,7 +266,7 @@ for (const en of [false, true]) test('direct continuation needs both fields, the
     'guard.stopChain': ({ id }) => { assert.equal(id, 'direct'); count++; return makeSnapshot({ settings }) }
   } }) })
   await view.press({ text: en ? 'Full cards' : '展开卡片' })
-  await view.press({ text: en ? 'Authorize successors' : '授权后继直接执行' })
+  await view.press({ text: en ? 'One task · Continue in a new window' : '单任务 · 到限续窗' })
   const submit = { text: en ? 'Authorize successors only' : '仅授权后继' }
   await view.type({ label: en ? 'Task scope' : '任务范围' }, 'parser')
   assert.ok(view.find(submit)?.props.disabled)
@@ -271,6 +277,66 @@ for (const en of [false, true]) test('direct continuation needs both fields, the
   assert.ok(!view.find({ text: /Stage 1\/1|阶段 1\/1/ }))
   await view.press({ text: en ? 'Stop chain' : '停止本链' })
   assert.equal(count, 2)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+for (const en of [false, true]) test('local user minimum and explicit lock review: ' + en, async () => {
+  const language = en ? 'en' : 'zh-CN'
+  const snap = lockCard(language)
+  const card = snap.active[0]
+  const review = { text: en ? 'Review lock' : '核对并解锁' }
+  const confirm = { text: en ? 'Confirm unlock' : '确认解锁' }
+  let checks = 0, releases = 0
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.reviewLock': ({ id, ref }) => {
+      assert.equal(id, card.chain?.id)
+      assert.equal(ref.key, card.key)
+      return { ticket: 'review-' + ++checks }
+    },
+    'guard.unlock': ({ id, ticket }) => {
+      assert.equal(id, card.chain?.id)
+      assert.equal(ticket, 'review-3')
+      releases++
+      const fresh = { ...card, reauthorization: ticket, directTicket: 'fresh', canAuthorize: true }
+      delete fresh.chain
+      delete fresh.canReviewLock
+      return { ...snap, active: [fresh] }
+    }
+  } }) })
+  assert.ok(!view.find(confirm))
+  await view.press(review)
+  assert.ok(view.find(confirm))
+  await view.press({ text: en ? 'Cancel' : '取消' })
+  assert.ok(!view.find(confirm))
+  await view.press(review)
+  await view.post('guard.updated', lockCard(language, true))
+  assert.ok(!view.find(review) && !view.find(confirm))
+  assert.ok(view.find({ text: /Near the limit|接近警戒线，无法解锁/ }))
+  await view.post('guard.updated', snap)
+  assert.equal(releases, 0)
+  await view.press({ text: en ? 'Full cards' : '展开卡片' })
+  assert.ok(view.find({ text: en ? '1 submitted' : '提交 1 次' }))
+  assert.ok(view.find({ text: /已达标（≥2）|Local minimum met/ }))
+  assert.ok(view.find({ text: /含项目指令 1 条|Includes 1 project instruction/ }))
+  assert.ok(!view.find({ text: /用户 1 轮|User · 1|用户角色 2|User roles 2/ }))
+  await view.press(review)
+  assert.equal(releases, 0)
+  await view.press(confirm)
+  assert.equal(releases, 1)
+  assert.ok(!view.find(confirm) && !view.find(review))
+  assert.ok(view.find({ text: /单任务 · 到限续窗|One task · Continue/ }))
+  const stages = { text: en ? 'Stage plan · Start here' : '多阶段 · 本窗开始' }
+  assert.ok(view.find(stages))
+  await view.press(stages)
+  await view.type({ label: en ? 'Approved stages' : '已确认的阶段清单' }, 'Check earlier scope')
+  await view.post('guard.updated', { ...snap, active: [{ ...card, chain: undefined, canReviewLock: false,
+    canAuthorize: true, directTicket: 'new', reauthorization: 'review-4' }] })
+  assert.ok(view.find(stages) && !view.find({ text: /确认并在原窗执行|Confirm and run here/ }))
+  await view.post('guard.updated', { ...snap, active: [{ ...card, userRoles: 1, instructionRoles: 0,
+    roundStatus: 'below_minimum', agentState: 'waiting', canReviewLock: false }] })
+  assert.ok(view.find({ text: /本地用户记录 1\/2 条 · 未达标|Below local minimum/ }))
+  assert.ok(!view.find(review))
   assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
 })
 
@@ -289,7 +355,7 @@ test('original Chat grant, stop and 3 submissions minus 1 brake render without a
   } }) })
   await view.press({ text: '展开卡片' })
   assert.ok(!view.find({ text: /用户记录含|含刹车，需核对|角色证据不足/ }))
-  await view.press({ text: '授权本窗连续接力' })
+  await view.press({ text: '多阶段 · 本窗开始' })
   assert.ok(view.find({ text: '确认并在原窗执行' })?.props.disabled)
   await view.type({ label: '已确认的阶段清单' }, 'parser\nvalidation')
   await view.press({ text: '确认并在原窗执行' })
@@ -314,6 +380,7 @@ test('each editable preset keeps its draft across updates and launches only the 
   } })
   view = await mount(panelModule, { host })
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   const field = (label: string) => view!.find({ label })!.props
   assert.ok(field('推理档位').disabled)
   assert.equal(field('推理档位').value, 'xhigh')
@@ -353,6 +420,7 @@ test('failed launch keeps edits and a vanished destination never switches a draf
   } })
   view = await mount(panelModule, { host })
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   await view.type({ label: '任务目标' }, 'my draft', { replace: true })
   await view.type({ label: '启动模型 ID' }, 'lab/general', { replace: true })
   await view.press({ text: '启动 Codex' })
@@ -484,6 +552,7 @@ test('an unconfirmed launch closes the form and shows the warning and review bad
   } })
   view = await mount(panelModule, { host, persisted: { plugin: { recentOpen: true } } })
   await view.press({ text: '新建接力任务' })
+  await view.select({ label: '目标工作区' }, 'ws-1')
   await view.type({ label: '任务目标' }, 'demo task')
   await view.press({ text: '启动 Codex' })
   await view.post('guard.updated', snapshot)
@@ -519,7 +588,7 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
   } })
   view = await mount(panelModule, { host })
   await view.press({ text: '展开卡片' })
-  assert.ok(view.find({ text: '用户 1 轮' }))
+  assert.ok(view.find({ text: '提交 1 次' }))
   assert.ok(view.find({ text: '助手 15 轮' }))
   assert.ok(view.find(notice))
   assert.equal(view.find(confirm), null)
@@ -529,7 +598,7 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
   }))
   assert.ok(view.find({ text: '待跟进 · 轮数未达标 (1)' }))
   assert.ok(view.find({ text: '助手 14 轮' }))
-  assert.ok(view.find({ text: '助手 1 轮' }))
+  assert.ok(view.find({ text: '助手差 1 轮' }))
   assert.ok(view.find(confirm))
   assert.equal(view.find({ label: '暂无活跃 Codex 窗口' }), null)
 
@@ -684,7 +753,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
   view = await mount(panelModule, { host })
   await view.press({ text: '展开卡片' })
   assert.ok(view.find({ text: 'demo-app' }))
-  assert.ok(view.find({ text: '用户 2 轮' }))
+  assert.ok(view.find({ text: '提交 2 次' }))
   assert.ok(view.find({ text: '助手 38 轮' }))
   assert.ok(view.find({ text: '工具 35 次' }))
   assert.equal(view.find({ text: '用户角色证据不足' }), null)
@@ -823,7 +892,7 @@ test('window totals count ended action cards and ignored live rows consistently 
   const snap = manyWindows(6)
   Object.assign(snap.active[0], { agentState: 'done', health: 'interrupted' })
   const ended = snap.active.pop()!
-  snap.finished = [{ ...ended, agentState: 'done', roundStatus: 'below_minimum' }]
+  snap.finished = [{ ...ended, agentState: 'done', roundStatus: 'below_minimum', stateStartedAt: snap.updatedAt - 1000 }]
   view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
   assert.ok(view.find({ text: '活跃 4 · 已结束 2 · 其中忽略 1' }))
   assert.ok(view.find({ text: /其中忽略 1/ }))
@@ -900,6 +969,233 @@ for (const count of [1, 4, 5]) test('compact list by default, filters from five 
   assert.equal(!!view.find({ text: '展开卡片' }), count < 5)
   assert.equal(view.findAll({ type: 'Progress' }).length, count * 2)
   assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+for (const fullCards of [true, false]) test('old cards leave both desktop layouts, retaining history and valid actions · ' + fullCards, async () => {
+  const snap = standby('zh-CN')
+  const old = snap.finished[0]
+  const recent = { ...old, stateStartedAt: snap.updatedAt - 179999 }
+  const before = { ...snap, finished: [recent, snap.finished[1]] }
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => before } }) })
+  if (fullCards) {
+    await view.press({ text: '展开卡片' })
+    assert.ok(view.find({ text: '近期结束 · 状态记录' }))
+  }
+  assert.ok(view.find({ text: '活跃 0 · 已结束 1' }))
+  await view.post('guard.updated', { ...before, updatedAt: snap.updatedAt + 1 })
+  assert.ok(view.find({ text: '待命' }))
+  assert.ok(view.find({ label: '暂无活跃 Codex 窗口' }))
+  assert.ok(view.find({ text: '最近接力记录 (30)' }))
+  assert.equal(view.find({ text: 'relay-1' }), null)
+  await view.press({ text: '全部记录' })
+  assert.ok(view.find({ text: 'relay-1' }))
+  await view.press({ text: '收起记录' })
+  assert.equal(view.find({ text: /近期结束 ·|待核对窗口 ·|活跃 0 ·/ }), null)
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 0)
+  assert.equal(view.find({ text: '多阶段 · 本窗开始' }), null)
+  await view.toggle({ label: '可授权的已结束窗口 (1)' })
+  await view.press({ text: '多阶段 · 本窗开始' })
+  await view.type({ label: '已确认的阶段清单' }, 'keep my plan')
+  await view.post('guard.updated', { ...before, updatedAt: snap.updatedAt + 2000 })
+  assert.equal(view.find({ label: '已确认的阶段清单' })?.props.value, 'keep my plan')
+  await view.post('guard.updated', snap)
+  assert.equal(view.find({ label: '已确认的阶段清单' }), null)
+  await view.toggle({ label: '待跟进 (1)' })
+  assert.ok(view.find({ text: '清除跟进' }))
+  await view.post('guard.updated', { ...snap, active: [{ ...old, agentState: 'working' }], finished: [] })
+  assert.equal(view.find({ label: '暂无活跃 Codex 窗口' }), null)
+  assert.equal(view.find({ label: '已确认的阶段清单' }), null)
+  assert.ok(view.find({ text: '活跃 1 · 已结束 0' }))
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('historical pauses collapse to a review, confirmation leaves the relay history alone', async () => {
+  const snap = standby('zh-CN', true)
+  const archived = { ...snap.finished[0], canAuthorize: false, warned: true, reviewId: 'old',
+    chain: { id: 'stopped', step: 1, total: 2, count: 0, max: 24, until: NOW, issue: '连续任务暂停' } }
+  snap.active = [archived]
+  snap.finished = []
+  const calls: string[] = []
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.acknowledgeReview': ({ id }) => { calls.push(id); return { ...snap, reviews: [] } }
+  } }) })
+  assert.ok(view.find({ text: '待核对记录 (1)' }))
+  assert.equal(view.find({ text: '连续任务暂停' }), null)
+  await view.press({ text: '查看核对记录' })
+  assert.ok(view.find({ text: '连续任务暂停' }))
+  await view.press({ text: '已核对' })
+  assert.deepEqual(calls, ['old'])
+  assert.equal(view.find({ text: /待核对记录/ }), null)
+  assert.ok(view.find({ text: '待命' }))
+  assert.ok(view.find({ text: '最近接力记录 (30)' }))
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('retirement resets filters and never hides pending handoffs or incomplete inventory', async () => {
+  const snap = standby('zh-CN')
+  const rows = Array.from({ length: 5 }, (_, i) => ({ ...snap.finished[0], key: String(i), canAuthorize: false }))
+  snap.finished = rows
+  const early = { ...snap, updatedAt: snap.updatedAt - 90000 }
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => early } }) })
+  await view.press({ text: '筛选' })
+  await view.type({ label: '搜索窗口' }, 'unmatched')
+  await view.post('guard.updated', snap)
+  assert.ok(view.find({ label: '暂无活跃 Codex 窗口' }))
+  assert.equal(view.find({ text: '筛选' }), null)
+  await view.post('guard.updated', { ...snap, lastError: 'partial' })
+  assert.equal(view.findAll({ label: /^展开窗口 / }).length, 5)
+  await view.post('guard.updated', { ...snap, active: [
+    { ...rows[0], health: 'braked', warned: true },
+    { ...rows[1], chain: { id: 'live', step: 1, total: 1, count: 0, max: 20, until: NOW } },
+    { ...rows[2], agentState: 'blocked' }, { ...rows[3], agentState: 'waiting' }
+  ], finished: [rows[4]] })
+  assert.ok(view.find({ text: '活跃 2 · 已结束 2' }))
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+function dispatchSample(language: 'zh-CN' | 'en') {
+  const project = 'demo-api'
+  const card = { ...manyWindows(1).active[0], project, branch: 'main', workspaceId: 'ws-1',
+    agentState: 'done' as const, followUp: true, rounds: 6, dispatchTicket: 'turn-1', roundStatus: 'below_minimum' as const }
+  return makeSnapshot({ settings: { ...DEFAULT_SETTINGS, language }, finished: [card], workspaces: [
+    { id: 'ws-1', label: 'demo-api (main)', project, branch: 'main', path: '/example/a-long-folder-name/demo-api', dispatchStamp: 'one' },
+    { id: 'ws-2', label: 'demo-web (dev)', project: 'demo-web', branch: 'dev', path: '/example/demo-web', dispatchStamp: 'two' }
+  ] })
+}
+
+for (const [language, width, theme] of [['zh-CN', 280, 'dark'], ['en', 280, 'light'], ['en', 320, 'dark'], ['zh-CN', 320, 'light']] as const) {
+  test('smart dispatch is folded, narrow, bilingual and explicit · ' + [language, width, theme].join('/'), async () => {
+    const en = language === 'en'
+    const snap = dispatchSample(language)
+    const submitted: unknown[] = []
+    const host = mockHost({ requests: {
+      'guard.snapshot': () => snap,
+      'guard.dispatch': request => {
+        submitted.push(request)
+        return { status: 'sent', message: 'accepted', snapshot: snap }
+      }
+    } })
+    view = await mount({ setup: panelModule.setup, default: () =>
+      <Box width={width} minWidth={0}>{panelModule.default()}</Box> }, { host, theme })
+    const field = { label: en ? 'Prompt' : '提示词' }
+    const dest = { label: en ? 'Destination' : '派发工作区' }
+    const launch = { text: en ? 'Confirm new session' : '确认新开并发送' }
+    const follow = { text: en ? 'Confirm follow-up' : '确认续接原窗' }
+    assert.equal(view.find(field), null)
+    await view.press({ label: en ? 'Smart dispatch' : '智能派发' })
+    const box = nestedBoxes(view.tree()).find(b => (b.children?.[0] as TreeSnapshot)?.props?.label === field.label)
+    assert.equal(box?.props?.width, '100%')
+    assert.equal(box?.props?.align, 'stretch')
+    assert.ok(view.find(launch)?.props.disabled)
+    await view.type(field, 'demo-api fix the parser', { replace: true })
+    assert.equal(view.find(dest)?.props.value, 'ws-1')
+    assert.ok(view.find({ text: en ? 'Unique match' : '唯一命中' }))
+    assert.ok(view.find({ text: en ? /6 rounds \/ 32K/ : /6 轮 \/ 32K/ }))
+    assert.equal(view.find(follow)?.props.disabled, false)
+    const mode = { label: en ? 'Start mode' : '启动方式' }
+    assert.equal(view.find(mode), null)
+    await view.type(field, 'demo-api compare demo-web', { replace: true })
+    assert.ok(view.find({ text: en ? /2 matches/ : /命中 2 个工作区/ }))
+    assert.equal(view.find(dest)?.props.value, '')
+    assert.ok(view.find(launch)?.props.disabled)
+    await view.select(dest, 'ws-2')
+    assert.equal(view.find(launch)?.props.disabled, false)
+    assert.equal(view.find(mode)?.props.value, 'direct')
+    await view.select(mode, 'plan')
+    await view.type(field, 'add regression tests', { replace: true })
+    assert.ok(view.find({ text: en ? /No project matched/ : /未命中项目/ }))
+    assert.equal(view.find(dest)?.props.value, '')
+    assert.ok(view.find(launch)?.props.disabled)
+    await view.select(dest, 'ws-1')
+    assert.deepEqual(submitted, [])
+    await view.press(follow)
+    assert.deepEqual(submitted, [{ prompt: 'add regression tests', manual: true, workspaceId: 'ws-1', route: 'turn-1', stamp: 'one' }])
+    assert.equal(view.find(field), null)
+    assert.ok(view.find({ text: 'accepted' }))
+    assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
+  })
+}
+
+for (const dispatch of [false, true]) test('plan review is opt-in for one launch only · dispatch ' + dispatch, async () => {
+  const snap = dispatchSample('zh-CN')
+  const calls: unknown[] = []
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.dispatch': req => { calls.push(req); return { status: 'sent', snapshot: snap, message: 'ok' } },
+    'guard.launchTask': req => {
+      calls.push(req)
+      return { ok: true, promptDelivered: true, terminalCreated: false, terminalId: null, snapshot: snap, message: 'ok' }
+    }
+  } })
+  view = await mount(panelModule, { host })
+  const mode = { label: '启动方式' }
+  for (const plan of [true, false]) {
+    await view.press({ label: dispatch ? '智能派发' : '新建接力任务' })
+    if (!dispatch) await view.select({ label: '目标工作区' }, 'ws-2')
+    const goal = plan ? 'demo-web 先汇报方案' : 'demo-web 请直接实施，无需二次确认'
+    await view.type({ label: dispatch ? '提示词' : '任务目标' }, goal, { replace: true })
+    assert.equal(view.find(mode)?.props.value, 'direct')
+    if (plan) await view.select(mode, 'plan')
+    await view.post('guard.updated', snap)
+    assert.equal(view.find(mode)?.props.value, plan ? 'plan' : 'direct')
+    await view.press({ text: dispatch ? '确认新开并发送' : '启动 Codex' })
+    const request = calls.at(-1) as { prompt?: string; taskPrompt?: string; planFirst?: boolean; continuous?: boolean }
+    assert.equal(request.prompt ?? request.taskPrompt, goal)
+    assert.equal(request.planFirst, plan || undefined)
+    assert.equal(request.continuous, undefined)
+  }
+  assert.equal(calls.length, 2)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('dispatch never silently substitutes a refreshed route, and a lost reply keeps the draft without replay', async () => {
+  const snap = dispatchSample('en')
+  let count = 0
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.dispatch': () => { count++; throw Error('synthetic private draft') }
+  } }) })
+  await view.press({ label: 'Smart dispatch' })
+  const field = { label: 'Prompt' }
+  const send = { text: 'Confirm new session' }
+  await view.type(field, 'demo-api test')
+  await view.post('guard.updated', { ...snap, finished: [], active: [{ ...snap.finished[0], agentState: 'working' }],
+    workspaces: [{ ...snap.workspaces[0], dispatchStamp: 'changed' }] })
+  assert.ok(view.find({ text: /Workspace or session changed/ }))
+  assert.ok(view.find(send)?.props.disabled)
+  assert.equal(view.find(field)?.props.value, 'demo-api test')
+  await view.select({ label: 'Destination' }, 'ws-1')
+  assert.ok(view.find({ text: /1 running/ }))
+  await view.press(send)
+  assert.equal(count, 1)
+  assert.equal(view.find(field)?.props.value, 'demo-api test')
+  assert.ok(view.find(send)?.props.disabled)
+  assert.ok(view.find({ text: /Delivery uncertain/ }))
+  assert.ok(!JSON.stringify(view.tree()).includes('synthetic private draft'))
+  assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
+})
+
+test('dispatch ambiguity never picks the first Chat, including after editing the prompt', async () => {
+  const snap = dispatchSample('zh-CN')
+  snap.finished.push({ ...snap.finished[0], key: 'second', sessionId: 'two', rolloutId: 'two', dispatchTicket: 'turn-2' })
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  await view.press({ label: '智能派发' })
+  const prompt = { label: '提示词' }, route = { label: '投递方式' }
+  await view.type(prompt, 'demo-api')
+  assert.ok(view.find({ label: '派发工作区' })?.props.disabled)
+  assert.equal(view.find(route)?.props.value, '')
+  assert.ok(view.find({ text: '请选择投递方式' })?.props.disabled)
+  await view.select(route, 'turn-2')
+  assert.equal(view.find({ text: '确认续接原窗' })?.props.disabled, false)
+  await view.select(route, 'new')
+  assert.equal(view.find({ text: '确认新开并发送' })?.props.disabled, false)
+  await view.type(prompt, ' change')
+  assert.equal(view.find(route)?.props.value, '')
+  await view.type(prompt, 'demo-api ' + 'a'.repeat(2001), { replace: true })
+  assert.ok(view.find(prompt)?.props.invalid)
+  assert.ok(view.find({ text: /最多 2000 字/ }))
+  assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
 })
 
 function nestedBoxes(node: TreeSnapshot | string | null): TreeSnapshot[] {

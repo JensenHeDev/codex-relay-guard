@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { deactivate, startWorker } from './worker'
 import { GuardEngine, normalizeSettings } from './monitor'
-import { windowRef } from './protocol'
+import { retireCard, windowRef } from './protocol'
 import type { Chain } from './chain'
 import { MobileReport, mobileContent } from './mobile'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -1307,7 +1307,108 @@ test('worker restart preserves a verified first-response timer and does not repe
   assert.equal(f.host.callsOf('notifications.show').length, 1)
 })
 
-test('expire only done interruptions by last event, keeping working interruptions and terminals intact', async () => {
+test('idle scans publish the three-minute cutoff exactly once without losing the one-hour grant', async () => {
+  const f = makeFixture({ rounds: 18, tokens: 12_000 })
+  f.agent.state = 'done'
+  f.agent.terminalId = null
+  const at = f.agent.stateStartedAt
+  const file = f.addLog(cliThread, 18)
+  appendModel(file, 'gpt-6.3-astra', 'xhigh', at)
+  appendFileSync(file, logEvent('task_complete', at, { turn_id: '1' }))
+  let now = at + 179999, engine!: GuardEngine
+  const w = await mountWorker({ default: orca => {
+    engine = new GuardEngine(orca, { now: () => now, desktop: {
+      openPanel: async () => {}, launch: async () => { throw Error() },
+      submitPlan: async () => { throw Error() }, resolveChat: async () => null
+    } })
+  } }, { host: f.host })
+  const before = await engine.refresh()
+  assert.ok(before.finished[0].canAuthorize)
+  assert.equal(retireCard(before.finished[0], before.updatedAt), false)
+  assert.equal(engine.canPollSlowly(), true)
+  const posts = w.posts.length
+  now++
+  const after = await engine.refresh()
+  assert.ok(after.finished[0].canAuthorize && retireCard(after.finished[0], after.updatedAt))
+  assert.equal(w.posts.length, posts + 1)
+  now += 60000
+  await engine.refresh()
+  assert.equal(w.posts.length, posts + 1)
+  now = at + 3600000
+  assert.equal((await engine.refresh()).finished.length, 0)
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  await w.deactivate()
+})
+
+test('an unseen interruption survives tab loss and restart, stale acknowledgments never hide the new event', async () => {
+  const f = makeFixture({ interrupted: true, ageMs: 7200000, tokens: 10000 })
+  f.agent.state = 'done'
+  f.host.respond('terminal.focus', { focused: true })
+  const w = await mountWorker(workerModule, { host: f.host })
+  const snap = await w.request('guard.snapshot')
+  const old = snap.reviews![0]
+  assert.equal(snap.active.length + snap.finished.length, 0)
+  assert.ok(old.reason.includes('中断') && old.ref)
+  assert.ok((await w.request('guard.locate', old.ref!)).focused)
+  f.agents.pop()
+  const removed = await w.request('guard.refresh')
+  assert.equal(removed.reviews![0].id, old.id)
+  assert.equal(removed.reviews![0].ref, undefined)
+  assert.ok(!JSON.stringify(removed.reviews).includes(f.path))
+  await w.deactivate()
+  const next = await mountWorker(workerModule, { host: f.host })
+  assert.equal((await next.request('guard.snapshot')).reviews![0].id, old.id)
+  f.agents.push(f.agent)
+  f.agent.stateStartedAt += 1000
+  const both = await next.request('guard.refresh')
+  assert.equal(both.reviews!.length, 2)
+  const cycles = f.host.callsOf('workspace.list').length
+  const ack = () => next.request('guard.acknowledgeReview', { id: old.id })
+  assert.equal((await ack()).reviews!.length, 1)
+  assert.equal((await ack()).reviews![0].id, both.reviews![0].id)
+  assert.equal(f.host.callsOf('workspace.list').length, cycles)
+  await next.deactivate()
+  const last = await mountWorker(workerModule, { host: f.host })
+  assert.equal((await last.request('guard.snapshot')).reviews!.length, 1)
+  assert.equal(f.host.callsOf('terminal.sendText').length + f.host.callsOf('agent.launch').length, 0)
+  await last.deactivate()
+})
+
+test('missing tool results survive the ordinary notice deadline and no review is inferred from a clean close', async () => {
+  const f = makeFixture({ rounds: 18, tokens: 12000, ageMs: 7200000 })
+  f.agent.state = 'done'
+  const at = f.agent.stateStartedAt
+  const file = f.addLog(cliThread, 18)
+  appendFileSync(file, JSON.stringify({ timestamp: at, type: 'response_item', payload: {
+    type: 'function_call', name: 'exec_command', call_id: 'missing' } }) + '\n' +
+    logEvent('task_complete', at, { turn_id: '1' }))
+  const other = '11111111-1111-4111-8111-000000000002'
+  f.agents.push({ ...f.agent, terminalId: 'another', sessionId: other })
+  appendFileSync(f.addLog(other, 20), logEvent('task_complete', at, { turn_id: '1' }))
+  const worker = await mountWorker(workerModule, { host: f.host })
+  const snap = await worker.request('guard.snapshot')
+  assert.equal(snap.reviews!.length, 1)
+  assert.ok(snap.reviews![0].reason.includes('缺 1 个工具返回'))
+  assert.equal(snap.reviews![0].ref?.rolloutId, cliThread)
+  assert.equal(snap.finished.length, 0)
+  await worker.deactivate()
+})
+
+test('failed review persistence keeps the notice visible and delivery fences intact', async () => {
+  const f = makeFixture({ interrupted: true, ageMs: 900000, tokens: 10000 })
+  f.agent.state = 'done'
+  const worker = await mountWorker(workerModule, { host: f.host })
+  const { id } = (await worker.request('guard.snapshot')).reviews![0]
+  f.host.respond('storage.set', () => { throw Error('synthetic failure') })
+  const failed = await worker.request('guard.acknowledgeReview', { id }).then(() => false, () => true)
+  assert.ok(failed)
+  assert.equal((await worker.request('guard.refresh')).reviews![0].id, id)
+  assert.equal(f.host.callsOf('agent.launch').length, 0)
+  await worker.deactivate()
+})
+
+test('expired interruptions leave the live queue with a durable notice, keeping terminals intact', async () => {
   const { host, agent } = makeFixture({ interrupted: true, ageMs: 601_000 })
   const worker = await mountWorker(workerModule, { host })
   const active = (await worker.request('guard.snapshot')).active[0]
@@ -1322,13 +1423,14 @@ test('expire only done interruptions by last event, keeping working interruption
   assert.equal(expired.active.length, 0)
   assert.equal(expired.finished.length, 0)
   assert.equal(expired.summary.alertCount, 0)
+  assert.equal(expired.reviews?.length, 1)
   assert.equal(host.callsOf('terminal.sendText').length, 0)
   assert.equal(host.callsOf('agent.launch').length, 0)
   await worker.deactivate()
 })
 
 test('dismiss a recent done interruption once, persist across restart and show it again on resume', async () => {
-  const { host, agent } = makeFixture({ interrupted: true, ageMs: 480_000 })
+  const { host, agent } = makeFixture({ interrupted: true, ageMs: 120_000 })
   agent.state = 'done'
   const worker = await mountWorker(workerModule, { host })
   const snap = await worker.request('guard.snapshot')
@@ -1338,12 +1440,16 @@ test('dismiss a recent done interruption once, persist across restart and show i
   assert.equal(snap.summary.alertCount, 1)
   assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('活跃 0 · 已结束 1'))
   const input = { key: card.key, lastEventAt: card.lastEventAt }
+  const wrongEvent = await worker.request('guard.dismissInterrupted', { ...input, reviewId: 'another-event' })
+  assert.equal(wrongEvent.active.length, 1)
+  assert.equal(wrongEvent.reviews?.length, 1)
   const stale = await worker.request('guard.dismissInterrupted', { ...input, lastEventAt: 1 })
   assert.equal(stale.active.length, 1)
   const cycles = host.callsOf('workspace.list').length
   const removed = await worker.request('guard.dismissInterrupted', input)
   assert.equal(removed.active.length, 0)
   assert.equal(removed.summary.alertCount, 0)
+  assert.equal(removed.reviews?.length, 0)
   assert.equal(host.callsOf('workspace.list').length, cycles)
   assert.equal((await worker.request('guard.refresh')).active.length, 0)
   await worker.deactivate()
@@ -2328,6 +2434,132 @@ for (const start of ['done', 'working']) {
   })
 }
 
+for (const mode of ['stream', 'refreshed', 'overlap', 'partial', 'duplicate', 'input', 'thread', 'task',
+  'effort', 'model', 'closed', 'brake', 'disabled', 'limit', 'replaced', 'rewrite', 'unlinked', 'conflict',
+  'late-input', 'late-partial', 'late-thread', 'late-stop', 'late-unlinked', 'late-agent', 'late-limit', 'late-disabled',
+  'during-brake', 'aborted', 'compact', 'bad-line', 'late-task', 'late-effort', 'late-restart']) {
+  test('live Chat successor grant during polling and log writes: ' + mode, async () => {
+    const f = makeFixture({ rounds: 18, tokens: 11000 })
+    f.agent.terminalId = null
+    const file = f.addLog(cliThread, 18)
+    let time = Date.now(), sends = 0, reads = 0, linked = true
+    appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
+    let engine!: GuardEngine
+    const worker = await mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => time, desktop: {
+        openPanel: async () => {},
+        resolveChat: async () => ({ threadId: cliThread, chatId: successorChat, worktreeId: 'fixture', fence: 1, turnAt: time }),
+        linkedThread: () => linked ? cliThread : successorThread,
+        completed: async () => true,
+        steer: async () => { sends++; return { attempted: true, requestId: cliInstance } },
+        launch: async () => { sends++; throw Error('unexpected launch') }
+      } })
+    } }, { host: f.host })
+    const card = (await engine.refresh()).active[0]
+    assert.ok(card.directTicket)
+    const grant = () => engine.authorizeDirect(windowRef(card), card.directTicket!, 'Fix parser', 'Run tests')
+    let usage = 18
+    const advance = () => appendFileSync(file, logEvent('agent_reasoning', ++time) +
+      testEvidence(++time) + usageEvent(++time, ++usage))
+    const clean = () => {
+      const state = f.host.data().storage['guard.state.v1'] as {
+        sessions: Record<string, { chainId?: string }>, chains: Record<string, Chain>
+      }
+      assert.equal(state.sessions[card.key].chainId, undefined, 'failed preflight must not claim the source')
+      assert.equal(Object.keys(state.chains).length, 0)
+      assert.equal(engine.buildSnapshot().recent.length, 0)
+    }
+    if (mode === 'refreshed') {
+      advance()
+      const next = (await engine.refresh()).active[0]
+      assert.ok(next.lastEventAt !== card.lastEventAt && next.directTicket === card.directTicket)
+    }
+    const partial = logEvent('agent_reasoning', ++time)
+    if (mode === 'partial') {
+      appendFileSync(file, partial.slice(0, -4))
+      assert.ok(await grant().then(() => false, () => true))
+      clean()
+      appendFileSync(file, partial.slice(-4))
+    }
+    let late = false
+    f.host.respond('agents.list', async () => {
+      // Mutate at deterministic async boundaries, including the final host lookup.
+      if (++reads <= 3 && mode === 'stream') advance()
+      if (mode.startsWith('late-') && !late && savedChain(f.host)?.phase === 'reserved') {
+        late = true
+        if (mode === 'late-input') appendFileSync(file, inputEvent('changed scope', ++time))
+        if (mode === 'late-partial') appendFileSync(file, partial.slice(0, -4))
+        if (mode === 'late-thread') f.agent.sessionId = successorThread
+        if (mode === 'late-restart') f.agent.stateStartedAt++
+        if (mode === 'late-task') appendFileSync(file, logEvent('task_started', ++time, { turn_id: 'other' }))
+        if (mode === 'late-stop') await engine.stopChain(savedChain(f.host).id)
+        if (mode === 'late-disabled') await engine.setSetting('autoRelay', false)
+        if (mode === 'late-unlinked') linked = false
+        if (mode === 'late-agent') f.agents.push({ ...f.agent, sessionId: successorThread })
+        if (mode === 'late-effort') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
+        if (mode === 'late-limit') appendFileSync(file, usageEvent(++time, 45, 160000))
+      }
+      if (reads === 1) {
+        if (mode === 'during-brake') assert.ok((await engine.manualBrake(card.key)).ok)
+        if (mode === 'aborted') appendFileSync(file, logEvent('turn_aborted', ++time))
+        if (mode === 'compact') appendFileSync(file, JSON.stringify({ type: 'context_compacted' }) + '\n')
+        if (mode === 'bad-line') appendFileSync(file, '{invalid}\n')
+        if (mode === 'input') appendFileSync(file, inputEvent('new scope', ++time))
+        if (mode === 'thread') f.agent.sessionId = successorThread
+        if (mode === 'task') appendFileSync(file, logEvent('task_started', ++time, { turn_id: 'new' }))
+        if (mode === 'effort') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
+        if (mode === 'model') appendModel(file, 'lab/general', 'xhigh', ++time)
+        if (mode === 'closed') appendFileSync(file, logEvent('task_complete', ++time, { turn_id: '1' }))
+        if (mode === 'unlinked') linked = false
+        if (mode === 'limit') appendFileSync(file, usageEvent(++time, 40, 160000))
+        if (mode === 'replaced') { rmSync(file); f.addLog(cliThread, 18); appendModel(file, 'gpt-6.3-astra', 'xhigh', ++time) }
+        if (mode === 'rewrite') {
+          const old = readFileSync(file, 'utf8')
+          writeFileSync(file, old.replace('exec_command', 'other_action') + logEvent('agent_reasoning', ++time))
+        }
+        if (mode === 'conflict') f.agents.push({ ...f.agent, sessionId: successorThread })
+      }
+      return { agents: f.agents }
+    })
+    if (mode === 'overlap') {
+      advance()
+      const pending = engine.refresh()
+      await Promise.all([pending, grant()])
+    } else if (mode === 'duplicate') {
+      const attempts = await Promise.allSettled([grant(), grant()])
+      assert.equal(attempts.filter(a => a.status === 'fulfilled').length, 1)
+    } else if (['stream', 'refreshed', 'partial'].includes(mode)) {
+      await grant()
+    } else {
+      if (mode === 'brake') assert.ok((await engine.manualBrake(card.key)).ok)
+      if (mode === 'disabled') await engine.setSetting('autoRelay', false)
+      assert.ok(await grant().then(() => false, () => true), 'invalid source must be rejected')
+      if (mode.startsWith('late-')) assert.ok(late, 'must exercise the durable reservation')
+      if (mode === 'late-stop' || mode === 'late-disabled') {
+        assert.equal(savedChain(f.host).phase, 'paused')
+        assert.ok(!JSON.stringify(savedChain(f.host)).includes('Fix parser'))
+      } else clean()
+      if (mode === 'late-partial') {
+        appendFileSync(file, partial.slice(-4))
+        await grant()
+        assert.equal(savedChain(f.host).phase, 'running')
+        assert.equal(engine.buildSnapshot().recent.length, 0)
+      }
+    }
+    if (['stream', 'refreshed', 'overlap', 'duplicate', 'partial'].includes(mode)) {
+      const result = await engine.refresh()
+      assert.equal(savedChain(f.host).phase, 'running')
+      assert.equal(result.active[0].relayOrigin, 'verified')
+      assert.ok(result.active[0].chain?.direct)
+      assert.equal(result.recent.length, 0)
+      if (mode === 'stream') assert.ok(reads >= 3 && result.active[0].rounds > card.rounds)
+    }
+    assert.equal(sends, Number(mode === 'brake' || mode === 'during-brake'))
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    await worker.deactivate()
+  })
+}
+
 for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch', 'approval', 'input', 'conflicting-agent',
   'natural', 'blocked', 'done', 'model', 'instance', 'missing', 'foreign', 'timeout', 'race', 'budget']) {
   test('successor-only grant is scoped, bounded and never submits to the source: ' + mode, async () => {
@@ -2427,6 +2659,180 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
       assert.equal(end.phase, mode === 'done' ? 'done' : 'paused', end.issue)
       assert.ok(!JSON.stringify(end).includes('Implement parser'))
     }
+    await worker.deactivate()
+  })
+}
+
+for (const mode of ['direct', 'stages', 'stages-to-direct', 'direct-to-stages', 'terminal', 'waiting', 'replay',
+  'concurrent', 'new-input', 'restart', 'foreign-chat', 'unlinked', 'instance', 'stop', 'brake', 'compact',
+  'aborted', 'bad-line', 'done', 'closed', 'effort', 'model', 'plan-marker', 'peer', 'thread', 'task',
+  'threshold', 'rounds', 'context', 'expired', 'disabled', 'late-peer', 'late-input', 'late-model', 'late-context',
+  'expired-grant', 'wrong-ticket', 'wrong-id', 'manual-click', 'stale-grant', 'late-duplicate',
+  'legacy-done', 'reused', 'changed-instance', 'late-save-direct', 'late-save-plan', 'late-expiry-plan', 'late-expiry-direct']) {
+  test('paused window requires two fresh checks and a separate grant: ' + mode, async () => {
+    const f = makeFixture({ rounds: 18, tokens: 11000 })
+    const cli = mode === 'terminal' || mode === 'instance' || mode === 'changed-instance'
+    const stages = mode === 'stages' || mode === 'stages-to-direct' || mode === 'plan-marker'
+    if (!cli) f.agent.terminalId = null
+    const file = f.addLog(cliThread, 18)
+    let time = Date.now(), chat = successorChat, linked = true, instance = cliInstance
+    let switchInstance = false, expireDuringGrant = false
+    appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
+    let engine!: GuardEngine
+    const sent: string[] = []
+    const mount = () => mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => time, desktop: {
+        openPanel: async () => {},
+        terminalInstance: async () => {
+          const observed = instance
+          if (switchInstance) instance = successorThread
+          return observed
+        },
+        resolveChat: async () => {
+          if (expireDuringGrant) time += 300001
+          return { threadId: cliThread, chatId: chat, worktreeId: 'fixture', fence: 1, turnAt: time }
+        },
+        linkedThread: () => linked ? cliThread : successorThread,
+        completed: async () => true,
+        submitPlan: async () => { throw Error('unexpected new turn') },
+        steer: async (_, text) => { sent.push(text); return { attempted: true, requestId: cliInstance } },
+        launch: async () => { throw Error('unexpected launch') }
+      } })
+    } }, { host: f.host })
+    let worker = await mount()
+    const start = (await engine.refresh()).active[0]
+    if (stages) {
+      await engine.authorize(windowRef(start), 'Test original scope')
+      appendFileSync(file, inputEvent(sent[0], ++time) + testEvidence(++time))
+      await engine.refresh()
+    } else await engine.authorizeDirect(windowRef(start), start.directTicket!, 'Original scope', 'Run tests')
+    const id = savedChain(f.host).id
+    if (mode === 'stop') await engine.stopChain(id)
+    if (mode === 'brake') {
+      assert.ok((await engine.manualBrake(start.key)).ok)
+      appendFileSync(file, inputEvent(sent[0], ++time) + testEvidence(++time))
+    }
+    if (mode === 'waiting') {
+      f.agent.state = 'waiting'
+      await engine.refresh()
+      f.agent.state = 'working'
+      f.agent.stateStartedAt = ++time
+    } else appendFileSync(file, inputEvent('updated requirement', ++time))
+    const pause = (await engine.refresh()).active[0]
+    const ref = windowRef(pause)
+    const rejected = (p: Promise<unknown>) => p.then(() => false, () => true)
+    assert.equal(savedChain(f.host).phase, 'paused')
+    assert.ok(!pause.canAuthorize && !pause.directTicket)
+    if (mode === 'stop' || mode === 'brake') {
+      assert.ok(!pause.canReviewLock && await rejected(engine.reviewLock(ref, id)))
+      await worker.deactivate()
+      return
+    }
+    assert.ok(pause.canReviewLock, savedChain(f.host).issue)
+    assert.ok(await rejected(engine.unlock(ref, id, 'forged')))
+    assert.ok(await rejected(engine.authorize(ref, 'try prematurely')))
+    const { ticket } = await engine.reviewLock(ref, id)
+    assert.equal(savedChain(f.host).phase, 'paused')
+    const unlock = () => engine.unlock(ref, mode === 'wrong-id' ? cliThread : id, mode === 'wrong-ticket' ? cliThread : ticket)
+    const mutate = (event: string) => {
+      if (event === 'thread') f.agent.sessionId = successorThread
+      if (event === 'peer') f.agents.push({ ...f.agent, sessionId: successorThread })
+      if (event === 'task') appendFileSync(file, logEvent('task_started', ++time, { turn_id: 'other' }))
+      if (event === 'model') appendModel(file, 'lab/general', 'xhigh', ++time)
+      if (event === 'effort') appendModel(file, 'gpt-6.3-astra', 'high', ++time)
+      if (event === 'input') appendFileSync(file, inputEvent('another scope', ++time))
+      if (event === 'context') appendFileSync(file, usageEvent(++time, 19, 120000))
+    }
+    mutate(mode)
+    if (mode === 'new-input') mutate('input')
+    if (mode === 'foreign-chat') chat = cliInstance
+    if (mode === 'unlinked') linked = false
+    if (mode === 'instance') instance = successorThread
+    if (mode === 'changed-instance') switchInstance = true
+    if (mode === 'legacy-done' || mode === 'reused') {
+      f.agent.state = 'done'
+      f.agent.stateStartedAt = ++time
+      if (mode === 'legacy-done') {
+        engine.stop()
+        await worker.deactivate()
+        const stored = JSON.parse(JSON.stringify(f.host.data().storage['guard.state.v1']))
+        delete stored.chains[id].recovery
+        Object.assign(stored.sessions[pause.key], { lastState: 'done', stateStartedAt: time, outcomeHint: 'success' })
+        const before = JSON.stringify(stored.chains)
+        f.host.respond('storage.get', ({ key }: { key: string }) => ({ value: key === 'guard.state.v1' ? stored : null }))
+        worker = await mount()
+        await engine.refresh()
+        assert.equal(JSON.stringify(stored.chains), before)
+      } else await engine.refresh()
+      f.agent.state = 'working'
+      f.agent.stateStartedAt = ++time
+      const reused = (await engine.refresh()).active[0]
+      assert.ok(!reused.canReviewLock && !reused.directTicket && !reused.canAuthorize)
+      assert.ok(await rejected(engine.reviewLock(windowRef(reused), id)))
+      assert.equal(savedChain(f.host).recovery, 'blocked')
+    }
+    if (mode === 'expired') time += 120000
+    if (mode === 'done') f.agent.state = 'done'
+    if (mode === 'closed') appendFileSync(file, logEvent('task_complete', ++time, { turn_id: '1' }))
+    if (mode === 'plan-marker') appendFileSync(file, inputEvent(sent[0], ++time))
+    if (mode === 'compact') appendFileSync(file, JSON.stringify({ type: 'context_compacted' }) + '\n')
+    if (mode === 'aborted') appendFileSync(file, logEvent('turn_aborted', ++time))
+    if (mode === 'bad-line') appendFileSync(file, '{broken}\n')
+    if (mode === 'rounds') for (let i = 19; i <= 52; i++) appendFileSync(file, usageEvent(++time, i))
+    if (mode === 'disabled') await engine.setSetting('autoRelay', false)
+    if (mode === 'threshold') await engine.setSetting('warningRounds', 22)
+    if (mode === 'manual-click') await engine.manualBrake(pause.key)
+    if (mode === 'restart') {
+      engine.stop()
+      await worker.deactivate()
+      worker = await mount()
+      await engine.refresh()
+    }
+    const allowed = ['direct','stages','stages-to-direct','direct-to-stages','terminal','waiting','replay',
+      'concurrent','expired-grant','stale-grant'].includes(mode) || mode.startsWith('late-')
+    if (!allowed) {
+      assert.ok(await rejected(unlock()), mode)
+      assert.equal(savedChain(f.host).phase, 'paused')
+      assert.equal(sent.length, Number(stages))
+      await worker.deactivate()
+      return
+    }
+    // Either request can finish its asynchronous identity check first.
+    const attempts = await Promise.allSettled(mode === 'concurrent' ? [unlock(), unlock()] : [unlock()])
+    const opened = attempts.filter(result => result.status === 'fulfilled')
+    assert.equal(opened.length, 1)
+    const fresh = opened[0].value.active[0]
+    assert.ok(fresh.reauthorization && !fresh.chain && fresh.directTicket && (cli || fresh.canAuthorize))
+    assert.ok(await rejected(unlock()))
+    assert.equal(sent.length, Number(stages))
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(savedChain(f.host).phase, 'paused')
+    assert.ok(await rejected(engine.authorizeDirect(windowRef(start), start.directTicket!, 'old scope', 'old check')))
+    if (mode === 'expired-grant') time += 600000
+    if (mode === 'stale-grant') assert.ok(await rejected(engine.authorize(ref, 'old plan')))
+    if (mode.startsWith('late-')) mutate(mode.slice(5))
+    if (mode.startsWith('late-save-')) f.host.respond('storage.set', () => { throw Error('synthetic failure') })
+    if (mode.startsWith('late-expiry-')) expireDuringGrant = true
+    const plan = mode === 'stages' || mode === 'direct-to-stages' || mode.endsWith('-plan')
+    const grant = () => plan ? engine.authorize(windowRef(fresh), 'Build updated scope') :
+      engine.authorizeDirect(windowRef(fresh), fresh.directTicket!, 'Updated scope', 'Check changes')
+    if (mode === 'late-duplicate') {
+      const results = await Promise.allSettled([grant(), grant()])
+      assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+    } else if (mode.startsWith('late-') || mode === 'expired-grant') {
+      assert.ok(await rejected(grant()), 'stale reauthorization')
+      assert.equal(savedChain(f.host).phase, 'paused')
+      assert.equal(sent.length, Number(stages))
+      await worker.deactivate()
+      return
+    } else await grant()
+    if (plan) appendFileSync(file, testEvidence(++time) + inputEvent(sent.at(-1)!, ++time))
+    const live = (await engine.refresh()).active[0]
+    assert.ok(live.chain && live.chain.id !== id && !live.chain.issue, live.chain?.issue)
+    assert.equal(live.relayOrigin, 'verified')
+    assert.equal(savedChain(f.host).phase, 'paused')
+    assert.equal(sent.length, Number(stages) + Number(plan))
+    assert.ok(!JSON.stringify(live).includes('Original scope'))
     await worker.deactivate()
   })
 }
@@ -2571,7 +2977,9 @@ async function launchFixture(options: import('./launch').TaskOptions = {}) {
         worktreePath: f.path, agentIdentity: 'codex' } }
     }
     assert.equal(args[1], 'launch')
+    const successor = !!prompt
     prompt = args.at(-1)!
+    if (successor && !options.continuous) return chatReceipt()
     return { outcome: { kind: 'terminal', handle: cliTerminal }, prompt: { outcome: 'handed-to-terminal' } }
   }
   const mount = () => mountWorker({
@@ -2590,8 +2998,60 @@ async function launchFixture(options: import('./launch').TaskOptions = {}) {
   const file = f.addLog(cliThread, 0)
   writeFileSync(file, body(cliThread, prompt))
   f.agents.push(f.agent)
-  return { ...f, at, mount, worker, file, prompt, body, changeAfter(n: number) { changedAt = probes + n } }
+  return { ...f, at, mount, worker, file, prompt, body, latestPrompt: () => prompt, changeAfter(n: number) { changedAt = probes + n } }
 }
+
+test('explicit plan review reaches the actual quick launch, and never authorizes stages', async () => {
+  const f = await launchFixture({ planFirst: true, preset: 'verify' })
+  assert.ok(f.prompt.includes('等待用户确认或修订') && f.prompt.includes('固定 xhigh'))
+  assert.equal(Object.keys((f.host.data().storage['guard.state.v1'] as { chains: object }).chains).length, 0)
+  await f.worker.deactivate()
+})
+
+test('a launched CLI keeps the original launch proof after an explicit replacement grant', async () => {
+  const f = await launchFixture({ continuous: true })
+  appendModel(f.file, 'gpt-6.3-astra', 'xhigh', f.at + 1)
+  const original = (await f.worker.request('guard.refresh')).active[0]
+  assert.equal(original.relayOrigin, 'verified')
+  appendFileSync(f.file, inputEvent('Revised acceptance check', f.at + 2))
+  const paused = (await f.worker.request('guard.refresh')).active[0]
+  assert.ok(paused.canReviewLock && paused.chain?.issue, paused.chain?.issue)
+  const review = { ref: windowRef(paused), id: paused.chain!.id }
+  const { ticket } = await f.worker.request('guard.reviewLock', review)
+  const opened = (await f.worker.request('guard.unlock', { ...review, ticket })).active[0]
+  assert.ok(opened.directTicket && !opened.canAuthorize)
+  const granted = await f.worker.request('guard.authorizeDirect', { ref: windowRef(opened),
+    ticket: opened.directTicket!, scope: 'Check sample', acceptance: 'Verify sample' })
+  assert.equal(granted.active[0].relayOrigin, 'verified')
+  assert.ok(granted.active[0].chain?.direct && granted.active[0].chain?.id !== review.id)
+  assert.equal(savedChain(f.host).phase, 'paused')
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  assert.ok((await f.worker.request('guard.brake', { key: opened.key })).ok)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+  await f.worker.deactivate()
+})
+
+test('a legacy paused chain folds without changing authority, history or the original pane', async () => {
+  const f = await launchFixture({ continuous: true })
+  await f.worker.request('guard.refresh')
+  await f.worker.request('guard.stopChain', { id: savedChain(f.host).id })
+  f.agent.state = 'done'
+  f.agent.stateStartedAt = Date.now() - 7_200_000
+  await f.worker.deactivate()
+  const w = await f.mount()
+  const snap = await w.request('guard.snapshot')
+  const review = snap.reviews![0]
+  assert.ok(review && review.reason.includes('用户已停止本链'))
+  const before = JSON.stringify(savedChain(f.host))
+  const ack = await w.request('guard.acknowledgeReview', { id: review.id })
+  assert.deepEqual(ack.recent, snap.recent)
+  assert.ok(ack.recent.length)
+  assert.equal((await w.request('guard.refresh')).reviews!.length, 0)
+  assert.equal(JSON.stringify(savedChain(f.host)), before)
+  assert.equal(savedChain(f.host).phase, 'paused')
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  await w.deactivate()
+})
 
 for (const mode of ['confirmed', 'queued', 'stale']) {
   test('settled Chat uses a fresh personal turn receipt and rechecks the linked turn before sending: ' + mode, async () => {
@@ -2717,6 +3177,44 @@ test('continuous CLI requires the launch proof, locks a general effort and consu
   assert.equal(f.host.callsOf('terminal.sendText').length, 0)
   await again.deactivate()
 })
+
+for (const policy of ['direct', 'plan', 'different-input', 'insufficient-evidence']) {
+  test('regular strict relay carries direct execution only for the same verified launch · ' + policy, async () => {
+    const f = await launchFixture({ planFirst: policy === 'plan' })
+    const at = f.at
+    if (policy !== 'insufficient-evidence') {
+      const header = inputEvent('# AGENTS.md instructions\n<INSTRUCTIONS>Workspace rules</INSTRUCTIONS>', at)
+      writeFileSync(f.file, f.body(cliThread, f.prompt).replace(inputEvent(f.prompt, at), header + inputEvent(f.prompt, at)))
+    }
+    appendModel(f.file, 'gpt-6.3-astra', 'xhigh', at)
+    if (policy === 'different-input') appendFileSync(f.file, inputEvent('User revised the task', at + 1))
+    appendFileSync(f.file, testEvidence(at) +
+      Array.from({ length: 19 }, (_, i) => usageEvent(at + i + 2, i + 2, i === 18 ? 155000 : 12000)).join(''))
+    const card = (await f.worker.request('guard.refresh')).active[0]
+    assert.equal(card.binding, 'launch')
+    assert.ok(card.warned)
+    const stop = (f.host.callsOf('terminal.sendText') as { text: string }[])[0].text
+    appendFileSync(f.file, logEvent('task_started', at + 21, { turn_id: 'b' }) + inputEvent(stop, at + 22))
+    appendModel(f.file, 'gpt-6.3-astra', 'xhigh', at + 23)
+    appendFileSync(f.file, logEvent('task_complete', at + 24, { turn_id: 'b' }))
+    f.writeDoc(continueDoc(f.host, 'demo', cliTerminal))
+    f.agent.state = 'done'
+    f.agent.stateStartedAt = at + 24
+    const result = await f.worker.request('guard.refresh')
+    if (policy === 'insufficient-evidence') {
+      assert.equal(result.recent[0]?.outcome, 'manual_stop')
+      assert.equal(f.latestPrompt(), f.prompt)
+      await f.worker.deactivate()
+      return
+    }
+    assert.equal(result.recent[0]?.outcome, 'relayed', result.logs[0]?.message)
+    const prompt = f.latestPrompt()
+    assert.ok(prompt.includes('自动接力窗口') && prompt.includes('固定 xhigh') && prompt.includes('刹车优先'))
+    assert.equal(prompt.includes('等待用户确认或修订'), policy !== 'direct')
+    assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+    await f.worker.deactivate()
+  })
+}
 
 test('proved CLI survives done, delayed append, unchanged mtime, restarts and a second task', async () => {
   const f = await launchFixture()
@@ -3727,7 +4225,7 @@ test('new Chat uses the strict alias from the request, without changing defaults
   assert.equal(res.snapshot.settings.defaultModel, 'gpt-6.3-astra')
   const args = f.calls.find(c => c[1] === 'launch')!
   assert.equal(args[args.indexOf('--effort') + 1], 'xhigh')
-  assert.ok(args.at(-1)?.includes('等待用户确认或修订'))
+  assert.ok(args.at(-1)?.includes('可直接推进') && !args.at(-1)?.includes('等待用户确认或修订'))
   f.addChild()
   const child = (await w.request('guard.refresh')).active.find(c => c.sessionId === successorThread)!
   assert.equal(child.runtime?.expectedModel, 'lab/LOCKED')
@@ -3743,7 +4241,8 @@ test('invalid task overrides fail before launch and a lost general receipt canno
   await w.request('guard.snapshot')
   const request = { workspaceId: 'fixture', taskPrompt: 'synthetic goal' }
   for (const bad of [{ model: '../../bad' }, { model: 'a'.repeat(65) }, { model: '--prompt' },
-    { model: '' }, { effort: 'invalid' }, { preset: 'unsupported' }]) {
+    { model: '' }, { effort: 'invalid' }, { preset: 'unsupported' }, { planFirst: 'false' },
+    { planFirst: true, continuous: true }]) {
     let rejected = false
     try { await w.request('guard.launchTask', { ...request, ...bad } as typeof request) } catch { rejected = true }
     assert.ok(rejected)
@@ -3792,7 +4291,9 @@ test('general quick launch omits effort and never treats a requested model as ob
 test('a read-only audit never waits for a file or relays even on a fresh HANDOFF after a restart', async () => {
   const f = await launchFixture({ preset: 'audit' })
   assert.ok(f.prompt.includes('只读审计') && f.prompt.includes('禁止写入'))
-  await f.worker.request('guard.refresh')
+  appendModel(f.file, 'gpt-6.3-astra', 'xhigh', f.at + 1)
+  const card = (await f.worker.request('guard.refresh')).active[0]
+  assert.ok(!card.directTicket && !card.canAuthorize && !card.canReviewLock)
   await f.worker.deactivate()
   const worker = await f.mount()
   await worker.request('guard.snapshot')
@@ -4286,6 +4787,167 @@ test('clearing a shortfall is durable, stale-safe and does not ignore the next t
   f.agent.state = 'working'
   assert.equal((await again.request('guard.refresh')).active[0].ignored, false)
   await again.deactivate()
+})
+
+// Exercise the production matching, scanner, native Chat resolver, CLI argument
+// builder and receipt parser. Only the host, local index and subprocess are fakes.
+async function dispatchFixture(mode = 'ok') {
+  const f = makeFixture({ fresh: true, rounds: 6, tokens: mode === 'high' ? 125_000 : 12_000 })
+  f.agent.terminalId = mode === 'terminal' ? 'fixture-t1' : null
+  f.agent.state = mode === 'busy' ? 'working' : mode === 'waiting' ? 'waiting' : 'done'
+  const at = f.agent.stateStartedAt
+  const file = f.addLog(cliThread, 6)
+  appendModel(file, 'gpt-6.3-astra', 'xhigh', at)
+  if (mode !== 'unfinished') appendFileSync(file, logEvent('task_complete', at, { turn_id: '1' }))
+  const otherPath = makeTempDir('crg-other-')
+  const spaces = [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+    path: f.path, branch: 'main', hostId: 'local' },
+    { id: 'other', kind: 'worktree', project: 'sample-web', name: 'sample-web',
+      path: otherPath, branch: 'main', hostId: 'local' }]
+  f.host.respond('workspace.list', () => ({ workspaces: spaces, truncated: false }))
+  f.host.respond('agents.list', ({ workspaceId }: { workspaceId: string }) => ({ agents: workspaceId === 'fixture' ? f.agents : [] }))
+  f.host.respond('terminal.list', () => {
+    if (mode === 'late-change') spaces[0].branch = 'different'
+    return { terminals: [], truncated: false }
+  })
+  const place = { kind: 'chat', agent: 'codex', state: 'done', hostId: 'local', paneKey: 'one',
+    worktreeId: 'fixture', orcaSessionId: successorChat }
+  const calls: string[][] = []
+  let reads = 0
+  const run: CliRunner = async args => {
+    if (args[1] === 'list') return { agents: [place], truncated: false }
+    if (args[1] === 'show') {
+      if (mode === 'resumed') f.agent.state = 'working'
+      if (mode === 'new-log') appendFileSync(file, logEvent('task_started', at + 1, { turn_id: 'next' }))
+      return { kind: 'chat', orcaSessionId: successorChat, places: [place] }
+    }
+    calls.push(args)
+    if (mode === 'lost') throw Error('synthetic prompt must stay private')
+    if (args[1] === 'launch') return chatReceipt()
+    return { status: 'accepted', receipt: { requestId: cliInstance,
+      orcaSessionId: successorChat, delivery: mode === 'queue' ? 'admitted_queued' : 'admitted_submitted' } }
+  }
+  const mount = () => mountWorker({ default: orca => startWorker(orca, desktopActions(orca, run, (_, done) =>
+    done ? [{ chatId: successorChat, threadId: cliThread, worktreeId: 'fixture', fence: 1,
+      turnState: mode === 'open' ? 'open' : 'settled', turnAt: mode === 'moved' && ++reads > 1 ? at + 1 : at }] : [])), deactivate }, { host: f.host })
+  const worker = await mount()
+  const snap = await worker.request('guard.snapshot')
+  const request = { prompt: 'demo · synthetic prompt must stay private', manual: false, workspaceId: 'fixture',
+    stamp: snap.workspaces[0].dispatchStamp!, route: snap.finished[0]?.dispatchTicket ?? 'new' }
+  return { ...f, worker, snap, request, calls, spaces, mount, file }
+}
+
+for (const planFirst of [false, true]) test('dispatch new session honors only the selected startup policy · ' + planFirst, async () => {
+  const f = await dispatchFixture()
+  const prompt = planFirst ? 'demo 先做方案' : 'demo 无需停下请求二次确认，请直接实施、验证并交付'
+  const newRequest = { ...f.request, prompt, route: 'new', ...(planFirst ? { planFirst } : {}) }
+  assert.equal((await f.worker.request('guard.dispatch', { ...f.request, planFirst: true })).status, 'blocked')
+  assert.equal((await f.worker.request('guard.dispatch', newRequest)).status, 'sent')
+  assert.equal(f.calls.length, 1)
+  const launch = f.calls[0].at(-1)!
+  assert.ok(launch.includes(prompt) && launch.includes('固定 xhigh') && launch.includes('刹车优先'))
+  assert.equal(launch.includes('等待用户确认或修订'), planFirst)
+  assert.equal(launch.includes('确认前不改文件'), planFirst)
+  assert.equal(launch.includes('可直接推进'), !planFirst)
+  assert.ok(!JSON.stringify(f.host.data().storage).includes(prompt))
+  await f.worker.deactivate()
+})
+
+for (const mode of ['ok', 'lost', 'queue']) test('dispatch follows a verified short Chat exactly once · ' + mode, async () => {
+  const f = await dispatchFixture(mode)
+  assert.equal(f.snap.settings.enabled, false)
+  assert.equal(f.snap.settings.autoRelay, false)
+  assert.ok(f.snap.finished[0]?.dispatchTicket)
+  assert.equal(f.calls.length, 0)
+  const answer = await f.worker.request('guard.dispatch', f.request)
+  assert.equal(answer.status, mode === 'ok' ? 'sent' : 'unknown')
+  assert.deepEqual(f.calls, [['agent', 'send', 'orca_session_id:' + successorChat, f.request.prompt]])
+  assert.equal(JSON.stringify([answer, f.host.data().storage]).includes('synthetic prompt must stay private'), false)
+  assert.equal((await f.worker.request('guard.dispatch', f.request)).status, 'blocked')
+  await f.worker.deactivate()
+  const next = await f.mount()
+  const after = await next.request('guard.snapshot')
+  assert.ok(!after.finished[0]?.dispatchTicket)
+  assert.equal((await next.request('guard.dispatch', { ...f.request, stamp: after.workspaces[0].dispatchStamp! })).status, 'blocked')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  await next.deactivate()
+})
+
+for (const mode of ['high', 'busy', 'waiting', 'terminal', 'unfinished']) {
+  test('unsafe original is never sent to, explicit new task launches once · ' + mode, async () => {
+    const f = await dispatchFixture(mode)
+    assert.equal(f.request.route, 'new')
+    assert.equal((await f.worker.request('guard.dispatch', { ...f.request, route: 'bogus' })).status, 'blocked')
+    const results = await Promise.all([1, 2].map(() => f.worker.request('guard.dispatch', f.request)))
+    assert.equal(results.filter(r => r.status === 'sent').length, 1)
+    assert.equal(f.calls.length, 1)
+    assert.deepEqual(f.calls[0].slice(0, 6), ['agent', 'launch', '--agent', 'codex', '--worktree', 'path:' + f.path])
+    assert.ok(f.calls[0].at(-1)?.includes(f.request.prompt))
+    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+    await f.worker.deactivate()
+  })
+}
+
+for (const mode of ['resumed', 'new-log', 'moved', 'open', 'late-change', 'branch', 'restart', 'foreign', 'duplicate']) {
+  test('stale dispatch is never redirected or retried · ' + mode, async () => {
+    const f = await dispatchFixture(mode)
+    let w = f.worker
+    if (mode === 'restart') { await w.deactivate(); w = await f.mount() }
+    if (mode === 'foreign') f.agent.agent = 'other'
+    if (mode === 'duplicate') f.spaces[1].path = f.path
+    if (mode === 'branch') f.spaces[0].branch = 'another'
+    if (mode === 'late-change') f.request.route = 'new'
+    assert.equal((await w.request('guard.dispatch', f.request)).status, 'blocked')
+    assert.deepEqual(f.calls, [])
+    await w.deactivate()
+  })
+}
+
+test('worker rejects implicit zero, multiple, wrong and oversized matches, then accepts manual choice', async () => {
+  const f = await dispatchFixture()
+  for (const prompt of ['no project', 'demo and sample-web', 'sample-web', 'demo ' + 'x'.repeat(2000)])
+    assert.equal((await f.worker.request('guard.dispatch', { ...f.request, prompt })).status, 'blocked')
+  assert.equal(f.calls.length, 0)
+  assert.equal((await f.worker.request('guard.dispatch', { ...f.request, prompt: 'sample-web', manual: true })).status, 'blocked')
+  assert.equal((await f.worker.request('guard.dispatch', { ...f.request, prompt: 'demo and sample-web', manual: true })).status, 'sent')
+  assert.equal(f.calls.length, 1)
+  await f.worker.deactivate()
+})
+
+test('explicit new route honors the selected workspace and consumes a lost launch once', async () => {
+  const f = await dispatchFixture('lost')
+  const request = { ...f.request, manual: true, prompt: 'add tests', workspaceId: 'other',
+    route: 'new', stamp: f.snap.workspaces[1].dispatchStamp! }
+  const first = await f.worker.request('guard.dispatch', request)
+  assert.equal(first.status, 'unknown')
+  assert.equal((await f.worker.request('guard.dispatch', request)).status, 'blocked')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0][5], 'path:' + f.spaces[1].path)
+  assert.ok(!JSON.stringify([first, f.host.data().storage]).includes('synthetic prompt must stay private'))
+  await f.worker.deactivate()
+})
+
+test('a raw follow-up cannot turn a pasted flag into a CLI option', async () => {
+  const f = await dispatchFixture()
+  const result = await f.worker.request('guard.dispatch', { ...f.request, manual: true, prompt: '--now' })
+  assert.equal(result.status, 'sent')
+  assert.deepEqual(f.calls[0].slice(3), ['\n--now'])
+  await f.worker.deactivate()
+})
+
+test('dispatch rejects an external relay and a truncated inventory even with a previous valid review', async () => {
+  const f = await dispatchFixture()
+  const relay = join(f.path, '.codex-relay')
+  mkdirSync(relay)
+  writeFileSync(join(relay, 'running'), '')
+  assert.equal((await f.worker.request('guard.dispatch', f.request)).status, 'blocked')
+  assert.equal((await f.worker.request('guard.dispatch', { ...f.request, route: 'new' })).status, 'blocked')
+  writeFileSync(join(relay, 'state.json'), '{"status":"complete"}')
+  f.host.respond('workspace.list', { workspaces: f.spaces, truncated: true })
+  assert.equal((await f.worker.request('guard.dispatch', f.request)).status, 'blocked')
+  assert.deepEqual(f.calls, [])
+  await f.worker.deactivate()
 })
 
 test('locating a bound active CLI refuses a reused terminal instance', async () => {

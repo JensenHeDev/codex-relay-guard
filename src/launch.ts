@@ -44,6 +44,7 @@ export interface TaskOptions {
   effort?: EffortChoice
   preset?: TaskPreset
   continuous?: boolean
+  planFirst?: boolean
 }
 
 export interface LaunchTarget {
@@ -60,6 +61,8 @@ export function taskTarget(settings: GuardSettings, options: TaskOptions = {}): 
   if (!model) throw new Error('请输入有效的模型 ID')
   if (options.preset !== undefined && !TASK_PRESETS.some(p => p.value === options.preset))
     throw new Error('任务预设无效')
+  if (options.planFirst !== undefined && (typeof options.planFirst !== 'boolean' || (options.planFirst && options.continuous)))
+    throw new Error('启动方式无效')
   const choice = options.effort === undefined
     ? model === settings.defaultModel ? settings.defaultEffort : 'auto'
     : options.effort

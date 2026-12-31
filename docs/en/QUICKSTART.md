@@ -18,20 +18,24 @@ Codex Relay Guard monitors local Codex Chat and CLI sessions in Orca on Windows.
 
 ## Choose a relay mode
 
-**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
 [Choose a relay mode](RELAY.md) · [Stage verification](CHECKS.md)
 
 **Regular automatic relay** does not pre-approve a stage list. After the current window receives a stop request, Guard opens one successor only when it can verify the handoff, completion state, tool receipts, workspace and delivery evidence. `DONE`, `BLOCKED` or incomplete evidence leaves the task for your review.
 
-**Authorize stages here** is for a sequence with an agreed scope and acceptance checks. On the native Chat card, authorize one stage per line and include its check. Guard binds the plan to the current workspace, branch, Chat, model and effort, then advances only that list. Each stage can use up to five windows, the plan lasts up to 12 hours and the default relay limit is 24, configurable from 1 to 48.
+**Stage plan · Start here** is for a sequence with an agreed scope and acceptance checks. On the native Chat card, authorize one stage per line and include its check. Guard binds the plan to the current workspace, branch, Chat, model and effort, then advances only that list. Each stage can use up to five windows, the plan lasts up to 12 hours and the default relay limit is 24, configurable from 1 to 48.
 
 The best time to authorize is after discussing the plan and acceptance checks in the original Chat. Confirm both switches are on, the card's workspace, branch, session identifier, model and effort are correct, no tool call or stop warning is pending, and the window is below the continuous-task limits of **65 responses and 150K context tokens**. Do not click while approval or scope is unclear, extra input has changed the task, work is failed or blocked, the card is a read-only audit, Chat identity is ambiguous, another plan or delivery is active, or a delivery is unconfirmed. A missing action means Guard could not verify the conditions safely. Check the original window and relay history instead of copying a marker to restart.
+
+If you see “1 submitted” and two user records, check for a project instruction. Submissions exclude Guard stops. Meeting the local minimum cannot guarantee platform acceptance.
+
+If **Review lock** appears after a pause, check the task and any new input in the original window. Select **Confirm unlock** within two minutes. You then have ten minutes to choose a fresh grant. Unlocking sends nothing and opens no window. The previous plan stays paused. See [unlock conditions](RELAY.md).
 
 ## Start and finish a task
 
 - **Regular work.** Use your existing window or choose **New relay task**. With Auto guard on, the default stop request comes at **75 assistant responses or 150K context tokens**, whichever comes first. Wait for tools to return, the agent to write `HANDOFF.md` at the project root and the turn to finish. Check **Show all** in recent relays. Read-only audits report in chat.
-- **Approved stages.** Once the scope and acceptance criteria are clear, turn on both switches. On an eligible native Chat card, select **Authorize stages here**. Write one stage and its check per line, such as “Fix exported filenames and run the export tests.” Review before confirming. Stop requests come at **65 responses or 150K tokens**, or earlier if you set lower thresholds.
+- **Approved stages.** Once the scope and acceptance criteria are clear, turn on both switches. On an eligible native Chat card, select **Stage plan · Start here**. Write one stage and its check per line, such as “Fix exported filenames and run the export tests.” Review before confirming. Stop requests come at **65 responses or 150K tokens**, or earlier if you set lower thresholds.
 - **Guardrails after authorization.** Successor windows stay in the same workspace and must not switch models, compact the conversation, open their own windows, grant approval or expand the scope. Guard checks paired coding-tool activity, a successful check after the last edit, a marked four-section `HANDOFF.md` and matching identity, task, branch, file version and receipt. Two windows without verifiable progress, five windows on one stage, the 12-hour lifetime or the relay limit pause the plan.
 - **End a plan.** Choose **Stop chain** to prevent future launches. Let in-flight tools finish. Selecting **Ignore** for that window or turning off **Auto guard** or **Automatic relay** also ends its authorization. Turning the switches back on does not resume the plan. Check the original window and handoff before continuing manually.
 

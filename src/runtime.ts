@@ -8,6 +8,8 @@ export type RuntimeEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xh
 // Captured from the successful launch, then pinned once the independent
 // Chat/CLI binding is verified. A marker in prompt text alone grants nothing.
 export interface LaunchExpectation {
+  // Prompt preference only, never delivery authority.
+  directStart?: true
   model: string
   effort?: RuntimeEffort
   thread?: string

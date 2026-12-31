@@ -1,4 +1,5 @@
 import { fixedMessage, translator } from './messages'
+import { dispatchOpen, dispatchPanel, dispatchPending, startupMode } from './dispatch-panel'
 import { historyProgress, relayProgress, type RelayProgress } from './relay-progress'
 // Native Orca components sidebar panel for Codex Relay Guard.
 // Strictly uses Orca's native component catalog, theme-adaptive tones, and atom state.
@@ -41,7 +42,7 @@ import {
   PIRTEN_LIMITS, roleEvidence, brakeCaution, windowLimits,
   FINAL_LIMITS,
   windowReview,
-  windowRef,
+  windowRef, retireCard, type WindowRef, type EndedReview,
   compareWindows,
   windowCounts,
   windowPriority,
@@ -75,7 +76,7 @@ const busyKeyAtom = atom<string | null>(null)
 const bindingAtom = atom<{ identity: string; ticket: string; thread: string } | null>(null)
 
 const showNewTaskAtom = atom('showNewTask', false, { persist: 'plugin' })
-const selectedWorkspaceAtom = atom<string | null>('launchWorkspace', null)
+const selectedWorkspaceAtom = atom('')
 // Keep drafts in memory only. Switching presets or receiving a new snapshot
 // should never destroy edits or change the destination of an open form.
 const presetAtom = atom<TaskPreset>('feature')
@@ -85,9 +86,31 @@ const taskEffortAtom = atom<EffortChoice | null>(null)
 const launchingAtom = atom<boolean>(false)
 
 const approvedPlan = atom(false)
+const planFirst = atom(false)
 type DirectForm = { identity: string; ticket: string; scope: string; acceptance: string }
 const directForm = atom<DirectForm | null>(null)
 const grantForm = atom<{ identity: string; plan: string } | null>(null)
+
+const lockForm = atom<{ identity: string; id: string; ticket: string } | null>(null)
+
+async function reviewLock(item: MonitoredSession, ticket?: string) {
+  if (!item.chain || !item.canReviewLock || read(busyKeyAtom)) return
+  const { id } = item.chain
+  const ref = windowRef(item)
+  set(busyKeyAtom, item.key)
+  set(actionErrorAtom, null)
+  set(actionNoticeAtom, null)
+  set(lockForm, null)
+  try {
+    if (ticket) applySnapshot(await plugin.request('guard.unlock', { ref, id, ticket }))
+    else {
+      const result = await plugin.request('guard.reviewLock', { ref, id })
+      set(lockForm, { identity: windowIdentity(item), id, ticket: result.ticket })
+    }
+  } catch (err) {
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
+  } finally { set(busyKeyAtom, null) }
+}
 
 async function chainAction(item: MonitoredSession, plan?: string, direct?: DirectForm) {
   if (read(busyKeyAtom)) return
@@ -119,6 +142,7 @@ function progressText(p: RelayProgress) {
 function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = false) {
   const c = item.chain
   const disabled = !!read(busyKeyAtom)
+  const lock = read(lockForm)
   const p = relayProgress(item, cfg)
   if (c && p) return <Stack gap={compact ? 'none' : 'xs'}>
     <Row gap="xs" align="center" wrap>
@@ -130,6 +154,17 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
         <Text size="xs" muted>{t('授权至 {0}', compact ? localTime(c.until).slice(-5) : localTime(c.until))}</Text>
         <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button>
       </Row>}
+    {item.lockNearLimit ? <Text size="xs" tone="warning">{t('接近警戒线，无法解锁。请收尾后新开会话。')}</Text> : null}
+    {c.issue && item.canReviewLock && !item.detached && item.agentState === 'working' ?
+      lock && lock.id === c.id && lock.identity === windowIdentity(item) ? <Stack gap="xs">
+        <Text size="xs">{t('已核对原窗和补充指令，确认任务范围安全？解锁只允许重新授权，不恢复旧计划，也不发送指令。')}</Text>
+        <Row gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={disabled} onPress={() => set(lockForm, null)}>{t('取消')}</Button>
+          <Button size="xs" variant="outline" disabled={disabled} onPress={() => reviewLock(item, lock.ticket)}>{t('确认解锁')}</Button>
+        </Row>
+      </Stack> :
+      <Button size="xs" variant="outline" disabled={disabled} onPress={() => reviewLock(item)}>{t('核对并解锁')}</Button>
+      : null}
   </Stack>
   if (item.detached || (!item.canAuthorize && !item.directTicket)) return null
   const identity = windowIdentity(item)
@@ -138,6 +173,7 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
   if (ticket && direct?.identity === identity && direct.ticket === ticket) {
     const valid = [direct.scope, direct.acceptance].every(s => s.trim() && !/[\r\n]/.test(s))
     return <Stack gap="xs">
+      <Text size="xs" weight="medium">{t('仅在刹车后续窗，不打断本窗。')}</Text>
       <Textarea label={t('任务范围')} rows={2} maxLength={900} disabled={disabled} value={direct.scope}
         onChange={scope => set(directForm, { ...direct, scope })} />
       <Textarea label={t('验收要求')} rows={2} maxLength={900} disabled={disabled} value={direct.acceptance}
@@ -152,14 +188,18 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
     </Stack>
   }
   const form = read(grantForm)
-  if (form?.identity !== identity) return <Row gap="xs" wrap>
-    {ticket ? <Button size="xs" variant="ghost" disabled={disabled}
-      onPress={() => { set(grantForm, null); set(directForm, { identity, ticket, scope: '', acceptance: '' }) }}>{t('授权后继直接执行')}</Button> : null}
-    {item.canAuthorize ? <Button size="xs" variant="ghost" disabled={disabled}
-      onPress={() => { set(directForm, null); set(grantForm, { identity, plan: '' }) }}>{t('授权本窗连续接力')}</Button> : null}
-  </Row>
+  if (form?.identity !== identity) return <Stack gap="xs">
+    {item.reauthorization ? <Text size="xs" tone="accent">{t('已解锁 · 请在 10 分钟内重新授权')}</Text> : null}
+    <Row gap="xs" wrap>
+      {ticket ? <Button size="xs" variant="ghost" disabled={disabled}
+        onPress={() => { set(grantForm, null); set(directForm, { identity, ticket, scope: '', acceptance: '' }) }}>{t('单任务 · 到限续窗')}</Button> : null}
+      {item.canAuthorize ? <Button size="xs" variant="ghost" disabled={disabled}
+        onPress={() => { set(directForm, null); set(grantForm, { identity, plan: '' }) }}>{t('多阶段 · 本窗开始')}</Button> : null}
+    </Row>
+  </Stack>
   const hint = fixedMessage(cfg.language, planHint(form.plan, cfg.maxRelaysPerChain))
   return <Stack gap="xs">
+    <Text size="xs" weight="medium">{t('立即把计划发到原 Chat，每行一个阶段。')}</Text>
     <Textarea label={t('已确认的阶段清单')} rows={3} maxLength={2000} disabled={disabled} value={form.plan}
       placeholder={t('每行一个开发阶段，包含验收要求')} onChange={plan => set(grantForm, { identity, plan })} />
     <Text size="xs" muted>{hint || t('发送到原 Chat，沿用当前模型。最多接力 {0} 次或 12 小时。计划临时存于本机，请勿填入敏感信息。', cfg.maxRelaysPerChain)}</Text>
@@ -208,9 +248,30 @@ function resetFilters() {
   set(windowPage, 0)
 }
 
-function windowIdentity(s: MonitoredSession) {
-  return JSON.stringify([s.workspaceId, s.key, s.stateStartedAt, s.terminalId, s.sessionId, s.rolloutId])
+function windowIdentity(s: MonitoredSession | WindowRef) {
+  return JSON.stringify([s.workspaceId, s.key, s.stateStartedAt, s.terminalId, s.sessionId, s.rolloutId, s.reauthorization])
 }
+const reviewsOpen = atom(false)
+const followUpsOpen = atom(false)
+const grantsOpen = atom(false)
+
+function panelWindows(snap: GuardSnapshot | null) {
+  const retired: MonitoredSession[] = []
+  const visible = (s: MonitoredSession) => {
+    if (!snap || snap.lastError || !retireCard(s, snap.updatedAt)) return true
+    retired.push(s)
+    return false
+  }
+  const active = snap?.active.filter(visible) ?? []
+  const finished = snap?.finished.filter(visible) ?? []
+  const windows = [...active, ...finished]
+  const shown = new Set(windows.map(s => s.reviewId))
+  const reviews = snap?.reviews?.filter(r => !shown.has(r.id)) ?? []
+  const followUps = retired.filter(needsFollowUp)
+  const grants = retired.filter(s => s.canAuthorize && !s.detached && !needsFollowUp(s))
+  return { active, finished, windows, reviews, followUps, grants }
+}
+
 const recentOpenAtom = atom('recentOpen', false, { persist: 'plugin' })
 const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
@@ -219,16 +280,28 @@ function applySnapshot(snap: GuardSnapshot): void {
   const direct = read(directForm)
   if (direct && !snap.active.some(s => s.directTicket === direct.ticket && windowIdentity(s) === direct.identity))
     set(directForm, null)
+  const lock = read(lockForm)
+  if (lock && !snap.active.some(s => !s.detached && s.canReviewLock && s.chain?.id === lock.id &&
+      windowIdentity(s) === lock.identity)) set(lockForm, null)
   const grant = read(grantForm)
   if (grant && ![...snap.active, ...snap.finished].some(s => s.canAuthorize && windowIdentity(s) === grant.identity))
     set(grantForm, null)
   const form = read(bindingAtom)
   if (form && !snap.active.some(s => s.canBind && windowIdentity(s) === form.identity))
     set(bindingAtom, null)
+  const { windows, reviews, followUps, grants } = panelWindows(snap)
+  if (!reviews.length) set(reviewsOpen, false)
+  if (!followUps.length) set(followUpsOpen, false)
+  if (!grants.length) set(grantsOpen, false)
+  // Keep an in-progress authorization draft accessible across the deadline.
+  if (grant && panelWindows(read(snapshotAtom)).windows.some(s => windowIdentity(s) === grant.identity)) {
+    if (grants.some(s => windowIdentity(s) === grant.identity)) set(grantsOpen, true)
+    if (followUps.some(s => windowIdentity(s) === grant.identity)) set(followUpsOpen, true)
+  }
   const expanded = read(expandedWindow)
-  if (expanded && ![...snap.active, ...snap.finished].some(s => windowIdentity(s) === expanded))
+  if (expanded && ![...windows, ...followUps].some(s => windowIdentity(s) === expanded))
     set(expandedWindow, null)
-  if (snap.active.length + snap.finished.length < FILTER_AT) {
+  if (windows.length < FILTER_AT) {
     resetFilters()
     set(filterOpen, false)
   }
@@ -236,9 +309,7 @@ function applySnapshot(snap: GuardSnapshot): void {
   set(loadingAtom, false)
   if (!snap.settings.enabled || !snap.settings.autoRelay) set(approvedPlan, false)
   const currentWs = read(selectedWorkspaceAtom)
-  if (currentWs === null) {
-    if (snap.workspaces.length) set(selectedWorkspaceAtom, snap.workspaces[0].id)
-  } else if (currentWs && !snap.workspaces.some(w => w.id === currentWs)) {
+  if (currentWs && !snap.workspaces.some(w => w.id === currentWs)) {
     set(approvedPlan, false)
     set(selectedWorkspaceAtom, '')
   }
@@ -297,7 +368,7 @@ function clearLocation() {
   set(locationAtom, null)
 }
 
-async function locateWindow(item: MonitoredSession, tag: string, review = false) {
+async function locateWindow(item: MonitoredSession | WindowRef, tag: string, review = false) {
   if (read(busyKeyAtom)) return
   clearLocation()
   const epoch = locationEpoch
@@ -306,7 +377,7 @@ async function locateWindow(item: MonitoredSession, tag: string, review = false)
   const time = new Date().toTimeString().slice(0, 8)
   let result
   try {
-    result = await plugin.request('guard.locate', windowRef(item))
+    result = await plugin.request('guard.locate', 'project' in item ? windowRef(item) : item)
   } catch {
     result = { focused: false, message: t('定位结果未知，请核对会话后再粘贴。') }
   } finally { set(busyKeyAtom, null) }
@@ -317,7 +388,7 @@ async function locateWindow(item: MonitoredSession, tag: string, review = false)
   }, result.focused ? 5000 : 10000)
 }
 
-function locationResult(item: MonitoredSession, review = false) {
+function locationResult(item: MonitoredSession | (WindowRef & { project: string }), review = false) {
   const note = read(locationAtom)
   if (!note || note.review !== review || note.identity !== windowIdentity(item)) return null
   const action = item.terminalId ? t('定位终端') : t('定位 Chat')
@@ -383,7 +454,7 @@ async function dismissInterrupted(item: MonitoredSession): Promise<void> {
   set(actionErrorAtom, null)
   try {
     applySnapshot(await plugin.request('guard.dismissInterrupted', {
-      key: item.key, lastEventAt: item.lastEventAt
+      key: item.key, lastEventAt: item.lastEventAt, ...(item.reviewId ? { reviewId: item.reviewId } : {})
     }))
   } catch (err) {
     set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
@@ -439,7 +510,7 @@ async function submitQuickTask(): Promise<void> {
   try {
     const res = await plugin.request('guard.launchTask', {
       workspaceId, taskPrompt: taskPrompt.trim(), preset, model: model.trim(), effort,
-      ...(continuous ? { continuous: true } : {})
+      ...(continuous ? { continuous: true } : read(planFirst) ? { planFirst: true } : {})
     })
     applySnapshot(res.snapshot)
     if (res.promptDelivered) {
@@ -451,8 +522,10 @@ async function submitQuickTask(): Promise<void> {
       set(taskModelAtom, null)
       set(taskEffortAtom, null)
       set(presetAtom, 'feature')
+      set(planFirst, false)
     }
     set(showNewTaskAtom, false)
+    set(selectedWorkspaceAtom, '')
     set(actionNoticeAtom, { message: res.message, warning: !res.ok })
   } catch (err) {
     set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
@@ -536,10 +609,23 @@ function metricTone(pct: number): Tone {
   return 'neutral'
 }
 
+function userProgress(item: MonitoredSession) {
+  if (item.userRoles === undefined || item.runtime?.rule === 'general') return null
+  if (item.binding === 'previous' || item.incomplete || item.binding === 'unknown')
+    return <Text size="xs" muted>{t('本地用户记录待核对')}</Text>
+  const met = item.userRoles >= PIRTEN_LIMITS.minUsers
+  return <Row gap="xs" wrap>
+    <Text size="xs" tone={met ? 'neutral' : 'warning'}>{met
+      ? t('本地用户记录 {0} 条 · 已达标（≥2）', item.userRoles)
+      : t('本地用户记录 {0}/2 条 · 未达标', item.userRoles)}</Text>
+    {item.instructionRoles ? <Text size="xs" muted>{t('含项目指令 {0} 条', item.instructionRoles)}</Text> : null}
+  </Row>
+}
+
 function shortfall(item: MonitoredSession): string {
   const missing = []
-  if (roleEvidence(item) < 2) missing.push(t('用户角色证据不足'))
-  if (item.rounds < PIRTEN_LIMITS.minRounds) missing.push(t('助手 {0} 轮', PIRTEN_LIMITS.minRounds - item.rounds))
+  if (item.userRoles === undefined && roleEvidence(item) < 2) missing.push(t('用户角色证据不足'))
+  if (item.rounds < PIRTEN_LIMITS.minRounds) missing.push(t('助手差 {0} 轮', PIRTEN_LIMITS.minRounds - item.rounds))
   return missing.join(' · ')
 }
 
@@ -779,7 +865,7 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
             </Box>
             <Box shrink={false}><Text size="xs" muted>{tag}</Text></Box>
           </Row>
-          {item.chain ? chainControls(item, settings, true) : null}
+          {item.chain || item.reauthorization ? chainControls(item, settings, true) : null}
           {review.unknown || item.binding === 'unknown' ? <Text size="xs" muted>{t('进度待核对')}</Text> : (
             <Box columns={2} gap="sm" minWidth={0} width="100%">
               {meter(rounds, risk.rounds)}
@@ -798,12 +884,16 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
 }
 
 function compactWindows(items: MonitoredSession[], settings: GuardSettings, busyKey: string | null,
-  tags: Map<MonitoredSession, string>) {
+  tags: Map<MonitoredSession, string>, archived: MonitoredSession[]) {
   const filter = read(windowFilter)
   const query = read(windowQuery)
   const needle = query.trim().toLowerCase()
   const filtered = filter !== 'all' || !!needle
-  const rows = items.sort((a, b) => compareWindows(a, b, settings)).map(item => {
+  // An explicit follow-up search also includes archived rows. Keep the
+  // default list and its count independent of retained history.
+  const includeArchived = filter === 'follow' && items.length >= FILTER_AT
+  const candidates = includeArchived ? [...items, ...archived] : items
+  const rows = candidates.sort((a, b) => compareWindows(a, b, settings)).map(item => {
     const tag = tags.get(item)!
     const review = windowReview(item, settings.language)
     const priority = windowPriority(item, settings, review)
@@ -822,14 +912,14 @@ function compactWindows(items: MonitoredSession[], settings: GuardSettings, busy
   const page = Math.min(read(windowPage), pages - 1)
   const shown = matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
   const hidden = rows.filter(r => r.high).length - shown.filter(r => r.high).length
-  const follow = rows.filter(r => needsFollowUp(r.item)).length
+  const follow = items.filter(needsFollowUp).length + archived.length
   return (
     <Box gap="xs" minWidth={0}>
       {items.length >= FILTER_AT && read(filterOpen) ? (
         <Box direction="column" align="stretch" width="100%" minWidth={0} gap="xs">
           <Select label={t('窗口筛选')} labelHidden value={filter}
             options={[
-              { value: 'all', label: t('全部窗口 ({0})', rows.length) },
+              { value: 'all', label: t('全部窗口 ({0})', items.length) },
               { value: 'attention', label: t('待核对 ({0})', rows.filter(r => r.attention).length) },
               { value: 'active', label: t('未结束') }, { value: 'finished', label: t('已结束') },
               { value: 'follow', label: t('待跟进 ({0})', follow) },
@@ -1004,14 +1094,16 @@ function renderSessionCard(
         <Stack gap="xs">
           <Stack gap="none">
             <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs" weight="medium">{t('用户 {0} 轮', item.userTurns)}</Text>
+              <Text size="xs" weight="medium">{t('提交 {0} 次', Math.max(0, item.userTurns - (item.brakeTurns ?? 0)))}</Text>
               <Text size="xs" weight="semibold" tone={metricTone(roundsPct)}>
                 {t('助手 {0} 轮', item.rounds)}
               </Text>
-              <Text size="xs" muted>{t('工具 {0} 次', item.toolCalls)}</Text>
+              <Text size="xs" muted>{runtime?.rule !== 'general' && item.programTools !== undefined
+                ? t('工具 {0} 次 · 编程 {1}', item.toolCalls, item.programTools) : t('工具 {0} 次', item.toolCalls)}</Text>
             </Row>
             <Progress label={t('{0} 助手轮数相对 {1} 轮警戒线', item.project, warningRounds)} labelHidden value={roundsPct} />
           </Stack>
+          {userProgress(item)}
           <Stack gap="none">
             <Row justify="between" align="center" gap="xs" wrap>
               <Text size="xs" muted>{t('上下文')}</Text>
@@ -1036,13 +1128,11 @@ function renderSessionCard(
         </Box>
       ) : below && item.binding !== 'previous' && !item.incomplete ? (
         <Stack gap="none">
-          <Text size="xs" muted>{shortfall(item)}</Text>
+          {shortfall(item) ? <Text size="xs" muted>{shortfall(item)}</Text> : null}
           {done ? <Text size="xs" tone="warning">{t('请核对原会话，仅在有真实开发任务时继续。')}</Text> : null}
         </Stack>
       ) : null}
 
-      {known && item.userRoles !== undefined && runtime?.rule !== 'general' ?
-        <Text size="xs" muted>{t('提交 {0} · 用户角色 {1}（含指令 {2}） · 编程工具 {3}', Math.max(0,item.userTurns - (item.brakeTurns ?? 0)), item.userRoles, item.instructionRoles ?? 0, item.programTools ?? 0)}</Text> : null}
       {brakeCaution(item) ? <Text size="xs" tone="warning">{t('用户记录含 {0} 次刹车，不能据此确认真实交互。', item.brakeTurns)}</Text> : null}
       {!item.chain && relay ? progressText(relay) : !item.chain && item.relayOrigin === 'first'
         ? <Text size="xs" muted>{t('首窗 · 尚未接力')}</Text> : null}
@@ -1167,7 +1257,62 @@ function renderSessionCard(
   )
 }
 
-function recentRelays(recent: RelayRecord[]) {
+async function acknowledge(id: string) {
+  if (read(busyKeyAtom)) return
+  set(busyKeyAtom, id)
+  set(actionErrorAtom, null)
+  try {
+    applySnapshot(await plugin.request('guard.acknowledgeReview', { id }))
+  } catch (err) {
+    set(actionErrorAtom, fixedMessage(language(), err instanceof Error ? err.message : String(err)))
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+function endedReviews(rows: EndedReview[], busy: string | null) {
+  if (!rows.length) return null
+  const open = read(reviewsOpen)
+  return <Box gap="xs" minWidth={0}>
+    <Row justify="between" align="center" wrap gap="xs">
+      <Text tone="warning" weight="semibold" size="xs">{t('待核对记录 ({0})', rows.length)}</Text>
+      <Button size="xs" variant="ghost" onPress={() => set(reviewsOpen, !open)}>
+        {open ? t('收起核对记录') : t('查看核对记录')}
+      </Button>
+    </Row>
+    {open ? <Box gap="xs" maxHeight={280} scroll="y" minWidth={0}>
+      {rows.map(({ id, project, at, reason, suffix, ref }) =>
+        <Box key={id} padding="xs" gap="xs" border radius="sm" minWidth={0}>
+          <Row justify="between" align="center" wrap gap="xs">
+            <Text size="xs" weight="semibold" truncate>{project} · {suffix}</Text>
+            <RelativeTime at={at} format="short" muted />
+          </Row>
+          <Text tone="warning" size="xs">{fixedMessage(language(), reason)}</Text>
+          <Row wrap gap="xs" justify="end">
+            {ref ? <Button size="xs" variant="ghost" disabled={!!busy}
+              onPress={() => locateWindow(ref, suffix, true)}>{ref.terminalId ? t('定位终端') : t('定位 Chat')}</Button> : null}
+            <Button size="xs" variant="outline" disabled={!!busy}
+              tooltip={t('仅收起本次提醒，保留历史和接力状态')} onPress={() => acknowledge(id)}>{t('已核对')}</Button>
+          </Row>
+          {ref ? locationResult({ ...ref, project }, true) : null}
+        </Box>)}
+    </Box> : null}
+  </Box>
+}
+
+function archivedCards(rows: MonitoredSession[], follow: boolean, settings: GuardSettings, busy: string | null) {
+  if (!rows.length) return null
+  const state = follow ? followUpsOpen : grantsOpen
+  const tags = windowTags(rows)
+  return <Collapsible title={follow ? t('待跟进 ({0})', rows.length) : t('可授权的已结束窗口 ({0})', rows.length)}
+    open={read(state)} onChange={value => set(state, value)}>
+    {read(state) ? <Box maxHeight={380} scroll="y" minWidth={0} gap="xs">
+      {rows.map(s => renderSessionCard(s, settings, busy, tags.get(s)))}
+    </Box> : null}
+  </Collapsible>
+}
+
+function recentRelays(recent: RelayRecord[], idle: boolean) {
   if (!recent.length) return null
   const open = read(recentOpenAtom)
   return (
@@ -1185,7 +1330,7 @@ function recentRelays(recent: RelayRecord[]) {
             <Button size="xs" variant="ghost" onPress={() => void clearHistory()}>{t('清空历史')}</Button>
           </Row>
         </Box>
-      ) : recent.slice(0, 2).map(rec => {
+      ) : recent.slice(0, 2).filter(rec => !idle || rec.outcome === 'needs_review').map(rec => {
         const meta = outcomeMeta(rec.outcome)
         const progress = historyProgress(rec, language(), true)
         return (
@@ -1264,20 +1409,20 @@ export default function Panel() {
   const actionNotice = read(actionNoticeAtom)
   const busyKey = read(busyKeyAtom)
   const showNewTask = read(showNewTaskAtom)
+  const showDispatch = read(dispatchOpen)
   const selectedWorkspace = read(selectedWorkspaceAtom) ?? ''
   const launching = read(launchingAtom)
   const logsOpen = read(logsOpenAtom)
 
   const settings = snapshot?.settings ?? DEFAULT_SETTINGS
   const form = taskForm(settings)
-  const active = snapshot?.active ?? []
-  const finished = snapshot?.finished ?? []
-  const windows = [...active, ...finished]
+  const { active, finished, windows, reviews, followUps, grants } = panelWindows(snapshot)
   const { activeCount, finishedCount, ignoredCount } = windowCounts(windows)
   const canFilter = windows.length >= FILTER_AT
   const compact = canFilter || !read(fullCards)
   const filtered = read(windowFilter) !== 'all' || !!read(windowQuery).trim()
-  const tags = windowTags(windows)
+  const searchingFollowUps = canFilter && read(windowFilter) === 'follow'
+  const tags = windowTags(searchingFollowUps ? [...windows, ...followUps] : windows)
   const pending = finished.filter(needsFollowUp)
   const notices = finished.filter(s => !needsFollowUp(s))
   const recent = snapshot?.recent ?? []
@@ -1290,8 +1435,11 @@ export default function Panel() {
     maxUsagePct: 0
   }
 
+  const idle = !windows.length
+  const needsReview = !!(snapshot?.reviews?.length || monitorError)
   const guardTone: Tone = !settings.enabled
     ? 'neutral'
+    : idle ? needsReview ? 'warning' : 'accent'
     : summary.alertCount > 0
       ? 'danger'
       : summary.warningCount > 0
@@ -1301,6 +1449,7 @@ export default function Panel() {
           : 'accent'
   const guardLabel = !settings.enabled
     ? t('已暂停')
+    : idle ? needsReview ? t('待核对') : t('待命')
     : active.some(item => !item.ignored && windowReview(item, settings.language).hard)
     ? t('已达上限')
     : active.some(item => {
@@ -1311,7 +1460,7 @@ export default function Panel() {
       ? t('{0} 异常', summary.alertCount)
       : activeCount > 0
         ? t('最高 {0}%', summary.maxUsagePct)
-        : t('待命')
+        : needsReview ? t('待核对') : t('待命')
 
   const workspaceOptions = workspaces.map((w) => ({
     value: w.id,
@@ -1336,13 +1485,20 @@ export default function Panel() {
               disabled={refreshing}
               onPress={() => fetchSnapshot(true)}
             />
+            <IconButton icon={showDispatch ? 'close' : 'branch'}
+              label={showDispatch ? t('收起智能派发') : t('智能派发')}
+              tooltip={showDispatch ? t('收起智能派发') : t('识别工作区，核对后发送')}
+              size="xs" variant={showDispatch ? 'outline' : 'ghost'} tone="accent"
+              disabled={!snapshot || launching || read(dispatchPending)}
+              onPress={() => { set(showNewTaskAtom, false); set(selectedWorkspaceAtom, ''); set(dispatchOpen, !showDispatch) }} />
             <IconButton
               icon={showNewTask ? 'close' : 'add'}
               label={showNewTask ? t('关闭新建任务') : t('新建接力任务')}
               tooltip={showNewTask ? t('收起新建表单') : t('发起带接力规范的 Codex 任务')}
               size="xs"
               variant={showNewTask ? 'outline' : 'ghost'}
-              onPress={() => update(showNewTaskAtom, (v) => !v)}
+              disabled={launching || read(dispatchPending)}
+              onPress={() => { set(dispatchOpen, false); set(selectedWorkspaceAtom, ''); set(showNewTaskAtom, !showNewTask) }}
             />
           </Row>
         </Row>
@@ -1390,6 +1546,11 @@ export default function Panel() {
           snapshot?.mobile === 'missing' ? <Text size="xs" muted>{t('手机摘要 · 尚未添加专用文件夹')}</Text> : null}
       </Box>
 
+      {showDispatch && snapshot ? dispatchPanel(snapshot, applySnapshot, (message, warning) => {
+        set(actionErrorAtom, null)
+        set(actionNoticeAtom, { message, warning })
+      }) : null}
+
       {/* Quick launch new relay-aware Codex task */}
       {showNewTask ? (
         <Card title={t('新建接力任务')} description={t('本次选择仅用于新窗口，实际模型和档位以运行日志为准。')}>
@@ -1397,6 +1558,7 @@ export default function Panel() {
             {settings.launchSurface === 'terminal' ? (
               <Text size="xs" tone="warning">{t(CLI_BACKGROUND_NOTICE)}</Text>
             ) : null}
+            {!selectedWorkspace ? <Text size="xs" muted>{t('手动新建，请先选择工作区。')}</Text> : null}
             <Select
               label={t('目标工作区')}
               placeholder={workspaceOptions.length > 0 ? t('选择工作区') : t('暂无可用本地工作区')}
@@ -1410,7 +1572,8 @@ export default function Panel() {
               onChange={value => { set(approvedPlan, false); set(presetAtom, value as TaskPreset) }} />
             {form.preset !== 'audit' ? <Switch label={t('已确认方案，本次连续执行')} checked={read(approvedPlan)}
               disabled={launching || !settings.enabled || !settings.autoRelay}
-              onChange={value => set(approvedPlan, value)} /> : null}
+              onChange={value => { set(planFirst, false); set(approvedPlan, value) }} /> : null}
+            {!read(approvedPlan) && snapshot ? startupMode(snapshot, read(planFirst), launching, value => set(planFirst, value)) : null}
             <Textarea label={t('任务目标')} placeholder={t('写下要完成的任务和验收要求')}
               rows={4} maxLength={2000} value={form.taskPrompt} disabled={launching}
               onChange={value => update(draftsAtom, drafts => ({ ...drafts, [form.preset]: value }))} />
@@ -1430,14 +1593,14 @@ export default function Panel() {
               options={[{ value: 'auto', label: t('模型默认') }, ...LAUNCH_EFFORTS.map(value => ({ value, label: value }))]}
               onChange={value => set(taskEffortAtom, launchEffort(value) ?? 'auto')} />
             <Text size="xs" muted>{read(approvedPlan) ? fixedMessage(settings.language, planHint(form.taskPrompt, settings.maxRelaysPerChain)) || t('每行一个已确认阶段，直接执行。最多接力 {0} 次或 12 小时，计划临时存于本机。', settings.maxRelaysPerChain) : form.strict
-              ? t('严格保护固定 xhigh。首轮先对齐方案与验收范围，等你确认后继续。')
-              : t('通用任务可直接推进。选「模型默认」时不传档位，请核对模型支持情况。')}</Text>
+              ? t('严格保护固定 xhigh。')
+              : t('选「模型默认」时不传档位，请核对模型支持情况。')}</Text>
             <Row justify="end" gap="xs">
               <Button
                 size="xs"
                 variant="ghost"
                 disabled={launching}
-                onPress={() => set(showNewTaskAtom, false)}
+                onPress={() => { set(showNewTaskAtom, false); set(selectedWorkspaceAtom, '') }}
               >
                 {t('取消')}</Button>
               <Button
@@ -1478,9 +1641,12 @@ export default function Panel() {
       ) : null}
 
       {overview(snapshot?.metrics)}
-      {recentRelays(recent)}
+      {recentRelays(recent, idle)}
+      {endedReviews(reviews, busyKey)}
+      {!searchingFollowUps ? archivedCards(followUps, true, settings, busyKey) : null}
+      {archivedCards(grants, false, settings, busyKey)}
 
-      <Row justify="between" align="center" gap="xs" wrap>
+      {!idle ? <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" weight="semibold">
           {t('活跃 {0} · 已结束 {1}', activeCount, finishedCount)}
           {ignoredCount ? ' · ' + t('其中忽略 {0}', ignoredCount) : ''}
@@ -1495,14 +1661,14 @@ export default function Panel() {
             {compact ? t('展开卡片') : t('紧凑列表')}
           </Button>
         ) : null}
-      </Row>
+      </Row> : null}
       {!compact ? reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings, tags) : null}
 
       {loading && !snapshot ? (
         <Box padding="md" align="center">
           <Spinner label={t('正在加载 Codex 会话...')} />
         </Box>
-      ) : active.length === 0 && finished.length === 0 ? (
+      ) : idle ? (
         <EmptyState
           icon="bot"
           title={t('暂无活跃 Codex 窗口')}
@@ -1512,11 +1678,12 @@ export default function Panel() {
             size="xs"
             variant="outline"
             icon="add"
-            onPress={() => set(showNewTaskAtom, true)}
+            disabled={read(dispatchPending)}
+            onPress={() => { set(dispatchOpen, false); set(showNewTaskAtom, true) }}
           >
             {t('新建接力任务')}</Button>
         </EmptyState>
-      ) : compact ? compactWindows(windows, settings, busyKey, tags) : (
+      ) : compact ? compactWindows(windows, settings, busyKey, tags, followUps) : (
         <Stack gap="xs">
           {active.slice().sort((a, b) => compareWindows(a, b, settings)).map((item) =>
             renderSessionCard(item, settings, busyKey, tags.get(item))

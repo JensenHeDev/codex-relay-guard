@@ -30,8 +30,10 @@ test('only English is opt-in and interpolation preserves model and project value
 for (const cfg of [optedIn, english]) {
   test('launch, audit, grant and brake recognition in ' + cfg.language, () => {
     const mark = (s: string) => markedPrompt(marker, s, cfg.language)
-    const relay = mark(buildRelayLaunchPrompt('demo', cfg, target))
+    assert.ok(/等待用户确认|Wait for confirmation/.test(buildRelayLaunchPrompt('demo', cfg, target)))
+    const relay = mark(buildRelayLaunchPrompt('demo', cfg, target, true))
     assert.equal(submit(relay).counting.launchId, marker)
+    assert.ok(!/等待用户确认|Wait for confirmation|end the turn/.test(relay))
     assert.ok(relay.includes('xhigh') && relay.includes('/compact'))
     assert.equal(submit('quote\n' + relay).counting.launchId, undefined)
     if (cfg.language === 'en') assert.ok(!/\p{Script=Han}/u.test(relay))
@@ -42,6 +44,11 @@ for (const cfg of [optedIn, english]) {
       assert.equal(c.launchId, marker)
       assert.equal(!!c.readOnlyAudit, preset.value === 'audit')
       assert.ok(prompt.includes('原文 {0} goal'))
+      assert.ok(!/等待用户确认|Wait for confirmation|end the turn/.test(prompt))
+      const plan = mark(buildQuickTaskPrompt('demo', 'review', cfg, target, preset.value, true))
+      assert.ok(/等待用户确认|Wait for confirmation/.test(plan))
+      assert.equal(!!submit(plan).counting.readOnlyAudit, preset.value === 'audit')
+      assert.equal(submit(plan).counting.launchId, marker)
     }
     for (const reason of ['manual', 'auto', 'final'] as const) {
       const prompt = buildBrakePrompt(75, 150000, 'demo', reason, marker, 'strict', false, cfg.language)

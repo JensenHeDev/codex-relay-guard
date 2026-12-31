@@ -35,7 +35,15 @@ Switching languages preserves workspace selection, drafts and authorization. New
 
 The **Settings / 守护设置** section starts closed. Open it for language, automatic protection, automatic relays, native Chat, mobile reports and the rules and paths section. The panel remembers this layout locally. Pause, invalid model and report errors remain visible when closed. Select the metrics row for sample counts, uncertain cases, the observation start and the strict comparison. Output is measured in tokens per second.
 
-**Recent relays** previews the two latest results when available. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
+**Submitted** excludes recognized Guard stops. **User records** shows whether the local minimum of two is met and flags an included project instruction. Local results cannot guarantee platform acceptance. Tools and the coding tools included in that total share one row. See [counting rules](MODELS.md).
+
+**One task · Continue in a new window** applies only to verified successors after a Guard stop. Confirming **Stage plan · Start here** sends the plan to the original native Chat immediately. If **Review lock** appears after a pause, check the source before choosing **Confirm unlock**. This gives you ten minutes to [grant permission again](RELAY.md).
+
+**Recent relays** previews the two latest results while cards are active. At idle, only unverified deliveries from this preview remain visible. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
+
+Finished cards leave the main list after three minutes plus up to one idle polling interval. Expand retained authorizations and follow-ups to use them. Pending reviews survive restarts. Mark reviewed dismisses only that event.
+
+Smart dispatch and New task default to Run directly for new sessions. Review plan first requests a proposal before work begins. Follow-ups to an existing Chat send only the original prompt.
 
 Windows start in a compact, risk-first list. Expand one row for details. With one to four windows, **Full cards** restores the review strip and detailed cards. **Compact** returns to the list. This preference is remembered. At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
 

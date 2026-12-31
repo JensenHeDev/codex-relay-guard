@@ -124,7 +124,9 @@ export function desktopActions(
       const fresh = await resolveChat(run, links, path, link.threadId, true)
       if (!fresh || fresh.chatId !== link.chatId || fresh.worktreeId !== link.worktreeId ||
           fresh.turnAt !== link.turnAt || fresh.fence !== link.fence || !await current() || !currentLink(links, link, true)) return null
-      const result = await run(['agent', 'send', 'orca_session_id:' + link.chatId, prompt])
+      // A pasted list or flag must remain one positional message, never a CLI option.
+      const text = prompt.startsWith('-') ? '\n' + prompt : prompt
+      const result = await run(['agent', 'send', 'orca_session_id:' + link.chatId, text])
       return acceptedSteer(result, link, true)
     },
     async resolveChat(path, threadId, done = false) {

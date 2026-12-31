@@ -423,7 +423,45 @@ export function directCards(language: GuardSnapshot['settings']['language']) {
   return snap
 }
 
+export function lockCard(language: 'zh-CN' | 'en', near = false): GuardSnapshot {
+  const card = { ...chainCard(), canAuthorize: false, canReviewLock: !near, lockNearLimit: near,
+    userTurns: 1, userRoles: 2, instructionRoles: 1, brakeTurns: 0, rounds: near ? 52 : 18,
+    chainCount: 0, brakeUnavailable: true, contextTokens: 24000,
+    chain: { id: 'paused', direct: true as const, step: 1, total: 1, count: 0, max: 24, until: NOW + 600000,
+      issue: '输入、任务或线程发生变化，请核对范围' } }
+  return { ...emptySnapshot, settings: { ...DEFAULT_SETTINGS, language, enabled: true, autoRelay: true },
+    active: [card], summary: { ...emptySnapshot.summary, activeCount: 1 } }
+}
+
+export function standby(language: 'zh-CN' | 'en', attention = false): GuardSnapshot {
+  const snap = dashboard(language, 30)
+  const ended = { ...snap.active[0], agentState: 'done' as const, stateStartedAt: NOW - 240000,
+    health: 'normal' as const, roundStatus: 'in_range' as const, terminalId: null, sessionId: 'closed',
+    userTurns: 2, userRoles: 2, rounds: 32, toolCalls: 20, programTools: 20, chainCount: 0,
+    binding: 'host' as const, relayOrigin: 'first' as const, canAuthorize: true, priorAbnormal: true }
+  snap.active = []
+  snap.finished = [ended, { ...ended, key: 'offline', sessionId: 'offline', canAuthorize: false,
+    roundStatus: 'below_minimum', rounds: 6, followUp: true, detached: true }]
+  snap.summary = { activeCount: 0, warningCount: 0, alertCount: 0, maxUsagePct: 0 }
+  snap.updatedAt = NOW
+  snap.reviews = attention ? [{ id: 'old', project: 'demo', at: NOW - 86400000, suffix: 'archived',
+    reason: language === 'en' ? 'Plan paused' : '连续任务暂停' }] : []
+  return snap
+}
+
 export default defineCheck({
+  lock_review: { theme: 'dark', persisted: { plugin: { fullCards: true } },
+    requests: { 'guard.snapshot': () => lockCard('zh-CN') } },
+  lock_review_en: { theme: 'light', persisted: { plugin: { fullCards: true } },
+    requests: { 'guard.snapshot': () => lockCard('en') } },
+  lock_near_limit: { requests: { 'guard.snapshot': () => lockCard('zh-CN', true) } },
+  lock_near_limit_en: { requests: { 'guard.snapshot': () => lockCard('en', true) } },
+  standby: { requests: { 'guard.snapshot': () => standby('zh-CN') } },
+  standby_en: { theme: 'light', requests: { 'guard.snapshot': () => standby('en') } },
+  archived_review: { theme: 'dark', requests: { 'guard.snapshot': () => standby('zh-CN', true) } },
+  archived_review_en: { requests: { 'guard.snapshot': () => standby('en', true) } },
+  startup_direct: { persisted: { plugin: { showNewTask: true } }, requests: { 'guard.snapshot': () => standby('zh-CN') } },
+  startup_direct_en: { persisted: { plugin: { showNewTask: true } }, requests: { 'guard.snapshot': () => standby('en') } },
   direct: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => directCards('zh-CN') } },
   direct_en: { persisted: { plugin: { fullCards: true } }, requests: { 'guard.snapshot': () => directCards('en') } },
   relay_windows: { requests: { 'guard.snapshot': () => relayWindows() } },

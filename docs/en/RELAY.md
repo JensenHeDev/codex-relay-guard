@@ -4,11 +4,11 @@
 
 ## Three relay modes
 
-**Regular automatic relay** opens a successor only after a verified stop and handoff. Strict successors review the plan first. Choose a separate grant for direct execution.
+**Regular automatic relay** opens a successor only after a verified stop and handoff. A verified continuation of the same Run directly task keeps that preference. Other regular strict successors review the plan first.
 
-**Authorize successors** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. Strict first windows and unapproved strict successors still ask for a plan review.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
-**Authorize stages here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
+**Stage plan · Start here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
 
 ## A grant for one task
 
@@ -19,9 +19,21 @@ For example, enter “Fix truncated Unicode export filenames and preserve the AP
 - **Continuation** requires a manual or automatic Guard stop, host completion, matching task completion, paired tools and a fresh handoff. Use `# project-name 1/1 CONTINUE`, the unique marker, all four sections and an actionable next step. Repeated progress and next steps, extra input, conflicting evidence or exhausted limits halt the chain. A natural finish, `DONE` or `BLOCKED` opens no window. This mode has no stages. A reported `DONE` is a statement from the source.
 - **Lifetime** is at most 12 hours. Existing relays count against the lower of the original and current limits. Each stop threshold is capped independently at 65 responses and 150K. Select **Stop chain**, ignore the window or disable either switch. In-flight tools and submitted requests may finish. Only a verified grant can resume after a restart. Uncertain deliveries pause without retry.
 
+## Grant permission again after a pause
+
+New input or a request for human intervention can pause a grant. Resolve outstanding decisions in the original window and check the latest input. **Review lock** appears only for a running task with a unique, verifiable binding that passes the safety checks.
+
+1. Select **Review lock**. Guard checks the workspace, branch, session, task, log and Chat or terminal instance. The model must be unchanged and effort must remain `xhigh`. The check applies only to this window and expires in two minutes. You can cancel.
+2. If the scope is clear, select **Confirm unlock**. Guard checks again and consumes the confirmation. This sends no input, opens no window and leaves the previous plan paused.
+3. Within ten minutes, enter and confirm a new scope under **One task · Continue in a new window** or choose **Stage plan · Start here** on an eligible native Chat. Guard checks again before granting permission. A successful grant replaces the old binding and carries over the relay count. The paused record retains no plan text.
+
+Review and unlock state live only in worker memory. New input, identity changes, expiry or a worker restart invalidate them. An explicit stop, a Guard brake, a read-only audit, a finished task, an invalid log, uncertain delivery, other active work in the directory or an exhausted budget prevents unlocking. **Mark reviewed** only dismisses a notice.
+
+**Unlock limits** are 80% of each stage warning threshold. Guard caps the configured thresholds at 65 responses and 150K context tokens before applying the percentage. By default, reaching **52 responses or 120K** blocks unlocking. Pending usage counts too. Finish the current work and check the handoff.
+
 ## Authorized stages
 
-Enable automatic protection and relay. On an eligible native Chat, verify the workspace, branch, model and effort, then choose the authorization action. Submit one approved stage per line, up to 2,000 characters, with distinct outcomes. An active turn receives steering. A verified settled Chat may receive a new submission while still listed, for up to one hour. Alternatively, select the one-time continuous execution option in the new task form. Read-only audits cannot start a chain.
+Enable automatic protection and relay. On an eligible native Chat, verify the workspace, branch, model and effort, then choose **Stage plan · Start here**. Submit one approved stage per line, up to 2,000 characters, with distinct outcomes. An active turn receives steering. A verified settled Chat may receive a new submission while still listed, for up to one hour. Alternatively, select the one-time continuous execution option in the new task form. Read-only audits cannot start a chain.
 
 ```text
 Implement the configuration parser and run valid and invalid input tests.

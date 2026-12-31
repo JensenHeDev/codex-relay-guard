@@ -21,6 +21,10 @@ export interface Chain {
   direct?: true
   instance?: string
   priorRoles?: number
+  // Only a freshly verified replacement can inherit the previous input fence.
+  priorGrant?: string
+  replaces?: string
+  recovery?: 'review' | 'blocked'
   stages: string[]
   index: number
   count: number
@@ -81,7 +85,9 @@ export function validChain(id: string, c: Chain): boolean {
     integer(c.attempt, 1, NIGHT.perStage) && integer(c.repeats, 0, NIGHT.unchanged) &&
     integer(c.started, 1, c.at) && Number.isSafeInteger(c.at) && typeof c.before === 'string' &&
     ['reserved','running','paused','done'].includes(c.phase) &&
-    [c.chat,c.thread,c.parent,c.request].every(v => v === undefined || uuid(v)) &&
+    (c.recovery === undefined || c.recovery === 'review' || c.recovery === 'blocked') &&
+    (!c.priorGrant || !!c.replaces) &&
+    [c.chat,c.thread,c.parent,c.request,c.replaces,c.priorGrant].every(v => v === undefined || uuid(v)) &&
     (c.pendingAt === undefined || integer(c.pendingAt, c.at, Number.MAX_SAFE_INTEGER)) &&
     (c.phase !== 'running' || (!!c.chat !== !!c.terminal &&
       (!c.parent || ((c.direct || (!!c.chat && !!c.request)) && c.parent === c.thread && !!c.file && !!c.priorTask &&
@@ -176,12 +182,12 @@ export function boundInput(c: Chain, m: RolloutCursor, warned: boolean) {
   const brake = warned && ((k.guardMarker === c.marker && k.guardTask === k.lastTaskId) ||
     (k.closedGuard === c.marker && k.closedTask === k.lastTaskId))
   if (c.direct && c.parent) return !!k.lastTaskId && k.lastTaskId === c.priorTask &&
-    !k.grantMarker && !k.readOnlyAudit && m.userRoles === c.priorRoles &&
+    k.grantMarker === c.priorGrant && !k.grantConflict && !k.readOnlyAudit && m.userRoles === c.priorRoles &&
     m.userTurns === c.priorTurns! + Number(brake) && m.brakeTurns === c.priorBrakes! + Number(brake)
   if (!k.lastTaskId || k.unauthorizedInput || (c.task && c.task !== k.lastTaskId && !brake) ||
       m.brakeTurns !== (c.priorBrakes ?? 0) + Number(brake)) return false
   if (!c.parent) return k.launchId === c.marker && !k.grantMarker && (brake || k.launchTask === k.lastTaskId)
-  if (k.grantMarker !== c.marker || !k.grantTask || k.grantTurn !== (c.priorTurns ?? 0) + 1) return false
+  if (k.grantConflict || k.previousGrant !== c.priorGrant || k.grantMarker !== c.marker || !k.grantTask || k.grantTurn !== (c.priorTurns ?? 0) + 1) return false
   // Steering keeps the active turn. A settled Chat must start another one.
   const newTask = k.grantTask !== c.priorTask
   return newTask === c.startDone && (brake || k.grantTask === k.lastTaskId)
@@ -213,7 +219,7 @@ export function advanceDirect(c: Chain, snap: Awaited<ReturnType<typeof handoffS
   if (progress === c.lastProgress || progress === c.priorProgress) return { stop: '交接内容重复，已停止直接接力' }
   return { next: { ...c, count: c.count + 1, at: now, phase: 'reserved', before: snap.hash,
     marker: randomUUID(), lastProgress: progress, priorProgress: c.lastProgress,
-    parent: undefined, priorTask: undefined, priorRoles: undefined, priorTurns: undefined, priorBrakes: undefined,
+    parent: undefined, recovery: undefined, replaces: undefined, priorGrant: undefined, priorTask: undefined, priorRoles: undefined, priorTurns: undefined, priorBrakes: undefined,
     startDone: undefined, chat: undefined, terminal: undefined, instance: undefined, thread: undefined,
     file: undefined, task: undefined, pendingAt: undefined } }
 }
@@ -251,6 +257,6 @@ export function advance(c: Chain, snap: Awaited<ReturnType<typeof handoffSnapsho
     marker: randomUUID(), at: now, before: snap.hash, phase: 'reserved', repeats,
     lastProgress: finished ? undefined : progress, priorProgress: finished ? undefined : c.lastProgress,
     chat: undefined, terminal: undefined, thread: undefined, file: undefined, task: undefined,
-    parent: undefined, priorTask: undefined, priorTurns: undefined, priorBrakes: undefined, startDone: undefined,
+    parent: undefined, recovery: undefined, replaces: undefined, priorGrant: undefined, priorTask: undefined, priorTurns: undefined, priorBrakes: undefined, startDone: undefined,
     request: undefined, pendingAt: undefined } }
 }
