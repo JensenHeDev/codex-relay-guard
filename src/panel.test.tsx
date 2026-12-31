@@ -107,6 +107,22 @@ test('exposes the phone report location, launch mode and sync errors in the pane
   assert.deepEqual(view.errors, [])
 })
 
+test('guard.updated replaces the pending Chat badge in the open recent list', async () => {
+  const pending = makeSnapshot({ recent: [{
+    id: 'chat-relay', project: 'demo-app', workspaceId: 'ws-1', branch: 'main', rounds: 51,
+    contextTokens: 150_000, outcome: 'needs_review', handoffStatus: 'CONTINUE', surface: 'chat',
+    relayedToTerminalId: null, chainCount: 1, completedAt: NOW
+  }] })
+  const host = mockHost({ requests: { 'guard.snapshot': () => pending } })
+  view = await mount(panelModule, { host, persisted: { plugin: { recentOpen: true } } })
+  assert.ok(view.find({ text: '待核对' }))
+  await view.post('guard.updated', makeSnapshot({ updatedAt: NOW + 5000,
+    recent: [{ ...pending.recent[0], outcome: 'relayed' }] }))
+  assert.equal(view.find({ text: '待核对' }), null)
+  assert.ok(view.find({ text: '已接力' }))
+  assert.deepEqual(view.errors, [])
+})
+
 test('an unconfirmed launch closes the form and shows the warning and review badge', async () => {
   let launches = 0
   const snapshot = makeSnapshot({

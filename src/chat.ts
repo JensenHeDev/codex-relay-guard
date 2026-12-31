@@ -11,9 +11,10 @@ export interface ChatLink {
   turnAt: number
 }
 
-export type ReadLinks = (ids: string[]) => ChatLink[]
+export type ReadLinks = (ids: string[], includeSettled?: boolean) => ChatLink[]
 
-const projection = `
+// Settled links are historical evidence only. Steer and binding lookups stay open-only.
+const projection = (includeSettled: boolean) => `
   SELECT r.session_id AS chatId,
          json_extract(h.value, '$.handle.threadId') AS threadId,
          json_extract(r.record_json, '$.location.workspaceId') AS worktreeId,
@@ -26,7 +27,7 @@ const projection = `
     AND json_extract(r.record_json, '$.provider') = 'codex'
     AND json_extract(r.record_json, '$.location.executionHostId') = 'local'
     AND json_extract(r.record_json, '$.location.wslDistro') IS NULL
-    AND json_extract(r.record_json, '$.lastTurn.state') = 'open'
+    AND json_extract(r.record_json, '$.lastTurn.state') ${includeSettled ? "IN ('open', 'settled')" : "= 'open'"}
     AND json_extract(r.record_json, '$.lease.sessionId') = r.session_id
     AND json_extract(r.record_json, '$.lease.unreconciled') = 0
     AND json_extract(r.record_json, '$.lease.handoffStage') IS NULL
@@ -34,7 +35,7 @@ const projection = `
     AND json_extract(h.value, '$.linkId') = json_extract(r.record_json, '$.lease.provenHandleLinkId')
     AND h.key = json_array_length(r.record_json, '$.providerHandleChain') - 1`
 
-export function readLocalLinks(ids: string[]): ChatLink[] {
+export function readLocalLinks(ids: string[], includeSettled = false): ChatLink[] {
   const base = process.env.APPDATA
   if (process.platform !== 'win32' || !base || !/^[a-z]:[\\/]/i.test(base)) return []
   const sqlite = process.getBuiltinModule?.('node:sqlite')
@@ -42,7 +43,7 @@ export function readLocalLinks(ids: string[]): ChatLink[] {
   // Indexed point reads at first binding or brake time, no busy wait or database creation.
   const db = new sqlite.DatabaseSync(join(base, 'Orca', 'agent-session-domain.db'), { readOnly: true })
   try {
-    const statement = db.prepare(projection)
+    const statement = db.prepare(projection(includeSettled))
     return ids.flatMap((id) => statement.all(id) as ChatLink[])
   } finally {
     db.close()

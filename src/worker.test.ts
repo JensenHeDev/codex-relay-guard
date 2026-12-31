@@ -1313,11 +1313,14 @@ const chatReceipt = () => ({
   prompt: { outcome: 'journaled', delivery: 'submit', messageId: 'local-message-id' }
 })
 
-function chatRelayFixture(mode: 'ok' | 'wrong' | 'lost' | 'unconfirmed' | 'wrapped' = 'ok') {
+function chatRelayFixture(mode: 'ok' | 'wrong' | 'lost' | 'unconfirmed' | 'wrapped' |
+  'structured' | 'wrapped-structured' | 'wrong-structured' | 'draft' | 'missing-message' |
+  'mixed' | 'conflict' | 'denied' = 'ok') {
   const f = makeFixture()
   let prompt = ''
   let address = successorChat
   let linked = successorThread
+  let settled = false
   const calls: string[][] = []
   const link = () => ({ chatId: address, threadId: linked, worktreeId: 'cli-workspace', fence: 2, turnAt: 1000 })
   f.host.respond('terminal.list', () => ({ truncated: false,
@@ -1338,11 +1341,21 @@ function chatRelayFixture(mode: 'ok' | 'wrong' | 'lost' | 'unconfirmed' | 'wrapp
         if (mode === 'lost') throw Error('private task content')
         if (mode === 'wrong') receipt.outcome.handle = 'orca_session_id:' + successorThread
         if (mode === 'unconfirmed') receipt.prompt.outcome = 'unconfirmed'
-        return mode === 'wrapped' ? { launch: receipt } : receipt
+        if (mode === 'structured' || mode === 'wrapped-structured') {
+          receipt.outcome.handle = 'structured-agent-session-' + successorChat
+        }
+        if (mode === 'wrong-structured') receipt.outcome.handle = 'structured-agent-session-' + successorThread
+        if (mode === 'denied') receipt.prompt.outcome = 'not-delivered'
+        if (mode === 'draft') receipt.prompt.delivery = 'draft'
+        if (mode === 'missing-message') receipt.prompt.messageId = ''
+        if (mode === 'mixed') return { ...receipt, launch: receipt }
+        if (mode === 'conflict') return { ...receipt, orcaSessionId: successorThread }
+        return mode === 'wrapped' || mode === 'wrapped-structured' ? { launch: receipt } : receipt
       }
       default: throw Error()
     }
-  }, ids => ids.includes(address) ? [link()] : [])), deactivate }, { host: f.host })
+  }, (ids, includeSettled = false) => ids.includes(address) && (!settled || includeSettled)
+    ? [link()] : [])), deactivate }, { host: f.host })
   const relay = async () => {
     const worker = await mount()
     await worker.request('guard.snapshot')
@@ -1363,11 +1376,12 @@ function chatRelayFixture(mode: 'ok' | 'wrong' | 'lost' | 'unconfirmed' | 'wrapp
     f.agents.push(child)
     return { file, child }
   }
-  return { ...f, mount, relay, calls, addChild, setLink: (id: string) => { linked = id },
+  return { ...f, mount, relay, calls, addChild, settle: () => { settled = true },
+    setLink: (id: string) => { linked = id },
     setAddress: (id: string) => { address = id }, prompt: () => prompt }
 }
 
-for (const mode of ['ok', 'wrapped'] as const) {
+for (const mode of ['ok', 'wrapped', 'structured', 'wrapped-structured'] as const) {
   test('native Chat relay persists its chain, then binds by marker and link: ' + mode, async () => {
     const f = chatRelayFixture(mode)
     const initial = await f.relay()
@@ -1404,7 +1418,7 @@ for (const mode of ['ok', 'wrapped'] as const) {
   })
 }
 
-for (const mode of ['lost', 'wrong', 'unconfirmed'] as const) {
+for (const mode of ['lost', 'wrong', 'wrong-structured', 'draft', 'denied', 'mixed', 'conflict'] as const) {
   test('uncertain Chat never reissues, takes a concurrent terminal or authorizes marked child: ' + mode, async () => {
     const f = chatRelayFixture(mode)
     const snap = await f.relay()
@@ -1413,12 +1427,103 @@ for (const mode of ['lost', 'wrong', 'unconfirmed'] as const) {
     assert.equal(JSON.stringify(snap).includes('private task content'), false)
     f.addChild()
     const w = await f.mount()
-    const entry = (await w.request('guard.refresh')).active[0]
-    assert.equal(entry.brakeUnavailable, true)
+    const refreshed = await w.request('guard.refresh')
+    assert.deepEqual(refreshed.recent, snap.recent)
+    assert.equal(refreshed.active[0].brakeUnavailable, true)
     assert.equal(f.calls.length, 1)
     await w.deactivate()
   })
 }
+
+test('late Chat evidence updates just the original relay, without granting a brake or a chain', async () => {
+  const f = chatRelayFixture('unconfirmed')
+  const before = await f.relay()
+  const original = before.recent[0]
+  assert.equal(original.outcome, 'needs_review')
+  assert.equal(original.chainCount, 1)
+  const marker = f.prompt().split('】')[0].split('｜')[1]
+  const { child } = f.addChild()
+  f.setLink(successorChat)
+  const w = await f.mount()
+  const waiting = await w.request('guard.snapshot')
+  assert.deepEqual(waiting.recent, before.recent)
+  assert.ok(mobileContent(waiting, [], false).includes('Chat · 投递待核对'))
+  f.setLink(successorThread)
+  f.agents.push({ ...child })
+  assert.deepEqual((await w.request('guard.refresh')).recent, before.recent)
+  f.agents.pop()
+  const next = await w.request('guard.refresh')
+  assert.deepEqual(next.recent, [{ ...original, outcome: 'relayed' }])
+  assert.ok(mobileContent(next, [], false).includes('Chat · 接力已投递'))
+  assert.equal(next.active[0].brakeUnavailable, true)
+  assert.equal(next.active[0].chainCount, 0)
+  assert.equal((await w.request('guard.brake', { key: next.active[0].key })).ok, false)
+  for (const snapshot of [before, waiting, next]) {
+    assert.ok(!JSON.stringify(snapshot).includes(marker))
+    assert.ok(!JSON.stringify(snapshot).includes(successorChat))
+  }
+  await w.deactivate()
+  const again = await f.mount()
+  assert.deepEqual((await again.request('guard.snapshot')).recent, next.recent)
+  assert.equal(f.calls.length, 1)
+  await again.deactivate()
+})
+
+test('Chat review can first see a settled child after restart, even when the finished card is hidden', async () => {
+  const f = chatRelayFixture('missing-message')
+  const before = await f.relay()
+  assert.equal(before.recent[0].outcome, 'needs_review')
+  const { file, child } = f.addChild()
+  const at = Date.now()
+  appendFileSync(file, logEvent('task_complete', at) + logEvent('task_started', at + 1, { turn_id: 'second' }) +
+    inputEvent('Check the results', at + 1))
+  for (let i = 2; i <= 20; i++) appendFileSync(file, usageEvent(at + i, i))
+  appendFileSync(file, logEvent('task_complete', at + 21))
+  child.state = 'done'
+  f.settle()
+  const w = await f.mount()
+  const next = await w.request('guard.snapshot')
+  assert.equal(next.finished.some(item => item.sessionId === successorThread), false)
+  assert.deepEqual(next.recent, [{ ...before.recent[0], outcome: 'relayed' }])
+  assert.equal(f.calls.length, 1)
+  await w.deactivate()
+})
+
+test('Chat review ignores a newer same-workspace legacy row, a different marker and an incomplete log', async () => {
+  const f = chatRelayFixture('unconfirmed')
+  const before = await f.relay()
+  const state = f.host.data().storage['guard.state.v1'] as { recent: unknown[] }
+  const legacy = { ...before.recent[0], id: 'legacy', completedAt: Date.now() + 10 }
+  state.recent.unshift(legacy)
+  f.host.respond('storage.get', ({ key }: { key: string }) => ({ value: key === 'guard.state.v1' ? state : null }))
+  const { file } = f.addChild(f.prompt().replace(/[\da-f-]{36}/, successorChat))
+  const w = await f.mount()
+  const pending = [legacy, ...before.recent]
+  assert.deepEqual((await w.request('guard.snapshot')).recent, pending)
+  const clean = readFileSync(file, 'utf8').replace(successorChat, f.prompt().split('】')[0].split('｜')[1])
+  writeFileSync(file, clean + '{"type":')
+  assert.deepEqual((await w.request('guard.refresh')).recent, pending)
+  appendFileSync(file, '"unknown"}\n')
+  const confirmed = await w.request('guard.refresh')
+  assert.deepEqual(confirmed.recent, [legacy, { ...before.recent[0], outcome: 'relayed' }])
+  assert.equal(f.calls.length, 1)
+  await w.deactivate()
+})
+
+test('clearHistory discards pending Chat evidence and does not reopen a relay', async () => {
+  const f = chatRelayFixture('unconfirmed')
+  await f.relay()
+  const w = await f.mount()
+  await w.request('guard.clearHistory')
+  await w.deactivate()
+  f.addChild()
+  const again = await f.mount()
+  const restored = await again.request('guard.refresh')
+  assert.deepEqual(restored.recent, [])
+  assert.equal(restored.active[0].brakeUnavailable, true)
+  assert.equal(f.calls.length, 1)
+  await again.deactivate()
+})
 
 test('a known launch address without its first marker cannot silently become an ordinary steer target', async () => {
   const f = chatRelayFixture()

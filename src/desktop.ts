@@ -18,10 +18,12 @@ export interface LaunchSpec {
   canLaunch?: () => Promise<boolean>
 }
 
+export type DesktopLaunch = LaunchReceipt & { reviewableChat?: boolean }
+
 export interface DesktopActions {
-  launch(spec: LaunchSpec): Promise<LaunchReceipt>
+  launch(spec: LaunchSpec): Promise<DesktopLaunch>
   openPanel(): Promise<void>
-  linkedThread?(chatId: string): string | null
+  linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
   resolveChat?(path: string, threadId: string): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
@@ -103,9 +105,9 @@ export function desktopActions(
   }
   return {
     terminalInstance,
-    linkedThread(chatId) {
+    linkedThread(chatId, includeSettled) {
       if (!canChat() || !uuid(chatId)) return null
-      const rows = links([chatId])
+      const rows = links([chatId], includeSettled)
       return rows.length === 1 && rows[0].chatId === chatId && uuid(rows[0].threadId)
         ? rows[0].threadId : null
     },
@@ -172,14 +174,20 @@ export function desktopActions(
           reply?.launch?.outcome?.kind === 'structured') {
         const id = outcome?.sessionId
         const chatId = !mixed && surface === 'chat' && !reply?.agentTerminalHandle &&
-          uuid(id) && outcome?.handle === 'orca_session_id:' + id &&
+          uuid(id) && (outcome?.handle === 'orca_session_id:' + id ||
+            outcome?.handle === 'structured-agent-session-' + id) &&
           (launch?.receipt?.mode === undefined || launch.receipt.mode === 'structured') &&
           (launch?.receipt?.orcaSessionId === undefined || launch.receipt.orcaSessionId === id) &&
           (reply?.orcaSessionId === undefined || reply.orcaSessionId === id) ? id : undefined
         const first = launch?.prompt
-        return { surface: 'chat', terminalCreated: false, terminalId: null, chatId,
-          promptDelivered: !!chatId && first?.delivery === 'submit' &&
-            first.outcome === 'journaled' && nonBlank(first.messageId) }
+        const promptDelivered = !!chatId && first?.delivery === 'submit' &&
+          first.outcome === 'journaled' && nonBlank(first.messageId)
+        // Incomplete submission evidence may be corroborated later. A draft,
+        // contradictory route or explicit refusal must never be promoted.
+        const reviewableChat = !!chatId && !promptDelivered &&
+          (first?.delivery === undefined || first.delivery === 'submit') &&
+          (first?.outcome === undefined || first.outcome === 'unconfirmed' || first.outcome === 'journaled')
+        return { surface: 'chat', terminalCreated: false, terminalId: null, chatId, promptDelivered, reviewableChat }
       }
       const terminal = !mixed && outcome?.kind === 'terminal' && nonBlank(outcome.handle)
       const legacy = !launch && nonBlank(reply?.agentTerminalHandle)

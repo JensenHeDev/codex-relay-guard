@@ -6,7 +6,7 @@ import type { ChatLink } from './chat'
 import { RolloutIndex, completeRollout, matchRolloutForWorkspaceAgent, unchanged, type RolloutCacheEntry } from './scanner'
 import { basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { type DesktopActions, desktopActions } from './desktop'
+import { type DesktopActions, type DesktopLaunch, desktopActions } from './desktop'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
   DEFAULT_SETTINGS,
@@ -119,13 +119,19 @@ interface ChatLaunch {
   fileIdentity?: string
 }
 
+// Keep review evidence with its one history row, never in the delivery ledger.
+// Eviction and clearHistory discard it automatically.
+type StoredRelay = RelayRecord & {
+  pendingChat?: { marker: string; chatId: string; path: string; at: number }
+}
+
 interface PersistedStore {
   chatLaunches: Record<string, ChatLaunch>
   defenses: Record<string, Defense>
   deliveries: Record<string, true>
   sessions: Record<string, PersistedSessionState>
   ignoredKeys: string[]
-  recent: RelayRecord[]
+  recent: StoredRelay[]
   logs: GuardLogEntry[]
 }
 
@@ -237,6 +243,16 @@ export function computeUsagePct(rounds: number, contextTokens: number, settings:
   }
 }
 
+function chatStartThread(rec: PersistedSessionState, row: RolloutCacheEntry, path: string, at: number): string | null {
+  const meta = row.meter.meta
+  const start = Date.parse(meta?.timestamp ?? '')
+  if (rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' || meta.otherProvider ||
+      (meta.sessionId && meta.sessionId !== meta.id) || !row.name.endsWith('-' + meta.id + '.jsonl') ||
+      !Number.isSafeInteger(at) || at < 1 || !(start >= at - 2000 && start <= at + 120_000) ||
+      typeof path !== 'string' || normalizePath(path) !== normalizePath(rec.workspacePath)) return null
+  return meta.id
+}
+
 function launchWarning(receipt: LaunchReceipt): string | null {
   if (receipt.surface === 'chat') return receipt.chatId && receipt.promptDelivered ? null :
     'Chat 地址或首条消息入账未确认，请检查原生对话，勿重复启动'
@@ -309,8 +325,8 @@ export class GuardEngine {
     this.orca.log(`[${level}]${project ? ` [${project}]` : ''} ${message}`)
   }
 
-  private addRecent(record: Omit<RelayRecord, 'id'>): void {
-    const full: RelayRecord = { id: this.nextId('rel'), ...record }
+  private addRecent(record: Omit<StoredRelay, 'id'>): void {
+    const full: StoredRelay = { id: this.nextId('rel'), ...record }
     this.store.recent = [full, ...this.store.recent].slice(0, MAX_RECENT_RECORDS)
   }
 
@@ -368,7 +384,7 @@ export class GuardEngine {
           ignoredKeys: Array.isArray(obj.ignoredKeys)
             ? obj.ignoredKeys.filter((x): x is string => typeof x === 'string')
             : [],
-          recent: Array.isArray(obj.recent) ? (obj.recent as RelayRecord[]).slice(0, MAX_RECENT_RECORDS) : [],
+          recent: Array.isArray(obj.recent) ? obj.recent.slice(0, MAX_RECENT_RECORDS) : [],
           logs: Array.isArray(obj.logs) ? (obj.logs as GuardLogEntry[]).slice(0, MAX_LOG_ENTRIES) : []
         }
       }
@@ -433,7 +449,7 @@ export class GuardEngine {
       metrics: { ...this.metrics },
       active: this.activeSessions.map((s) => ({ ...s })),
       finished: this.finishedSessions.map((s) => ({ ...s })),
-      recent: this.store.recent.map((r) => ({ ...r })),
+      recent: this.store.recent.map(({ pendingChat: _private, ...record }) => record),
       logs: this.store.logs.map((l) => ({ ...l })),
       workspaces: this.workspaces.map((w) => ({ ...w })),
       summary,
@@ -852,6 +868,7 @@ export class GuardEngine {
             const bound = rec.chatLaunchMarker
             exact = this.bindChatLaunch(rec, matched)
             if (exact && !bound) dirty = true
+            if (!exact && !bound && launchMarker && this.reviewChatRelay(rec, matched, launchMarker)) dirty = true
           }
           if (!!rec.viaLaunch !== launchBound) {
             rec.viaLaunch = launchBound
@@ -1179,25 +1196,42 @@ export class GuardEngine {
     this.store.chatLaunches[marker] = { chatId: receipt.chatId, workspaceId, path, at, chainCount }
   }
 
+  // Called only after the complete, unique host + rollout match. This is
+  // evidence of delivery, never authority to steer or inherit a chain.
+  private reviewChatRelay(rec: PersistedSessionState, row: RolloutCacheEntry, marker: string): boolean {
+    const matches = this.store.recent.filter(r => r.pendingChat?.marker === marker)
+    const record = matches[0]
+    const proof = record?.pendingChat
+    if (matches.length !== 1 || !proof || !uuid(marker) || !uuid(proof.chatId) ||
+        record.workspaceId !== rec.workspaceId || record.surface !== 'chat' || record.fallback ||
+        record.outcome !== 'needs_review' || record.handoffStatus !== 'CONTINUE' || record.relayedToTerminalId) return false
+    const thread = chatStartThread(rec, row, proof.path, proof.at)
+    if (!thread) return false
+    try {
+      if (this.desktop.linkedThread?.(proof.chatId, rec.lastState === 'done') !== thread) return false
+    } catch { return false }
+    record.outcome = 'relayed'
+    delete record.pendingChat
+    this.addLog('success', '已通过原生 Chat 启动标记和线程核对接力投递', record.project)
+    return true
+  }
+
   // The journal receipt can arrive well before the first provider event.
   // Never use a pane delta or a timestamp to guess which Chat got the task.
   private bindChatLaunch(rec: PersistedSessionState, row: RolloutCacheEntry): boolean {
     const marker = row.cursor.counting.launchId
-    const meta = row.meter.meta
     if (!marker || (rec.chatLaunchMarker && rec.chatLaunchMarker !== marker)) return false
     const p = this.store.chatLaunches[marker]
-    const start = Date.parse(meta?.timestamp ?? '')
-    if (!p || rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' || meta.otherProvider ||
-        (meta.sessionId && meta.sessionId !== meta.id) || !row.name.endsWith('-' + meta.id + '.jsonl') ||
-        !(start >= p.at - 2000 && start <= p.at + 120_000) || p.workspaceId !== rec.workspaceId ||
-        normalizePath(p.path) !== normalizePath(rec.workspacePath)) return false
+    if (!p || p.workspaceId !== rec.workspaceId) return false
+    const thread = chatStartThread(rec, row, p.path, p.at)
+    if (!thread) return false
     if (p.thread) {
-      if (p.thread !== meta.id || p.fileIdentity !== row.identity) return false
+      if (p.thread !== thread || p.fileIdentity !== row.identity) return false
     } else {
       try {
-        if (this.desktop.linkedThread?.(p.chatId) !== meta.id) return false
+        if (this.desktop.linkedThread?.(p.chatId) !== thread) return false
       } catch { return false }
-      p.thread = meta.id
+      p.thread = thread
       p.fileIdentity = row.identity
     }
     rec.chatLaunchMarker = marker
@@ -1485,7 +1519,7 @@ export class GuardEngine {
 
     const launchId = randomUUID()
     const launchAt = this.now()
-    let launched: LaunchReceipt
+    let launched: DesktopLaunch
     try {
       launched = await this.desktop.launch({
         workspaceId: rec.workspaceId,
@@ -1549,6 +1583,8 @@ export class GuardEngine {
       relayedToTerminalId: nextTerminalId,
       surface: launched.surface,
       fallback: launched.fallback,
+      pendingChat: launched.reviewableChat && launched.chatId && warning
+        ? { marker: launchId, chatId: launched.chatId, path: rec.workspacePath, at: launchAt } : undefined,
       chainCount: nextChain,
       completedAt: nowMs
     })
@@ -1682,7 +1718,7 @@ export class GuardEngine {
       model: this.settings.defaultModel, effort: this.settings.defaultEffort
     })
     this.rememberChat(launched, launchId, launchAt, workspaceId, path, 0)
-    const { instance, chatId: _privateChatId, ...receipt } = launched
+    const { instance, chatId: _privateChatId, reviewableChat: _review, ...receipt } = launched
     if (instance && launched.terminalId && launched.promptDelivered && launched.terminalCreated) {
       const key = 'term:' + launched.terminalId
       const existing = this.store.sessions[key]
