@@ -11,7 +11,6 @@ import {
   Collapsible,
   EmptyState,
   Heading,
-  Grid,
   IconButton,
   Input,
   List,
@@ -154,11 +153,14 @@ const complianceOpenAtom = atom('complianceOpen', false, { persist: 'plugin' })
 const complianceSinceAtom = atom('complianceSince', 0, { persist: 'plugin' })
 const strictOpenAtom = atom(false)
 const showAllReviews = atom(false)
+const settingsOpen = atom('settingsOpen', false, { persist: 'plugin' })
+const fullCards = atom('fullCards', false, { persist: 'plugin' })
+const filterOpen = atom(false)
 const helpOpen = atom(false)
 const windowFilter = atom('all')
 const windowQuery = atom('')
 const expandedWindow = atom<string | null>(null)
-const COMPACT_AT = 5
+const FILTER_AT = 5
 const PAGE_SIZE = 40
 const windowPage = atom(0)
 
@@ -183,10 +185,12 @@ function applySnapshot(snap: GuardSnapshot): void {
   if (form && !snap.active.some(s => s.canBind && windowIdentity(s) === form.identity))
     set(bindingAtom, null)
   const expanded = read(expandedWindow)
-  const compact = snap.active.length + snap.finished.length >= COMPACT_AT
-  if (expanded && (!compact || ![...snap.active, ...snap.finished].some(s => windowIdentity(s) === expanded)))
+  if (expanded && ![...snap.active, ...snap.finished].some(s => windowIdentity(s) === expanded))
     set(expandedWindow, null)
-  if (!compact) resetFilters()
+  if (snap.active.length + snap.finished.length < FILTER_AT) {
+    resetFilters()
+    set(filterOpen, false)
+  }
   set(snapshotAtom, snap)
   set(loadingAtom, false)
   if (!snap.settings.enabled || !snap.settings.autoRelay) set(approvedPlan, false)
@@ -238,7 +242,57 @@ async function changeOption(key: 'language' | 'autoRelay' | 'launchSurface' | 'm
   }
 }
 
-async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' | 'locate' | 'dismiss') {
+// Navigation is a one-off, user-initiated operation. Do not replace a guard
+// warning or put its result in the persistent monitor/error area.
+const locationAtom = atom<{
+  identity: string; tag: string; review: boolean; time: string; message: string
+} | null>(null)
+let locationTimer: ReturnType<typeof setTimeout> | undefined
+let locationEpoch = 0
+
+function clearLocation() {
+  locationEpoch++
+  if (locationTimer !== undefined) clearTimeout(locationTimer)
+  set(locationAtom, null)
+}
+
+async function locateWindow(item: MonitoredSession, tag: string, review = false) {
+  if (read(busyKeyAtom)) return
+  clearLocation()
+  const epoch = locationEpoch
+  set(busyKeyAtom, item.key)
+  const identity = windowIdentity(item)
+  const time = new Date().toTimeString().slice(0, 8)
+  let result
+  try {
+    result = await plugin.request('guard.locate', windowRef(item))
+  } catch {
+    result = { focused: false, message: t('定位结果未知，请核对会话后再粘贴。') }
+  } finally { set(busyKeyAtom, null) }
+  if (epoch !== locationEpoch) return
+  set(locationAtom, { identity, tag, review, time, message: result.message })
+  locationTimer = setTimeout(() => {
+    if (epoch === locationEpoch) set(locationAtom, null)
+  }, result.focused ? 5000 : 10000)
+}
+
+function locationResult(item: MonitoredSession, review = false) {
+  const note = read(locationAtom)
+  if (!note || note.review !== review || note.identity !== windowIdentity(item)) return null
+  const action = item.terminalId ? t('定位终端') : t('定位 Chat')
+  return (
+    <Box background="muted" radius="sm" padding="xs" minWidth={0} gap="none">
+      <Row align="center" justify="between" gap="xs">
+        <Text size="xs" weight="semibold">{action} · {note.time}</Text>
+        <IconButton icon="close" size="xs" variant="ghost" label={t('关闭定位结果')} onPress={clearLocation} />
+      </Row>
+      <Text size="xs" muted truncate>{note.tag} · {item.project}</Text>
+      <Text size="xs">{note.message}</Text>
+    </Box>
+  )
+}
+
+async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' | 'dismiss') {
   if (read(busyKeyAtom)) return
   const { key, stateStartedAt } = item
   const ref = windowRef(item)
@@ -258,9 +312,6 @@ async function windowAction(item: MonitoredSession, action: 'prepare' | 'bind' |
       const snap = await plugin.request('guard.bindCli', { ticket: form.ticket, thread: form.thread.trim() })
       applySnapshot(snap)
       set(actionNoticeAtom, { message: t('已核验本轮任务，请查看当前刹车状态') })
-    } else if (action === 'locate') {
-      const result = await plugin.request('guard.locate', ref)
-      set(actionNoticeAtom, { message: result.message, warning: !result.focused })
     } else {
       applySnapshot(await plugin.request('guard.dismissFollowUp', ref))
     }
@@ -381,6 +432,7 @@ async function clearHistory(): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
+    { dispose: () => { locationEpoch++; clearTimeout(locationTimer) } },
     plugin.on('guard.updated', (snap) => {
       applySnapshot(snap)
     })
@@ -548,37 +600,41 @@ function overview(metrics: GuardSnapshot['metrics']) {
   const scope = since ? t('起点后 {0} 场', counted + unknown) : t('本地近 {0} 场', counted + unknown)
   const note = unknown ? t('{0} 场存疑未计', unknown) : counted > 0 && counted < 5 ? t('样本较少') : t('按当前规则估算')
   const columns = [
-    [t('缓存命中'), metrics?.cachePct == null ? '—' : metrics.cachePct + '%', t('输入占比')],
-    [t('平均输出'), speed == null ? '—' : speed >= 10000 ? '≥10k' : speed.toFixed(speed >= 100 ? 0 : 1), 'tokens/s']
+    [t('缓存命中'), metrics?.cachePct == null ? '—' : metrics.cachePct + '%'],
+    [t('输出 t/s'), speed == null ? '—' : speed >= 10000 ? '≥10k' : speed.toFixed(speed >= 100 ? 0 : 1)]
   ]
   return (
-    <Box padding="xs" gap="xs" border radius="md" background="card" minWidth={0}>
-      <Grid columns={3} gap="none">
-        {columns.map(([label, value, detail]) => (
-          <Box key={label} gap="none" align="center" justify="center" minWidth={0}>
-            <Text size="xs" muted>{label}</Text>
-            <Text size="md" weight="semibold">{value}</Text>
-            <Text size="xs" muted>{detail}</Text>
-          </Box>
-        ))}
-        <List label={open ? t('收起合规明细') : t('展开合规明细')}>
-          <ListItem onPress={() => update(complianceOpenAtom, (value) => !value)}>
-            <Box gap="none" align="center" minWidth={0} grow>
+    <Box minWidth={0} gap="xs">
+      <List label={open ? t('收起合规明细') : t('展开合规明细')}>
+        <ListItem onPress={() => update(complianceOpenAtom, value => !value)}>
+          <Box grow minWidth={0} columns={3} gap="none" width="100%">
+            {columns.map(([label, value]) => (
+              <Box key={label} gap="none" align="center" minWidth={0}>
+                <Text size="xs" muted>{label}</Text>
+                <Text size="sm" weight="semibold">{value}</Text>
+              </Box>
+            ))}
+            <Box gap="none" align="center" minWidth={0}>
               <Row gap="none" align="center">
-                <Text size="xs" tone="accent">{t('估算合规')}</Text>
+                <Text size="xs" tone="accent">{t('估算达标')}</Text>
                 <Text size="xs" tone="accent">{open ? '▴' : '▾'}</Text>
               </Row>
-              <Text size="md" weight="semibold">{percent === null ? '—' : percent + '%'}</Text>
-              <Text size="xs" muted>{counted ? t('{0}/{1} 场', passed, counted) : unknown ? t('全部存疑') : since ? t('等待新场次') : t('近 {0} 场', RECENT_LIMIT)}</Text>
+              <Text size="sm" weight="semibold">{percent === null ? '—' : percent + '%'}</Text>
             </Box>
-          </ListItem>
-        </List>
-      </Grid>
-      {metrics?.total || since ? (
-        <Box align="center"><Text size="xs" muted>{`${scope} · ${note}`}</Text></Box>
+          </Box>
+        </ListItem>
+      </List>
+      {open ? (
+        <Box padding="xs" gap="xs" border radius="md" background="card" minWidth={0}>
+          <Text size="xs" muted>{t('缓存命中')} · {t('输入占比')} / {t('平均输出')} · tokens/s</Text>
+          <Row justify="between" align="center" wrap>
+            <Text size="sm" weight="semibold">{t('估算合规')}</Text>
+            <Text size="xs" muted>{counted ? t('{0}/{1} 场', passed, counted) : unknown ? t('全部存疑') : since ? t('等待新场次') : t('近 {0} 场', RECENT_LIMIT)}</Text>
+          </Row>
+          {metrics?.total || since ? <Text size="xs" muted>{scope} · {note}</Text> : null}
+          {complianceDetails(metrics, stats, since)}
+        </Box>
       ) : null}
-      {open ? <Separator /> : null}
-      {open ? <Box padding="xs">{complianceDetails(metrics, stats, since)}</Box> : null}
     </Box>
   )
 }
@@ -632,13 +688,12 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
     <Box key={item.key} minWidth={0} gap="none" paddingY="xs">
       <Row gap="xs" align="center">
         <Box minWidth={0} grow shrink>
-          <Text size="sm" weight="semibold" truncate>{item.project}{item.branch ? ' / ' + item.branch : ''}</Text>
+          <Text size="sm" weight="semibold" truncate={!open}>{item.project}{item.branch ? ' / ' + item.branch : ''}</Text>
         </Box>
-        <Text size="xs" muted>{tag}</Text>
         {!open && !item.detached && (item.terminalId || item.sessionId) ? (
           <IconButton label={t('定位 {0} {1}', item.project, tag)} icon={item.terminalId ? 'terminal' : 'search'}
-            tooltip={t('核对并定位原窗口，不发送消息')} variant="ghost" size="xs"
-            disabled={!!busyKey} onPress={() => windowAction(item, 'locate')} />
+            tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')} variant="ghost" size="xs"
+            disabled={!!busyKey} onPress={() => locateWindow(item, tag)} />
         ) : null}
         <IconButton label={t('{0}窗口 {1} {2}', open ? t('收起') : t('展开'), item.project, tag)}
           icon={open ? 'collapse' : 'expand'} variant="ghost" size="xs"
@@ -653,11 +708,15 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
         </Stack>
       ) : (
         <Stack gap="none">
-          <Row align="center" gap="xs" wrap>
-            <Text size="xs" tone={tone} weight="medium">{status}</Text>
-            {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
-            {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Row align="center" gap="xs" wrap>
+              <Text size="xs" tone={tone} weight="medium">{status}</Text>
+              {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
+              {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
+            </Row>
+            <Box shrink={false}><Text size="xs" muted>{tag}</Text></Box>
           </Row>
+          {item.chain ? chainControls(item, settings) : null}
           {review.unknown || item.binding === 'unknown' ? <Text size="xs" muted>{t('进度待核对')}</Text> : (
             <Box columns={2} gap="sm" minWidth={0} width="100%">
               {meter(rounds, risk.rounds)}
@@ -666,6 +725,7 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
           )}
           {(item.closing || item.health === 'stalled') && item.healthReason ? <Text size="xs" muted>{item.healthReason}</Text> : null}
           {review.compactIssues.length ? <Text size="xs" tone={tone}>{review.compactIssues.join(' · ')}</Text> : null}
+          {locationResult(item)}
         </Stack>
       )}
       <Separator />
@@ -678,6 +738,7 @@ function compactWindows(items: MonitoredSession[], settings: GuardSettings, busy
   const filter = read(windowFilter)
   const query = read(windowQuery)
   const needle = query.trim().toLowerCase()
+  const filtered = filter !== 'all' || !!needle
   const rows = items.sort((a, b) => compareWindows(a, b, settings)).map(item => {
     const tag = tags.get(item)!
     const review = windowReview(item, settings.language)
@@ -699,23 +760,25 @@ function compactWindows(items: MonitoredSession[], settings: GuardSettings, busy
   const follow = rows.filter(r => needsFollowUp(r.item)).length
   return (
     <Box gap="xs" minWidth={0}>
-      <Box direction="column" align="stretch" width="100%" minWidth={0} gap="xs">
-        <Select label={t('窗口筛选')} labelHidden value={filter}
-          options={[
-            { value: 'all', label: t('全部窗口 ({0})', rows.length) },
-            { value: 'attention', label: t('待核对 ({0})', rows.filter(r => r.attention).length) },
-            { value: 'active', label: t('未结束') }, { value: 'finished', label: t('已结束') },
-            { value: 'follow', label: t('待跟进 ({0})', follow) },
-            { value: 'chat', label: t('原生 Chat') }, { value: 'cli', label: t('CLI 终端') }
-          ]} onChange={value => { set(windowFilter, value); set(windowPage, 0) }} />
-        <Input label={t('搜索窗口')} labelHidden type="search" maxLength={80} placeholder={t('项目、标识或模型')}
-          value={query} onChange={value => { set(windowQuery, value); set(windowPage, 0) }} />
-      </Box>
-      {filter !== 'all' || query || hidden || pages > 1 ? (
+      {items.length >= FILTER_AT && read(filterOpen) ? (
+        <Box direction="column" align="stretch" width="100%" minWidth={0} gap="xs">
+          <Select label={t('窗口筛选')} labelHidden value={filter}
+            options={[
+              { value: 'all', label: t('全部窗口 ({0})', rows.length) },
+              { value: 'attention', label: t('待核对 ({0})', rows.filter(r => r.attention).length) },
+              { value: 'active', label: t('未结束') }, { value: 'finished', label: t('已结束') },
+              { value: 'follow', label: t('待跟进 ({0})', follow) },
+              { value: 'chat', label: t('原生 Chat') }, { value: 'cli', label: t('CLI 终端') }
+            ]} onChange={value => { set(windowFilter, value); set(windowPage, 0) }} />
+          <Input label={t('搜索窗口')} labelHidden type="search" maxLength={80} placeholder={t('项目、标识或模型')}
+            value={query} onChange={value => { set(windowQuery, value); set(windowPage, 0) }} />
+        </Box>
+      ) : null}
+      {filtered || hidden || pages > 1 ? (
         <Row align="center" justify="between" gap="xs" wrap>
           <Text size="xs" muted>{t('本页 {0} · 匹配 {1} / {2}', shown.length, matches.length, rows.length)}</Text>
           {hidden ? <Text size="xs" tone="danger">{t('未显示 {0} 个高风险窗口', hidden)}</Text> : null}
-          {filter !== 'all' || query ? <Button size="xs" variant="outline" onPress={resetFilters}>{t('清除筛选')}</Button> : null}
+          {filtered ? <Button size="xs" variant="outline" onPress={resetFilters}>{t('清除筛选')}</Button> : null}
         </Row>
       ) : null}
       {pages > 1 ? (
@@ -763,13 +826,14 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: 
             <Text size="xs" muted>{tags.get(item)}</Text>
             {(item.terminalId || item.sessionId) && !item.detached ? (
               <IconButton icon={item.terminalId ? 'terminal' : 'search'} variant="ghost" size="xs"
-                label={t('定位待核对窗口 {0} {1}', item.project, tags.get(item))} tooltip={t('核对并定位原窗口，不发送消息')}
-                onPress={() => windowAction(item, 'locate')} />
+                label={t('定位待核对窗口 {0} {1}', item.project, tags.get(item))} tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')}
+                disabled={!!read(busyKeyAtom)} onPress={() => locateWindow(item, tags.get(item) ?? windowTag(item), true)} />
             ) : null}
           </Row>
           <Text size="xs" tone={urgent ? 'danger' : 'warning'}>
             {[stateShortLabel(item), ...(item.binding === 'observed' ? [t('估算')] : []), ...issues].join(' · ')}
           </Text>
+          {locationResult(item, true)}
         </Box>
       ))}
       {rows.length > 3 ? (
@@ -966,10 +1030,10 @@ function renderSessionCard(
             <IconButton
               icon={item.terminalId ? 'terminal' : 'search'}
               label={t('定位 {0} {1}', item.project, tag)}
-              tooltip={t('核对并定位原窗口，不发送消息')}
+              tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')}
               size="xs"
               variant="ghost"
-              onPress={() => windowAction(item, 'locate')}
+              disabled={!!busyKey} onPress={() => locateWindow(item, tag)}
             />
           ) : null}
           {item.hasHandoff ? (
@@ -983,9 +1047,9 @@ function renderSessionCard(
             />
           ) : null}
           {done && !item.detached ? (
-            <Button size="xs" variant="outline" disabled={isBusy}
-              tooltip={item.terminalId ? t('核对并聚焦原终端') : t('在 Orca 工作区内核对并选择唯一的原 Chat 标签')}
-              onPress={() => windowAction(item, 'locate')}>{item.terminalId ? t('定位终端') : t('定位 Chat')}</Button>
+            <Button size="xs" variant="outline" disabled={!!busyKey}
+              tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')}
+              onPress={() => locateWindow(item, tag)}>{item.terminalId ? t('定位终端') : t('定位 Chat')}</Button>
           ) : null}
           {item.followUp ? (
             <Button size="xs" variant="ghost" disabled={isBusy} tooltip={t('仅移除此条跟进，不关闭会话')}
@@ -1023,6 +1087,39 @@ function renderSessionCard(
           /> : null}
         </Row>
       </Row>
+      {locationResult(item)}
+    </Box>
+  )
+}
+
+function recentRelays(recent: RelayRecord[]) {
+  if (!recent.length) return null
+  const open = read(recentOpenAtom)
+  return (
+    <Box gap="none" minWidth={0}>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" weight="semibold">{t('最近接力记录 ({0})', recent.length)}</Text>
+        <Button size="xs" variant="ghost" onPress={() => set(recentOpenAtom, !open)}>
+          {open ? t('收起记录') : t('全部记录')}
+        </Button>
+      </Row>
+      {open ? (
+        <Box gap="xs" maxHeight={232} scroll="y" minWidth={0}>
+          {recent.map(renderRecentRow)}
+          <Row justify="end">
+            <Button size="xs" variant="ghost" onPress={() => void clearHistory()}>{t('清空历史')}</Button>
+          </Row>
+        </Box>
+      ) : recent.slice(0, 2).map(rec => {
+        const meta = outcomeMeta(rec.outcome)
+        return (
+          <Row key={rec.id} align="center" gap="xs">
+            <Box grow shrink minWidth={0}><Text size="xs" truncate>{rec.project}</Text></Box>
+            <Text size="xs" weight="medium" tone={meta.tone}>{meta.label}</Text>
+            <RelativeTime at={rec.completedAt} format="short" muted />
+          </Row>
+        )
+      })}
     </Box>
   )
 }
@@ -1033,12 +1130,10 @@ function renderRecentRow(rec: RelayRecord) {
   return (
     <Box key={rec.id} padding="xs" gap="none" border radius="sm" background="muted">
       <Row justify="between" align="center" gap="xs">
-        <Text size="xs" weight="medium" truncate>
-          {rec.project}
-        </Text>
+        <Box grow shrink minWidth={0}><Text size="xs" weight="medium">{rec.project}</Text></Box>
         <Badge tone={meta.tone}>{meta.label}</Badge>
       </Row>
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
           {rec.surface === 'chat' ? 'Chat · ' : rec.fallback ? t('降级 CLI · ') : ''}{rec.rounds}{t('轮 ·')}{ctxK}K{rec.chainCount > 0 ? t(' · 第{0}次接力', rec.chainCount) : ''}
         </Text>
@@ -1093,7 +1188,6 @@ export default function Panel() {
   const showNewTask = read(showNewTaskAtom)
   const selectedWorkspace = read(selectedWorkspaceAtom) ?? ''
   const launching = read(launchingAtom)
-  const recentOpen = read(recentOpenAtom)
   const logsOpen = read(logsOpenAtom)
 
   const settings = snapshot?.settings ?? DEFAULT_SETTINGS
@@ -1102,7 +1196,9 @@ export default function Panel() {
   const finished = snapshot?.finished ?? []
   const windows = [...active, ...finished]
   const { activeCount, finishedCount, ignoredCount } = windowCounts(windows)
-  const compact = windows.length >= COMPACT_AT
+  const canFilter = windows.length >= FILTER_AT
+  const compact = canFilter || !read(fullCards)
+  const filtered = read(windowFilter) !== 'all' || !!read(windowQuery).trim()
   const tags = windowTags(windows)
   const pending = finished.filter(needsFollowUp)
   const notices = finished.filter(s => !needsFollowUp(s))
@@ -1145,9 +1241,8 @@ export default function Panel() {
   }))
 
   return (
-    <Stack gap="sm">
-      {/* Top master control bar */}
-      <Box padding="sm" gap="xs" border radius="md" background="card" minWidth={0}>
+    <Stack gap="xs">
+      <Box gap="none" minWidth={0}>
         <Row justify="between" align="center" gap="xs" wrap>
           <Row gap="xs" align="center" wrap>
             <Heading level={3}>{t('Codex 守护')}</Heading>
@@ -1174,44 +1269,48 @@ export default function Panel() {
           </Row>
         </Row>
 
-        <Box columns={1} width="100%" minWidth={0} align="stretch" gap="xs">
-          <Select label={t('语言 / Language')} value={settings.language}
-            options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'en', label: 'English' }]}
-            onChange={v => void changeOption('language', v === 'en' ? 'en' : 'zh-CN')} />
-          <Switch label={t('自动守护')} checked={settings.enabled}
-            onChange={v => void toggleEnabled(v)} />
-          <Switch label={t('自动开窗接力')} checked={settings.autoRelay} disabled={!settings.enabled}
-            onChange={v => void changeOption('autoRelay', v)} />
-          <Switch label={t('优先原生 Chat')} checked={settings.launchSurface === 'chat'}
-            onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
-          <Switch label={t('手机端窗口摘要')} checked={settings.mobileReport}
-            onChange={v => void changeOption('mobileReport', v)} />
-        </Box>
+        <Collapsible title={t('守护设置 / Settings')} open={read(settingsOpen)}
+          onChange={value => set(settingsOpen, value)}>
+          {read(settingsOpen) ? (
+            <Stack gap="xs">
+              <Box columns={1} width="100%" minWidth={0} align="stretch" gap="xs">
+                <Select label={t('语言 / Language')} value={settings.language}
+                  options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'en', label: 'English' }]}
+                  onChange={v => void changeOption('language', v === 'en' ? 'en' : 'zh-CN')} />
+                <Switch label={t('自动守护')} checked={settings.enabled}
+                  onChange={v => void toggleEnabled(v)} />
+                <Switch label={t('自动开窗接力')} checked={settings.autoRelay} disabled={!settings.enabled}
+                  onChange={v => void changeOption('autoRelay', v)} />
+                <Switch label={t('优先原生 Chat')} checked={settings.launchSurface === 'chat'}
+                  onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
+                <Switch label={t('手机端窗口摘要')} checked={settings.mobileReport}
+                  onChange={v => void changeOption('mobileReport', v)} />
+              </Box>
+              <Collapsible title={t('规则与路径')} open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
+                <Stack gap="xs">
+                  <Text size="xs">{t('警戒线 · {0} 轮或 {1}K · 每链最多 {2} 次', settings.warningRounds, settings.warningTokensK, settings.maxRelaysPerChain)}</Text>
+                  <Text size="xs" muted>{t('接力优先沿用原模型和档位。严格模型固定 xhigh。')}</Text>
+                  <Text size="xs" muted>{settings.launchSurface === 'chat' ? t('优先原生 Chat，手机可对话') : t('新窗口用 CLI')}</Text>
+                  <Text size="xs" muted>{t('连续任务 · {0} 轮或 {1}K 收尾，严格续窗至少 16 轮', Math.min(65, settings.warningRounds), Math.min(150, settings.warningTokensK))}</Text>
+                  <Text size="xs" muted>{t('本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整')}</Text>
+                  <Text size="xs" muted>{t('严格会话续发 · 85 轮或 225K 仅再提醒一次')}</Text>
+                  <Text size="xs" muted>{t('通用模型无轮数限制。所有模型达到 250K 后停止投递。')}</Text>
+                  {snapshot?.mobile === 'ready' ? (
+                    <Stack gap="none">
+                      <Text size="xs" muted>{t('手机摘要 · Codex Relay Guard / Status.md')}</Text>
+                      <Text size="xs" muted>{t('提醒 Alerts.md · 接力 Relays.md')}</Text>
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Collapsible>
+            </Stack>
+          ) : null}
+        </Collapsible>
         {!settings.defaultModel ? <Text size="xs" tone="warning">{t('默认模型 ID 无效')}</Text> : null}
         {snapshot?.mobile === 'partial' ? <Text size="xs" tone="warning">{t('Status.md 可用，请检查提醒或接力文件')}</Text> :
           snapshot?.mobile === 'error' ? <Text size="xs" tone="warning">{t('手机摘要更新失败，请核对目录和文件')}</Text> :
           snapshot?.mobile === 'missing' ? <Text size="xs" muted>{t('手机摘要 · 尚未添加专用文件夹')}</Text> : null}
-        <Collapsible title={t('规则与路径')} open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
-          <Stack gap="xs">
-            <Text size="xs">{t('警戒线 · {0} 轮或 {1}K · 每链最多 {2} 次', settings.warningRounds, settings.warningTokensK, settings.maxRelaysPerChain)}</Text>
-            <Text size="xs" muted>{t('接力优先沿用原模型和档位。严格模型固定 xhigh。')}</Text>
-            <Text size="xs" muted>{settings.launchSurface === 'chat' ? t('优先原生 Chat，手机可对话') : t('新窗口用 CLI')}</Text>
-            <Text size="xs" muted>{t('连续任务 · {0} 轮或 {1}K 收尾，严格续窗至少 16 轮', Math.min(65, settings.warningRounds), Math.min(150, settings.warningTokensK))}</Text>
-            <Text size="xs" muted>{t('本地参考 · 用户角色 ≥2，助手 15–100 轮，编程工具返回完整')}</Text>
-            <Text size="xs" muted>{t('严格会话续发 · 85 轮或 225K 仅再提醒一次')}</Text>
-            <Text size="xs" muted>{t('通用模型无轮数限制。所有模型达到 250K 后停止投递。')}</Text>
-            {snapshot?.mobile === 'ready' ? (
-              <Stack gap="none">
-                <Text size="xs" muted>{t('手机摘要 · Codex Relay Guard / Status.md')}</Text>
-                <Text size="xs" muted>{t('提醒 Alerts.md · 接力 Relays.md')}</Text>
-              </Stack>
-            ) : null}
-          </Stack>
-        </Collapsible>
       </Box>
-
-      {overview(snapshot?.metrics)}
-      {!compact ? reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings, tags) : null}
 
       {/* Quick launch new relay-aware Codex task */}
       {showNewTask ? (
@@ -1300,16 +1399,26 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {/* Active Codex windows stream */}
-      <Row justify="between" align="center" wrap>
-        <Text size="xs" weight="semibold" muted>
+      {overview(snapshot?.metrics)}
+      {recentRelays(recent)}
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" weight="semibold">
           {t('活跃 {0} · 已结束 {1}', activeCount, finishedCount)}
+          {ignoredCount ? ' · ' + t('其中忽略 {0}', ignoredCount) : ''}
         </Text>
-        <Text size="xs" muted>
-          {[ignoredCount ? t('其中忽略 {0}', ignoredCount) : '',
-            t('{0} 轮 / {1}K', settings.warningRounds, settings.warningTokensK)].filter(Boolean).join(' · ')}
-        </Text>
+        {canFilter ? (
+          <Button size="xs" icon="filter" variant={filtered ? 'outline' : 'ghost'}
+            tone={filtered ? 'accent' : 'neutral'} onPress={() => update(filterOpen, value => !value)}>
+            {read(filterOpen) ? t('收起筛选') : filtered ? t('已筛选') : t('筛选')}
+          </Button>
+        ) : windows.length ? (
+          <Button size="xs" variant="ghost" onPress={() => update(fullCards, value => !value)}>
+            {compact ? t('展开卡片') : t('紧凑列表')}
+          </Button>
+        ) : null}
       </Row>
+      {!compact ? reviewList([...active, ...finished.filter(s => !s.followUp || windowReview(s).urgent)], settings, tags) : null}
 
       {loading && !snapshot ? (
         <Box padding="md" align="center">
@@ -1356,25 +1465,6 @@ export default function Panel() {
 
       <Separator />
 
-      {/* Bottom collapsible sections: Recent relays & Key logs */}
-      <Collapsible
-        title={t('最近接力记录 ({0})', recent.length)}
-        open={recentOpen}
-        onChange={(open) => set(recentOpenAtom, open)}
-      >
-        {recent.length === 0 ? (
-          <Text size="xs" muted>
-            {t('暂无自动接力或结束交接记录。')}</Text>
-        ) : (
-          <Stack gap="xs">
-            {recent.slice(0, 8).map((rec) => renderRecentRow(rec))}
-            <Row justify="end">
-              <Button size="xs" variant="ghost" onPress={() => void clearHistory()}>
-                {t('清空历史')}</Button>
-            </Row>
-          </Stack>
-        )}
-      </Collapsible>
 
       <Collapsible
         title={t('关键事件日志 ({0})', logs.length)}

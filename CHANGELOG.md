@@ -1,5 +1,35 @@
 # Changelog · 版本变更
 
+## [0.11.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.11.0)
+
+### Community directory review and quick start
+
+- Start new installations with automatic protection and successor launches off. Preserve explicit settings on upgrade.
+- Limit Chat navigation to opening the workspace via the host. Remove desktop UI automation. Show short-lived, dismissible results on the target row.
+- Resolve the running local or community installation when opening the panel. Clarify the unofficial community status and add quick starts in both languages.
+
+### Sidebar monitoring
+
+- Make Simplified Chinese the default homepage, retain an English landing page and document GitHub installation, updates and local rollback.
+
+- See two recent relay outcomes above a risk-first window list. Open **Show all** for up to 30 records with handoff links.
+- Open **Settings / 守护设置** for language, the four switches, rules and report paths. Select the compact metrics row for compliance details.
+- Expand individual rows or switch to **Full cards** with one to four windows. From five windows, **Filter** reveals separate filter and search fields. Hidden high-risk counts and **Clear filters** stay visible.
+- Keeps the same 12 host settings, two worker preferences and eight capabilities. No changes to scanning, guard thresholds or relay decisions.
+
+### 中文摘要
+
+- 新装默认只读监控，自动守护与自动开窗接力均需手动开启。同一副本升级保留显式设置。
+- 移除桌面自动化。定位 Chat 仅通过宿主打开工作区，请手动核对目标标签。定位反馈随卡片显示，可关闭并自动消退。
+- 打开侧栏兼容本地和社区安装，补充非官方声明与中英文快速上手。
+- 默认首页改为简体中文，保留英文首页，新增项目徽章、GitHub 直装、升级和回退说明。
+- 最近两条接力结果移至窗口上方，点“全部记录”可查看最多 30 条历史和交接文件入口。
+- “守护设置 / Settings”收纳语言、四个开关和规则与路径。点击统计摘要查看合规明细。
+- 默认按风险展示紧凑列表。1～4 个窗口可切换完整卡片，5 个及以上按需展开筛选和搜索。隐藏的高风险数量和清除筛选入口持续可见。
+- 保留 12 项宿主设置、2 项 Worker 偏好和 8 项权限，扫描、守护阈值与接力判定保持不变。
+
+[Compare with 0.10.0](https://github.com/JensenHeDev/codex-relay-guard/compare/v0.10.0...v0.11.0)
+
 ## [0.10.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.10.0)
 
 ### Monitoring and handoffs

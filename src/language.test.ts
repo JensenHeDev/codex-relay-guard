@@ -9,7 +9,8 @@ import { SECTIONS_EN } from './english-prompts'
 import { normalizeSettings } from './monitor'
 import { translator } from './messages'
 
-const english = { ...DEFAULT_SETTINGS, language: 'en' as const }
+const optedIn = { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true }
+const english = { ...optedIn, language: 'en' as const }
 const marker = '22222222-2222-4222-8222-222222222222'
 const target = { model: 'gpt-6.3-astra', effort: 'xhigh' as const }
 
@@ -26,7 +27,7 @@ test('only English is opt-in and interpolation preserves model and project value
   assert.equal(translator('en')('定位 {0} {1}', '本机项目 {1}', 'T6'), 'Locate 本机项目 {1} T6')
 })
 
-for (const cfg of [DEFAULT_SETTINGS, english]) {
+for (const cfg of [optedIn, english]) {
   test('launch, audit, grant and brake recognition in ' + cfg.language, () => {
     const mark = (s: string) => markedPrompt(marker, s, cfg.language)
     const relay = mark(buildRelayLaunchPrompt('demo', cfg, target))
@@ -61,7 +62,7 @@ for (const cfg of [DEFAULT_SETTINGS, english]) {
 }
 
 test('a language switch accepts a complete English stage with evidence but rejects mixed or reordered headings', () => {
-  const c = newChain('ws', '/demo', null, 'demo', target, 'A\nB', DEFAULT_SETTINGS, 1000, 'before')
+  const c = newChain('ws', '/demo', null, 'demo', target, 'A\nB', optedIn, 1000, 'before')
   const body = ['# demo 1/2 DONE', '<!-- codex-relay-guard: ' + c.marker + ' -->', '<!-- guard-check: passed -->',
     ...SECTIONS_EN.map(x => '## ' + x + '\ncomplete work')].join('\n')
   const check = (value: string) => advance(c, { body: value, hash: 'new', time: 1100 }, 1200, 24,

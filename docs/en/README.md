@@ -1,29 +1,46 @@
 # Using Codex Relay Guard
 
-[Home](../../README.md) · [中文指南](../zh-CN/README.md) · [Security](../../SECURITY.md) · [Build and verify](../../CONTRIBUTING.md)
+[Quick start](QUICKSTART.md) · [Home](../../README.en.md) · [中文指南](../zh-CN/README.md) · [Security](../../SECURITY.md) · [Build and verify](../../CONTRIBUTING.md)
 
 ## Installation and upgrades
 
-Follow the [ZIP installation steps](../../README.md#install-from-a-release). Use an empty directory for each version. A local folder install uses publisher `local`. A Git install uses the repository owner and can create a different plugin identity. Avoid running two copies against the same windows.
+Choose the GitHub route or the release ZIP. **If you already use a local folder, install the new ZIP over that copy.** Git installs use the repository owner as publisher. Folder installs use `local.codex-relay-guard`. Running both can duplicate stop requests, relays or reports. Before changing channels, let deliveries finish and disable the old copy. Uninstalling can delete preferences, history and delivery records. Separate plugin keys do not share data automatically.
+
+```powershell
+orca plugin install https://github.com/JensenHeDev/codex-relay-guard --json
+orca plugin list --json
+```
+
+Without a ref, Orca prefers the latest version tag. Verify publisher `JensenHeDev`, repository, version and [eight capabilities](../../SECURITY.md). For approval use the exact command in the current response. For subsequent updates, replace the placeholder with the installed `pluginKey` from the list.
+
+```powershell
+orca plugin update "<pluginKey>" --json
+```
+
+A version tag tracks newer tags. A branch follows its latest commit and a commit pin stays fixed. Verify the version and a single running worker after updating. Community listings can lag or be unavailable. Check the publisher and source. Catalog installs follow the catalog version. Avoid adding a second Git copy.
+
+Follow the [ZIP installation steps](../../README.en.md#install-from-a-release). Use an empty directory for each version. A local folder install uses publisher `local`. A Git install uses the repository owner and can create a different plugin identity. Avoid running two copies against the same windows.
 
 ```powershell
 orca plugin list --json
 orca plugin open local.codex-relay-guard --panel codex-relay-guard --json
 ```
 
-Check for version 0.10.0, a running worker and no development override. To pause all worker activity, use `orca plugin disable local.codex-relay-guard --json`. Re-enable through Settings or `orca plugin enable local.codex-relay-guard --json` after checking any approval request. Uninstalling can delete the plugin's private data. Retain the earlier [0.9.0 release](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.9.0) for rollback. Check open windows and stop active stage plans before changing versions.
+Check for version 0.11.0, a running worker and no development override. To pause all worker activity, use `orca plugin disable local.codex-relay-guard --json`. Re-enable through Settings or `orca plugin enable local.codex-relay-guard --json` after checking any approval request. Uninstalling can delete the plugin's private data. Retain the earlier [0.10.0 release](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.10.0) for rollback. Check open windows and wait for active stage plans and deliveries to finish before changing versions.
 
 The manifest targets Orca 1.4.300 and newer. This guide describes Windows desktop 1.4.329. Native Chat verification needs the local Windows index and a runtime with built-in SQLite. Keep the application and CLI on the same host. A local folder or worktree and readable Codex session logs are required. The plugin does not control WSL or remote workspaces.
 
 ## Settings
+
+**New installs start in monitoring mode.** Auto guard and Automatic relay are both off by default. Review active windows, then enable Auto guard in Settings for stop prompts. Also enable Automatic relay to allow verified successors. Upgrades of the same copy preserve explicitly saved choices. Unset switches default to off.
 
 The first setting in Orca is **界面与指令语言 / Language**. These are the twelve host settings.
 
 | Key | Default | Behavior |
 | --- | --- | --- |
 | `language` | `zh-CN` | Simplified Chinese or `en` for English |
-| `enabled` | on | Enables automatic stop requests and relays |
-| `autoRelay` | on | Allows verified successor launches |
+| `enabled` | off | Enables automatic stop requests and relays |
+| `autoRelay` | off | Allows verified successor launches |
 | `warningRounds` | 75 | Response threshold, 10–95 |
 | `warningTokensK` | 150 | Peak context threshold, 40–240 thousand tokens |
 | `stallMinutes` | 5 | Flag no progress after 2–60 minutes |
@@ -42,11 +59,15 @@ Switching languages preserves workspace selection, drafts and authorization. New
 
 **Active** counts all displayed windows whose host state is working, waiting or blocked. This includes stalled windows and ignored windows. Ignored is a subset of active and is excluded from the highest guarded usage and automatic interventions. **Finished** counts every displayed card whose host state is `done`, including pending verification, interruptions awaiting dismissal and follow-ups. Their sum is the full list size before filters. Healthy completions may leave the desktop list. The status bar tooltip uses the same counts. The review strip counts only its own subset. Historical samples have a separate denominator.
 
-With fewer than five cards, the review strip initially shows up to three entries. At five or more, use the stacked filter and search fields. Search project, branch, identifier, model or effort. The compact list shows up to 40 rows per page. Page size, match count and hidden high-risk warnings remain separate from the totals. Matching cards stay expanded across refreshes only while the same task is present.
+The **Settings / 守护设置** section starts closed. Open it for language, automatic protection, automatic relays, native Chat, mobile reports and the rules and paths section. The panel remembers this layout locally. Pause, invalid model and report errors remain visible when closed. Select the metrics row for sample counts, uncertain cases, the observation start and the strict comparison. Output is measured in tokens per second.
+
+**Recent relays** previews the two latest results when available. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
+
+Windows start in a compact, risk-first list. Expand one row for details. With one to four windows, **Full cards** restores the review strip and detailed cards. **Compact** returns to the list. This preference is remembered. At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
 
 Each compact row shows separate meters for assistant responses and context. A typical new task keeps initial target shortfalls inside the details. At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 150K threshold, 149,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
 
-- **Locate** checks the workspace, agent and available identity evidence before opening the original location. It sends no input. For Chat the worker may use Orca's local accessibility interface without a screenshot on that click only. Ambiguous or inaccessible tabs may leave only the workspace open.
+- **Locate Chat** verifies the workspace and session, then opens only the workspace. Orca 1.4.329 has no Host API to select a specific Chat tab. Another tab may still be active. Select the tab yourself and check the identifier and last task before pasting. **Locate terminal** requests focus for a verified terminal. Neither action sends input. Results show the action, time, project and short identifier on the originating row. Dismiss them manually or wait five seconds for a focused terminal and ten for other outcomes.
 - **Ignore** suspends automatic handling for the selected window. **Dismiss** removes a specific finished notice or follow-up. Neither closes a terminal. A fresh event or resumed task can change the card again.
 - Recent review records normally last five minutes. Ended interruptions without a follow-up remain for ten minutes after the last event. Identified shortfalls can persist after a tab closes or a worker restarts. Resume only for genuine work. Hard-limit sessions are excluded from follow-up.
 - A possible stall requires a uniquely matched, complete, open task in the working state. Input, actual response or reasoning events, tool activity and new usage advance the progress clock. Connection retries, generic warnings, metadata and duplicate cumulative snapshots do not. A verified unanswered input can already be stale at first scan. A task marker alone gets a full observation interval. Missing or ambiguous logs cannot establish a stall.

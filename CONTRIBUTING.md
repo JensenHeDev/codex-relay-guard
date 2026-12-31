@@ -33,12 +33,20 @@ Keep new text in `src/messages.ts` and add tests in both languages. Preserve wir
 新增文案请放在 `src/messages.ts`，同时覆盖中英文，保留协议标识与输入原文。检查不同窗口数、筛选、分页、展开身份和隐藏风险。组件树检查与真实截图分别验收。以下场景截图要求桌面已隐藏或最小化，不会启动第二套守护。
 
 ```powershell
-foreach ($scene in 'windows_6_start','windows_6_mixed','windows_6_start_en','windows_6_mixed_en') {
+foreach ($scene in 'dashboard','dashboard_en','settings_open','settings_open_en','history_full','windows_6_start','windows_6_mixed','windows_6_start_en','windows_6_mixed_en') {
   foreach ($theme in 'light','dark') {
     orca plugin shot . --scenario $scene --theme $theme --width 280 --out ".orca/shots/$scene-$theme.png" --json
   }
 }
 ```
+
+Use `dashboard` and `dashboard_en` at 280, 320, 340 and 400 px in both themes. Verify the rendered text and theme in each frame. For a like-for-like baseline, use the same synthetic fixture in a disposable copy of the v0.10.0 release. Compare the first project title's top edge at 320 px. It should move up by at least 35%, with two relay outcomes and three complete windows visible in the first 640 px.
+
+用 `dashboard` 和 `dashboard_en` 在上述四种宽度、两种主题下分别核对实际画面、语言和主题。将同一份合成场景放入临时解压的 v0.10.0 中进行对照。320 像素宽时，首个项目标题距顶部应减少至少 35%，前 640 像素内能看见两条接力结果和三个完整窗口。
+
+Run `python scripts/check-docs.py <clean-directory>` from the checkout for both exports. Install `markdown-it-py` and `Pillow` for this check. It validates local links, badge sources and image files offline.
+
+在仓库中对干净源码和解压包分别运行 `python scripts/check-docs.py <目录>`。该检查需要 `markdown-it-py` 和 `Pillow`，离线核对本地链接、徽章来源和图片。
 
 ## Package · 打包
 
@@ -48,11 +56,11 @@ From the Git checkout, review and stage release files, including any new source 
 
 ```powershell
 python scripts/package-release.py
-Get-FileHash .orca/releases/codex-relay-guard-0.10.0.zip -Algorithm SHA256
+Get-FileHash .orca/releases/codex-relay-guard-0.11.0.zip -Algorithm SHA256
 ```
 
 Extract into an empty directory and repeat the type, validate, inspect, test and check steps there. Verify the same eight capabilities and all documentation links. For installation, extract the ZIP a second time without adding dependencies or generated types. Review the exact installation response. Keep previous tags, archives and checksums unchanged.
 
 独立解压后重新生成类型，执行类型检查、校验、权限审查、测试和场景检查。核对 8 项权限与文档链接。正式安装使用另一个未经写入的解压副本。审批只使用本次安装响应给出的命令。保留旧标签、发行包与校验文件。
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Security](SECURITY.md)
+[简体中文](README.md) · [English](README.en.md) · [Security](SECURITY.md)

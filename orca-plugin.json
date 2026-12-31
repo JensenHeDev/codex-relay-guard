@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "icon": "assets/icon.png",
-  "description": "守护本机 Codex 的轮数、上下文和模型，支持原生 Chat 授权、按阶段连续接力、CLI 交接、快捷任务和手机摘要。 / Monitor local Codex windows, handoffs and authorized stages in Chat or CLI.",
+  "description": "非官方社区插件，不隶属于 OpenAI，也未获得 OpenAI 认可。监控本机 Codex，可选开启守护与接力。 / Unofficial community plugin, not affiliated with or endorsed by OpenAI. Monitor Codex with optional protection and relays.",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
@@ -79,16 +79,16 @@
       {
         "key": "enabled",
         "title": "启用全局自动守护 / Automatic protection",
-        "description": "关闭后仅保留只读监控，不自动发送刹车指令或开新窗接力。 / Turn off for read-only monitoring without automatic prompts or relays.",
+        "description": "默认只读监控。开启后可自动向已核实的窗口发送收尾指令。 / Monitor only by default. Enable to send automatic stop prompts to verified windows.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "autoRelay",
         "title": "自动开新窗接力 / Open successor windows",
         "description": "核实完成状态、交接和工具证据后续窗。连续任务需单独授权，支持自然完成和刹车交接。 / Check completion, handoff and tool evidence before opening. Stage plans need separate authorization.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "warningRounds",

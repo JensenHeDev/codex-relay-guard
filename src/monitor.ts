@@ -2449,10 +2449,8 @@ export class GuardEngine {
     if (!card.sessionId || !this.orca.host.has('workspace.open')) return missing
     const opened = await this.orca.host.call('workspace.open', { workspaceId: card.workspaceId })
     if (!opened?.opened || !current()) return missing
-    const focused = await this.desktop.focusChat?.(card.workspacePath, threadKey(card.sessionId).slice(7),
-      card.workspaceId, current, card.agentState).catch(() => false)
-    return focused ? { focused, message: this.t('已请求选中原 Chat 标签，请核对标题') } :
-      { focused: false, message: this.t('已打开工作区，未确认原 Chat 标签。请按卡片标题和会话标识核对。') }
+    // Orca can open the workspace, but does not expose native Chat selection.
+    return { focused: false, message: this.t('仅打开工作区，未选择 Chat 标签。请核对会话后再粘贴。') }
   }
 
   async dismissFollowUp(ref: WindowRef) {

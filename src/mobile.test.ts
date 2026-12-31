@@ -4,7 +4,7 @@ import { mobilePages } from './mobile-view'
 
 const now = 1_770_000_000_000
 const snapshot: GuardSnapshot = {
-  settings: DEFAULT_SETTINGS, updatedAt: now, lastError: null, active: [], finished: [], recent: [],
+  settings: { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true }, updatedAt: now, lastError: null, active: [], finished: [], recent: [],
   logs: [], workspaces: [], summary: { activeCount: 0, warningCount: 0, alertCount: 0, maxUsagePct: 0 }
 }
 
@@ -52,7 +52,7 @@ test('phone ranks by danger, then pressure, and leaves the complete list below t
 
 test('a stalled window is not labeled as running in either language', () => {
   for (const language of ['zh-CN', 'en'] as const) {
-    const { status, alerts } = mobilePages({ ...snapshot, settings: { ...DEFAULT_SETTINGS, language } },
+    const { status, alerts } = mobilePages({ ...snapshot, settings: { ...snapshot.settings, language } },
       [card('demo', { health: 'stalled' })], false)
     assert.ok(status.includes(language === 'en' ? 'Possible stall 1' : '疑似停滞 1'))
     assert.ok(!/运行中|Running ·/.test(status + alerts))

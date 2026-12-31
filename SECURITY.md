@@ -17,6 +17,8 @@ Codex Relay Guard runs as an Orca **trusted worker**. It has the local user's No
 
 ## Local data
 
+**New installs start in monitoring mode.** Auto guard and Automatic relay are both off by default. Review active windows, then enable Auto guard in Settings for stop prompts. Also enable Automatic relay to allow verified successors. Upgrades of the same copy preserve explicitly saved choices. Unset switches default to off. Locate Chat only calls host APIs to check identity and open a workspace. It cannot select tabs or send input.
+
 The worker reads local Codex JSONL records, including tool input and output for matching and check evidence. The historical cache stores derived state and pairing information. Private storage may include local paths, titles, branches, identifiers, alerts, follow-ups and the current stage plan. When a chain finishes or pauses, stage text in its saved plan is replaced by stage numbers. The original prompt may remain in Orca, Codex logs or local process arguments.
 
 Chat verification reads identity metadata from the Windows Orca index in read-only mode. The worker uses the local Orca CLI to launch tasks and steer verified turns. Messages submitted to an agent are handled under the agent provider's own data policy. Guard does not operate a network service, proxy requests or query online compliance scores. A file named `HANDOFF.md` can contain sensitive work. Exclude it from public commits.
@@ -24,6 +26,8 @@ Chat verification reads identity metadata from the Windows Orca index in read-on
 Paired phone reports expose short project and branch names, task state and usage in a registered local folder. Disable reports and verify all three pages are redacted before removing the folder, uninstalling or downgrading. Never enter credentials or confidential material into a goal or stage list.
 
 ## 数据范围
+
+**新装默认只读监控。** 自动守护和自动开窗接力默认均关闭。核对活跃窗口后，在“守护设置”开启自动守护即可接收收尾提醒。需要核验后自动续窗时再开启自动开窗接力。同一副本升级保留已显式保存的选项，未设置的开关按新默认值关闭。定位 Chat 只使用宿主接口核对身份并打开工作区，不选择标签、不输入内容。
 
 插件在本机解析 Codex 日志及工具结果，历史缓存保留派生状态与配对信息。私有存储可能包含路径、标题、分支、标识、事件、跟进记录和当前计划。计划结束或暂停后，已存阶段正文会替换为序号。原始提示仍可能出现在 Orca 对话、Codex 日志或进程参数中。不要在任务和阶段清单中输入凭据或保密资料。
 
@@ -35,4 +39,4 @@ Use the repository's private security reporting option when available, or contac
 
 优先使用仓库提供的私密安全报告渠道，或通过维护者公开的联系渠道私下报告。附上版本、预期行为和合成复现步骤。请勿在公开讨论中粘贴真实日志、会话截图、本机路径、标识、审批指纹或凭据。
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[简体中文](README.md) · [English](README.en.md)

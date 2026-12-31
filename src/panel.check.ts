@@ -23,7 +23,7 @@ const emptySnapshot: GuardSnapshot = {
 }
 
 const activeSnapshot: GuardSnapshot = {
-  settings: { ...DEFAULT_SETTINGS },
+  settings: { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true },
   finished: [],
   active: [
     {
@@ -334,8 +334,22 @@ export function sixWindows(mixed = false, language: GuardSnapshot['settings']['l
       healthReason: language === 'en' ? 'Reply and handoff ready. Waiting for host' : '回复和交接已就绪，等待宿主结束' })
     Object.assign(active[4], { contextTokens: 250000 })
   }
-  return { ...snap, settings: { ...DEFAULT_SETTINGS, language }, active,
+  return { ...snap, settings: { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true, language }, active,
     summary: { activeCount: 6, warningCount: mixed ? 3 : 0, alertCount: mixed ? 2 : 0, maxUsagePct: mixed ? 100 : 12 } }
+}
+
+// Shared by the screenshot baseline and the bilingual density/interaction tests.
+export function dashboard(language: GuardSnapshot['settings']['language'] = 'zh-CN', count = 2): GuardSnapshot {
+  const snap = sixWindows(false, language)
+  return {
+    ...snap,
+    metrics: { cachePct: 96, tokensPerSecond: 38.7, passed: 9, total: 10,
+      failures: { fewUsers: 1 }, samples: samples(9, 'fewUsers') },
+    recent: Array.from({ length: count }, (_, i) => ({
+      ...activeSnapshot.recent[i % 2], project: 'relay-' + (i + 1), id: 'record-' + i,
+      completedAt: NOW - (i + 1) * 60000
+    }))
+  }
 }
 
 export function chainCard(): GuardSnapshot['active'][number] {
@@ -344,6 +358,14 @@ export function chainCard(): GuardSnapshot['active'][number] {
 }
 
 export default defineCheck({
+  dashboard: { requests: { 'guard.snapshot': () => dashboard() } },
+  dashboard_en: { requests: { 'guard.snapshot': () => dashboard('en') } },
+  history_full: { persisted: { plugin: { recentOpen: true } },
+    requests: { 'guard.snapshot': () => dashboard('en', 30) } },
+  settings_open: { persisted: { plugin: { settingsOpen: true } },
+    requests: { 'guard.snapshot': () => dashboard() } },
+  settings_open_en: { persisted: { plugin: { settingsOpen: true } },
+    requests: { 'guard.snapshot': () => dashboard('en') } },
   windows_6_start: { theme: 'light', requests: { 'guard.snapshot': () => sixWindows() } },
   windows_6_mixed: { theme: 'dark', requests: { 'guard.snapshot': () => sixWindows(true) } },
   windows_6_start_en: { theme: 'dark', requests: { 'guard.snapshot': () => sixWindows(false, 'en') } },

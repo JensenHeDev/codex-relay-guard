@@ -337,8 +337,8 @@ export interface GuardSnapshot {
 
 export const DEFAULT_SETTINGS: GuardSettings = {
   language: 'zh-CN',
-  enabled: true,
-  autoRelay: true,
+  enabled: false,
+  autoRelay: false,
   launchSurface: 'chat',
   mobileReport: true,
   warningRounds: 75,

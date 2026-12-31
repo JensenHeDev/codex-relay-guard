@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AgentRunState, LaunchReceipt } from './protocol'
+import type { LaunchReceipt } from './protocol'
 import { launchEffort, type LaunchTarget } from './launch'
 import { modelName } from './runtime'
 
@@ -23,7 +23,6 @@ export type DesktopLaunch = LaunchReceipt & { reviewableChat?: boolean }
 export interface DesktopActions {
   launch(spec: LaunchSpec): Promise<DesktopLaunch>
   openPanel(): Promise<void>
-  focusChat?(path: string, threadId: string, workspaceId: string, current: () => boolean, state: AgentRunState): Promise<boolean>
   linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
   submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>): Promise<string | null>
@@ -38,16 +37,8 @@ type LaunchFields = {
   prompt?: { outcome?: string; delivery?: string; messageId?: string }
 }
 
-interface TabSnapshot {
-  app?: { bundleId?: string; pid?: number }
-  window?: { id?: number; isMinimized?: boolean; isOffscreen?: boolean }
-  truncation?: { truncated?: boolean }
-  treeText?: string
-  disabledElementIndexes?: number[]
-}
-
 type CliResult = ChatReply & Pick<LaunchFields, 'prompt'> & {
-  snapshot?: TabSnapshot
+  plugins?: { pluginKey?: string; status?: string; panels?: { id?: string }[] }[]
   terminal?: { handle?: string; incarnationId?: string; worktreePath?: string; executionHostId?: string
     orphaned?: boolean; connected?: boolean; writable?: boolean; agentIdentity?: string }
   launch?: LaunchFields
@@ -106,28 +97,6 @@ const runLocal: CliRunner = (args) => new Promise((resolve, reject) => {
   })
 })
 
-// 1.4.328 exposes terminal.focus but no Chat focus verb. Only a user
-// pressing "定位 Chat" may request this exact local, background tab action.
-// Never click a close child, use coordinates or restore a window.
-function tabTarget(snapshot: TabSnapshot | undefined, title: string) {
-  const win = snapshot?.window
-  if (snapshot?.app?.bundleId !== 'Orca' || !win?.id || !Number.isSafeInteger(win.id) ||
-      win.isMinimized || win.isOffscreen || snapshot.truncation?.truncated !== false ||
-      !snapshot.treeText || !Array.isArray(snapshot.disabledElementIndexes)) return null
-  const lines = snapshot.treeText.split(/\r?\n/)
-  const tabs = lines.flatMap(line => {
-    const match = /^\s*(\d+) sortable (.+)$/.exec(line)
-    if (!match || !match[2].includes(title)) return []
-    return [{ index: Number(match[1]), label: match[2] }]
-  })
-  if (tabs.length !== 1) return null
-  const { index, label } = tabs[0]
-  if (!Number.isSafeInteger(index) || snapshot.disabledElementIndexes.includes(index) ||
-      lines.filter(line => Number(/^\s*(\d+)\s/.exec(line)?.[1]) === index).length !== 1 ||
-      !['关闭选项卡', 'Close tab'].some(close => label === title + ' ' + close + ' ' + title)) return null
-  return { id: win.id, index }
-}
-
 export function desktopActions(
   orca: OrcaWorkerApi, run: CliRunner = runLocal, links: ReadLinks = readLocalLinks
 ): DesktopActions {
@@ -144,43 +113,6 @@ export function desktopActions(
   }
   return {
     terminalInstance,
-    async focusChat(path, threadId, workspaceId, current, expectedState) {
-      if (!current() || !workspaceId || !isAbsolute(path) || !uuid(threadId) ||
-          !['workspace:read', 'workspace:write', 'agent:read'].every(c => orca.grantedCapabilities.some(g => g === c)))
-        return false
-      const list = await run(['agent', 'list', '--worktree', 'path:' + path])
-      if (list.truncated !== false || !Array.isArray(list.agents)) return false
-      const chats = list.agents.filter(a => a.kind === 'chat' && a.agent === 'codex' &&
-        a.hostId === 'local' && uuid(a.orcaSessionId))
-      const ids = chats.map(a => a.orcaSessionId!)
-      const lookup = () => links(ids, expectedState === 'done').filter(l => l.threadId === threadId)
-      const addresses = lookup()
-      if (addresses.length !== 1) return false
-      const { chatId, worktreeId, fence, turnAt } = addresses[0]
-      if (!worktreeId || !Number.isSafeInteger(fence) || !Number.isSafeInteger(turnAt) || turnAt <= 0) return false
-      const places = chats.filter(a => a.orcaSessionId === chatId && a.worktreeId === worktreeId)
-      const title = places[0]?.title
-      if (places.length !== 1 || places[0].state !== expectedState || !title?.trim() ||
-          /[\r\n]/.test(title) || list.agents.filter(a => a.title === title).length !== 1) return false
-      const show = await run(['agent', 'show', 'orca_session_id:' + chatId])
-      const place = show.places?.[0]
-      if (show.kind !== 'chat' || show.orcaSessionId !== chatId || show.places?.length !== 1 ||
-          place?.kind !== 'chat' || place.agent !== 'codex' || place.hostId !== 'local' || place.worktreeId !== worktreeId ||
-          place.orcaSessionId !== chatId || !place.paneKey || place.paneKey !== places[0].paneKey ||
-          place.title !== title || place.state !== expectedState) return false
-      const here = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId
-      if (!await here() || !current()) return false
-      const app = ['--app', 'Orca', '--no-screenshot']
-      const state = await run(['computer', 'get-app-state', ...app, '--query', 'sortable'])
-      const target = tabTarget(state.snapshot, title)
-      if (!target || !await here() || !current()) return false
-      const fresh = lookup()
-      if (fresh.length !== 1 || fresh[0].chatId !== chatId || fresh[0].worktreeId !== worktreeId ||
-          fresh[0].fence !== fence || fresh[0].turnAt !== turnAt) return false
-      const result = await run(['computer', 'click', ...app, '--window-id', String(target.id),
-        '--element-index', String(target.index)])
-      return result.snapshot?.app?.bundleId === 'Orca' && result.snapshot.window?.id === target.id
-    },
     linkedThread(chatId, includeSettled) {
       if (!canChat() || !uuid(chatId)) return null
       const rows = links([chatId], includeSettled)
@@ -306,7 +238,15 @@ export function desktopActions(
     },
     async openPanel() {
       if (!orca.grantedCapabilities.includes('workspace:write')) throw new Error('缺少工作区操作权限')
-      await run(['plugin', 'open', 'local.codex-relay-guard', '--panel', 'codex-relay-guard'])
+      // The worker API does not expose its installed publisher. Resolve one
+      // running copy and fail closed if two installations are active.
+      const { plugins } = await run(['plugin', 'list'])
+      const matches = plugins?.filter(p => p.status === 'running' &&
+        /^(local|jensenhedev)\.codex-relay-guard$/i.test(p.pluginKey ?? '') &&
+        p.panels?.some(panel => panel.id === 'codex-relay-guard'))
+      const key = matches?.length === 1 && matches[0].pluginKey
+      if (!key) throw new Error('无法唯一确定正在运行的守护插件，请检查安装副本')
+      await run(['plugin', 'open', key, '--panel', 'codex-relay-guard'])
     }
   }
 }

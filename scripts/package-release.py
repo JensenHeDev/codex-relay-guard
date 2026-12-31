@@ -10,8 +10,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "orca-plugin.json", "package.json", "tsconfig.json", "LICENSE", "assets/icon.png",
-    "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md",
+    "README.md", "README.en.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md",
     "docs/en/README.md", "docs/zh-CN/README.md",
+    "docs/en/QUICKSTART.md", "docs/zh-CN/QUICKSTART.md",
     "assets/github/crg-hero-banner-en.jpg", "assets/github/crg-hero-banner-zh.jpg",
     "assets/github/crg-social-preview-en.png", "assets/github/crg-social-preview-zh.png",
 }

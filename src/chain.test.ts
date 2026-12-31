@@ -13,7 +13,7 @@ const advance = (c: Chain, snap: ReturnType<typeof report>, at: number, limit: n
 const now = Date.UTC(2027, 0, 1)
 const create = (n = 2) => newChain('workspace', '/demo', 'main', 'demo',
   { model: 'gpt-6.3-astra', effort: 'xhigh' }, Array.from({length:n}, (_,i) => 'Implement component ' + i).join('\n'),
-  { ...DEFAULT_SETTINGS, maxRelaysPerChain: 48 }, now, 'before')
+  { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true, maxRelaysPerChain: 48 }, now, 'before')
 
 function report(c: Chain, status = 'DONE') {
   return { time: c.at + 1, hash: c.marker,

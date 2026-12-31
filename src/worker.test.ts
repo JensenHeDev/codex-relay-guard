@@ -131,6 +131,7 @@ test('auto-brakes at threshold and auto-relays when fresh CONTINUE HANDOFF.md is
 
   let agentState: 'working' | 'done' = 'working'
   const host = mockHost({
+    settings: { enabled: true, autoRelay: true },
     results: {
       'workspace.list': {
         workspaces: [
@@ -245,6 +246,7 @@ test('stops chain on DONE or BLOCKED handoff and respects .codex-relay/running a
 
   let doneState: 'working' | 'done' = 'working'
   const host = mockHost({
+    settings: { enabled: true, autoRelay: true },
     results: {
       'workspace.list': {
         workspaces: [
@@ -354,6 +356,7 @@ test('detects stalled and interrupted sessions, supports ignore, manual brake, a
   })
 
   const host = mockHost({
+    settings: { enabled: true, autoRelay: true },
     results: {
       'workspace.list': {
         workspaces: [
@@ -484,7 +487,7 @@ test('stops on BLOCKED handoff and enforces maxRelaysPerChain limit', async () =
   let stateLimit: 'working' | 'done' = 'working'
 
   const host = mockHost({
-    settings: { maxRelaysPerChain: 1 },
+    settings: { enabled: true, autoRelay: true, maxRelaysPerChain: 1 },
     storage: {
       'guard.state.v1': {
         sessions: {
@@ -611,6 +614,7 @@ test('stops on BLOCKED handoff and enforces maxRelaysPerChain limit', async () =
 })
 
 function makeFixture(opts: {
+  fresh?: boolean
   rounds?: number
   userTurns?: number
   tokens?: number
@@ -639,7 +643,7 @@ function makeFixture(opts: {
     sessionId: opts.session === undefined ? id : opts.session
   }
   const agents = [agent]
-  const host = mockHost({ settings: { launchSurface: opts.launchSurface ?? 'chat', ...(opts.warningRounds ? { warningRounds: opts.warningRounds } : {}),
+  const host = mockHost({ settings: { ...(!opts.fresh && { enabled: true, autoRelay: true }), launchSurface: opts.launchSurface ?? 'chat', ...(opts.warningRounds ? { warningRounds: opts.warningRounds } : {}),
     ...(opts.warningTokensK ? { warningTokensK: opts.warningTokensK } : {}) }, results: {
     'workspace.list': {
       workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
@@ -661,6 +665,63 @@ function makeFixture(opts: {
   }
   return { host, agent, agents, addLog, path, writeDoc, home }
 }
+
+function installedGuard(publisher: string, status = 'running') {
+  return { pluginKey: publisher + '.codex-relay-guard', status, panels: [{ id: 'codex-relay-guard' }] }
+}
+
+test('panel command resolves the running publisher and rejects ambiguous installations', async () => {
+  const f = makeFixture({ fresh: true })
+  const commands: string[][] = []
+  let plugins = [installedGuard('local', 'disabled'), installedGuard('jensenhedev')]
+  const worker = await mountWorker({ default: orca => startWorker(orca, desktopActions(orca, async args => {
+    commands.push(args)
+    return { plugins }
+  })), deactivate }, { host: f.host })
+  await worker.command('codex-relay-guard.openPanel')
+  assert.deepEqual(commands[1], ['plugin', 'open', 'jensenhedev.codex-relay-guard', '--panel', 'codex-relay-guard'])
+  for (const others of [[installedGuard('local'), installedGuard('jensenhedev')], [], [installedGuard('unknown')]]) {
+    plugins = others
+    await assert.rejects(worker.command('codex-relay-guard.openPanel'))
+  }
+  assert.equal(commands.filter(c => c[1] === 'open').length, 1)
+  await worker.deactivate()
+})
+
+for (const chat of [true, false]) {
+  test('fresh install only monitors high usage, including duplicate titles · ' + (chat ? 'Chat' : 'CLI'), async () => {
+    const f = makeFixture({ fresh: true, rounds: 80, tokens: 155_000 })
+    if (chat) f.agent.terminalId = null
+    f.host.respond('workspace.open', { opened: true })
+    const calls: string[] = []
+    const worker = await mountWorker({ default: orca => startWorker(orca, desktopActions(orca,
+      async args => { calls.push(args[0]); return {} }, () => [])), deactivate }, { host: f.host })
+    const snap = await worker.request('guard.refresh')
+    assert.equal(snap.settings.enabled, false)
+    assert.equal(snap.settings.autoRelay, false)
+    if (chat) {
+      f.agents.push({ ...f.agent, sessionId: 'different-session' })
+      const result = await worker.request('guard.locate', windowRef(snap.active[0]))
+      assert.equal(result.focused, false)
+      assert.match(result.message, /仅打开工作区，未选择 Chat 标签/)
+      assert.equal(f.host.callsOf('workspace.open').length, 1)
+      assert.equal(f.host.callsOf('terminal.focus').length, 0)
+    }
+    assert.deepEqual(calls, [])
+    for (const verb of ['terminal.sendText', 'agent.launch', 'settings.set'] as const)
+      assert.equal(f.host.callsOf(verb).length, 0)
+    await worker.deactivate()
+  })
+}
+
+test('explicit user choices survive updates independently', () => {
+  for (const enabled of [false, true]) for (const autoRelay of [false, true]) {
+    const cfg = normalizeSettings({ enabled, autoRelay })
+    assert.deepEqual([cfg.enabled, cfg.autoRelay], [enabled, autoRelay])
+  }
+  assert.equal(normalizeSettings({ enabled: 'true' }).enabled, false)
+  assert.equal(normalizeSettings({ enabled: true }).autoRelay, false)
+})
 
 test('the worker wakes on host events, operations and launches, keeping pending or partial scans responsive', async () => {
   const f = makeFixture()
@@ -1499,7 +1560,7 @@ test('uses the exact model, effort, workspace, terminal and panel via the offici
   const worker = await mountWorker({
     default: (orca) => startWorker(orca, desktopActions(orca, async (args) => {
       commands.push(args)
-      if (args[0] === 'plugin') return {}
+      if (args[0] === 'plugin') return { plugins: [installedGuard('local')] }
       created = true
       return terminalReply('handed-to-terminal')
     })),
@@ -1518,7 +1579,8 @@ test('uses the exact model, effort, workspace, terminal and panel via the offici
   ])
   assert.ok(commands[0].at(-1)?.includes('test "quoted" & multiline\ninput'))
   await worker.command('codex-relay-guard.openPanel')
-  assert.deepEqual(commands[1], ['plugin', 'open', 'local.codex-relay-guard', '--panel', 'codex-relay-guard'])
+  assert.deepEqual(commands[1], ['plugin', 'list'])
+  assert.deepEqual(commands[2], ['plugin', 'open', 'local.codex-relay-guard', '--panel', 'codex-relay-guard'])
   assert.equal(host.callsOf('agent.launch').length, 0)
   assert.equal(host.callsOf('commands.run').length, 0)
   assert.deepEqual(worker.refusals, [])
@@ -4002,21 +4064,17 @@ for (const surface of ['cli', 'chat']) {
     if (surface === 'chat') f.agent.terminalId = null
     f.host.respond('workspace.open', { opened: true })
     f.host.respond('terminal.focus', { focused: true })
-    let focuses = 0, sends = 0
+    let sends = 0
     const worker = await mountWorker({ default: orca => startWorker(orca, {
       openPanel: async () => {},
       launch: async () => { sends++; throw Error() },
-      steer: async () => { sends++; return { attempted: false } },
-      focusChat: async (path, id, ws, current, state) => {
-        focuses++
-        return path === f.path && id === cliThread && ws === 'fixture' && current() && state === 'working'
-      }
+      steer: async () => { sends++; return { attempted: false } }
     }), deactivate }, { host: f.host })
     const card = (await worker.request('guard.snapshot')).active[0]
     const ref = windowRef(card)
     const locate = (args = ref) => worker.request('guard.locate', args)
     f.addLog(cliThread, 90) // A full scan would now see a threshold crossing.
-    assert.ok((await locate()).focused)
+    assert.equal((await locate()).focused, surface === 'cli')
     for (const changed of [{ workspaceId: 'other' }, { lastEventAt: 1 }, { sessionId: null }, { rolloutId: null }])
       assert.equal((await locate({ ...ref, ...changed })).focused, false)
     f.agent.stateStartedAt++
@@ -4033,7 +4091,6 @@ for (const surface of ['cli', 'chat']) {
     assert.equal((await locate()).focused, false)
     assert.equal(f.host.callsOf('terminal.focus').length, surface === 'cli' ? 1 : 0)
     assert.equal(f.host.callsOf('workspace.open').length, surface === 'chat' ? 1 : 0)
-    assert.equal(focuses, surface === 'chat' ? 1 : 0)
     assert.equal(sends, 0)
     assert.equal(f.host.callsOf('terminal.sendText').length, 0)
     assert.equal(f.host.callsOf('agent.launch').length, 0)
@@ -4044,20 +4101,18 @@ for (const surface of ['cli', 'chat']) {
     const f = makeFixture({ rounds: 18, userTurns: 1, tokens: 12_000, ageMs: 7_200_000 })
     if (surface === 'chat') f.agent.terminalId = null
     f.agent.state = 'done'
-    let focused = 0
     f.host.respond('workspace.open', { opened: true })
     f.host.respond('terminal.focus', { focused: true })
     const mount = () => mountWorker({ default: orca => startWorker(orca, {
-      openPanel: async () => {}, launch: async () => { throw Error() },
-      focusChat: async (path, id) => { focused++; return path === f.path && id === cliThread }
+      openPanel: async () => {}, launch: async () => { throw Error() }
     }), deactivate }, { host: f.host })
     const w = await mount()
     const card = (await w.request('guard.snapshot')).finished[0]
     assert.equal(card.followUp, true)
     const ref = windowRef(card)
-    assert.ok((await w.request('guard.locate', ref)).focused)
+    assert.equal((await w.request('guard.locate', ref)).focused, surface === 'cli')
     assert.equal(f.host.callsOf('terminal.focus').length, surface === 'cli' ? 1 : 0)
-    assert.equal(focused, surface === 'chat' ? 1 : 0)
+    assert.equal(f.host.callsOf('workspace.open').length, surface === 'chat' ? 1 : 0)
     await w.deactivate()
     f.agents.pop()
     const next = await mount()
@@ -4123,52 +4178,3 @@ test('locating a bound active CLI refuses a reused terminal instance', async () 
   assert.equal(f.sent(), 0)
   await f.worker.deactivate()
 })
-
-for (const mode of ['unique', 'working', 'waiting', 'duplicate', 'ambiguous', 'stale', 'missing', 'changed-workspace',
-  'new-turn', 'disabled', 'reused-index', 'minimized', 'incomplete', 'other-agent', 'dismissed']) {
-  test('native Chat navigation uses only a verified local tab parent: ' + mode, async () => {
-    const f = makeFixture({ rounds: 9, tokens: 20_000 })
-    f.agent.terminalId = null
-    const live = mode === 'working' || mode === 'waiting'
-    f.agent.state = live ? mode : 'done'
-    f.host.respond('workspace.open', { opened: true })
-    const place = { kind: 'chat', agent: 'codex', orcaSessionId: cliInstance, hostId: 'local', state: f.agent.state,
-      paneKey: 'pane', worktreeId: 'worktree', title: 'Review report' }
-    let clicked = 0, reads = 0
-    const run: CliRunner = async args => {
-      if (args[1] === 'list') return { truncated: false, agents: mode === 'duplicate' ? [place, place] : [place] }
-      if (args[1] === 'show') return { kind: 'chat', orcaSessionId: cliInstance,
-        places: [{ ...place, agent: mode === 'other-agent' ? 'other' : 'codex' }] }
-      assert.equal(args[0], 'computer')
-      assert.ok(args.includes('--no-screenshot') && args.includes('Orca'))
-      const tab = '  13 sortable Review report 关闭选项卡 Review report'
-      const treeText = (mode === 'reused-index' ? '13' : '14') + ' button 关闭选项卡 Review report\n' +
-        (mode === 'missing' ? '' : tab) +
-        (mode === 'ambiguous' ? '\n' + tab : '')
-      if (args[1] === 'click') {
-        assert.equal(args.at(-1), '13')
-        assert.equal(args.at(-3), '8')
-        clicked++
-      }
-      if (mode === 'changed-workspace') f.host.respond('workspace.readContext', null)
-      if (mode === 'dismissed') await dismiss()
-      return { snapshot: { treeText, app: { bundleId: 'Orca' }, window: { id: 8, isMinimized: mode === 'minimized' },
-        truncation: { truncated: mode === 'incomplete' }, disabledElementIndexes: mode === 'disabled' ? [13] : [] } }
-    }
-    let dismiss: () => Promise<unknown>
-    const worker = await mountWorker({ default: orca => startWorker(orca, desktopActions(orca, run, () =>
-      [{ chatId: cliInstance, threadId: cliThread, worktreeId: 'worktree', turnAt: mode === 'new-turn' ? ++reads : 1,
-        fence: mode === 'stale' ? ++reads : 2 }])), deactivate }, { host: f.host })
-    const c = (await worker.request('guard.snapshot'))[live ? 'active' : 'finished'][0]
-    assert.equal(clicked, 0)
-    assert.equal(f.host.callsOf('workspace.open').length, 0)
-    const ref = windowRef(c)
-    dismiss = () => worker.request('guard.dismissFollowUp', ref)
-    const result = await worker.request('guard.locate', ref)
-    assert.equal(result.focused, live || mode === 'unique')
-    assert.equal(clicked, live || mode === 'unique' ? 1 : 0)
-    assert.equal(f.host.callsOf('agent.launch').length, 0)
-    assert.equal(f.host.callsOf('terminal.sendText').length, 0)
-    await worker.deactivate()
-  })
-}
