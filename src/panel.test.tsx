@@ -251,6 +251,104 @@ test('continuous launch consumes the switch and never splits the feature templat
   assert.deepEqual([...view.errors,...view.warnings,...view.refusals], [])
 })
 
+for (const language of ['zh-CN', 'en'] as const) test('direct template fills an editable local draft for the card only · ' + language, async () => {
+  const en = language === 'en'
+  const project = '示例 app {0}'
+  const item = { ...chainCard(), workspaceId: 'ws-2', workspacePath: '/elsewhere/checkout', project, directTicket: 'bound' }
+  const snap = makeSnapshot({ active: [item], settings: { ...DEFAULT_SETTINGS, language, enabled: true, autoRelay: true } })
+  const submitted: unknown[] = []
+  const host = mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.authorizeDirect': ({ ref, ticket, scope, acceptance }) => {
+      submitted.push([ref.workspaceId, ticket, scope, acceptance])
+      return makeSnapshot()
+    }
+  } })
+  view = await mount({ setup: panelModule.setup, default: () =>
+    <Box width={280} minWidth={0}>{panelModule.default()}</Box> }, { host, theme: en ? 'light' : 'dark' })
+  const fill = { text: en ? 'Fill from template' : '填入通用模板' }
+  const scope = { label: en ? 'Task scope' : '任务范围' }
+  const acceptance = { label: en ? 'Acceptance criteria' : '验收要求' }
+  const submit = { text: en ? 'Authorize successors only' : '仅授权后继' }
+  await view.press({ text: en ? 'Full cards' : '展开卡片' })
+  assert.ok(!view.find(fill))
+  await view.press({ text: en ? 'One task · Continue in a new window' : '单任务 · 到限续窗' })
+  assert.ok(view.find(submit)?.props.disabled)
+  await view.press(fill)
+  const task = String(view.find(scope)?.props.value)
+  const checks = String(view.find(acceptance)?.props.value)
+  for (const line of [task, checks]) {
+    assert.ok(line.includes(project) && line.length <= 900)
+    assert.ok(!/[\r\n]|elsewhere|demo-app|checkout/.test(line))
+  }
+  assert.ok(task.includes(en ? 'only the agreed task' : '仅继续'))
+  assert.ok(checks.includes(en ? 'relevant checks' : '相关检查'))
+  assert.ok(view.find(fill)?.props.disabled && !view.find(submit)?.props.disabled)
+  assert.deepEqual(submitted, [])
+  assert.ok(!JSON.stringify(view.persisted).includes(project))
+  await view.type(scope, task + ' (parser)', { replace: true })
+  await view.type(acceptance, '  ', { replace: true })
+  await view.press(fill)
+  assert.equal(view.find(scope)?.props.value, task + ' (parser)')
+  assert.equal(view.find(acceptance)?.props.value, checks)
+  await view.type(acceptance, 'unit tests', { replace: true })
+  await view.type(scope, '', { replace: true })
+  await view.press(fill)
+  await view.post('guard.updated', snap)
+  assert.equal(view.find(acceptance)?.props.value, 'unit tests')
+  assert.deepEqual(submitted, [])
+  await view.press(submit)
+  assert.deepEqual(submitted, [['ws-2', 'bound', task, 'unit tests']])
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('direct template stays with the current grant and never reuses another project', async () => {
+  const item = { ...chainCard(), project: 'alpha', directTicket: 'first' }
+  const snap = makeSnapshot({ active: [item] })
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  const open = { text: '单任务 · 到限续窗' }, fill = { text: '填入通用模板' }
+  const scope = { label: '任务范围' }
+  await view.press({ text: '展开卡片' })
+  await view.press(open)
+  await view.press(fill)
+  assert.ok(String(view.find(scope)?.props.value).includes('alpha'))
+  await view.post('guard.updated', { ...snap, active: [{ ...item, directTicket: 'renewed' }] })
+  assert.ok(!view.find(fill))
+  await view.press(open)
+  assert.equal(view.find(scope)?.props.value, '')
+  await view.press(fill)
+  const next = { ...item, workspaceId: 'ws-2', project: 'beta', directTicket: 'renewed' }
+  await view.post('guard.updated', { ...snap, active: [next] })
+  assert.ok(!view.find(fill))
+  await view.press(open)
+  assert.equal(view.find(scope)?.props.value, '')
+  await view.press(fill)
+  assert.ok(String(view.find(scope)?.props.value).includes('beta'))
+  await view.press({ text: '取消' })
+  await view.press(open)
+  assert.equal(view.find(scope)?.props.value, '')
+  assert.equal(view.find({ label: '验收要求' })?.props.value, '')
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('an unusable project name leaves manual direct entry available', async () => {
+  const item = { ...chainCard(), directTicket: 'bound' }
+  const snap = makeSnapshot({ active: [item] })
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  await view.press({ text: '展开卡片' })
+  for (const project of ['  ', '/example/demo', 'C:\\example\\demo', 'a\nb', 'a\r', 'a\u2028b', '<!--', 'a'.repeat(900)]) {
+    await view.post('guard.updated', { ...snap, active: [{ ...item, project }] })
+    await view.press({ text: '单任务 · 到限续窗' })
+    assert.ok(!view.find({ text: '填入通用模板' }))
+    assert.ok(view.find({ text: '项目名不可用，请手动填写。' }))
+    await view.type({ label: '任务范围' }, 'parser')
+    await view.type({ label: '验收要求' }, 'unit tests')
+    assert.equal(view.find({ text: '仅授权后继' })?.props.disabled, false)
+    await view.press({ text: '取消' })
+  }
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
 for (const en of [false, true]) test('direct continuation needs both fields, then stops without a stage: ' + en, async () => {
   const item = { ...chainCard(), directTicket: 'bound', chainCount: 0 }
   const settings = { ...DEFAULT_SETTINGS, language: en ? 'en' as const : 'zh-CN' as const, enabled: true, autoRelay: true }

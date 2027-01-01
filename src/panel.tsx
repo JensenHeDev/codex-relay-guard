@@ -87,11 +87,22 @@ const launchingAtom = atom<boolean>(false)
 
 const approvedPlan = atom(false)
 const planFirst = atom(false)
+const DIRECT_FIELD_LIMIT = 900
 type DirectForm = { identity: string; ticket: string; scope: string; acceptance: string }
 const directForm = atom<DirectForm | null>(null)
 const grantForm = atom<{ identity: string; plan: string } | null>(null)
 
 const lockForm = atom<{ identity: string; id: string; ticket: string } | null>(null)
+
+function directTemplate(project: string) {
+  // Use only the card's display name. Never substitute a path, title or another workspace.
+  const name = project.trim()
+  if (!name || name.length > DIRECT_FIELD_LIMIT || /^(?:[a-z]:|[\\/])|:\/\//i.test(name)) return null
+  if (/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]|<!--|【Codex Relay Guard/.test(project)) return null
+  const scope = t('仅继续「{0}」中用户已确认的当前任务。范围不清时先询问用户。', name)
+  const acceptance = t('逐项核对「{0}」的约定目标，运行相关检查，说明结果和未验证项。', name)
+  return scope.length <= DIRECT_FIELD_LIMIT && acceptance.length <= DIRECT_FIELD_LIMIT ? { scope, acceptance } : null
+}
 
 async function reviewLock(item: MonitoredSession, ticket?: string) {
   if (!item.chain || !item.canReviewLock || read(busyKeyAtom)) return
@@ -171,12 +182,25 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
   const direct = read(directForm)
   const ticket = item.directTicket
   if (ticket && direct?.identity === identity && direct.ticket === ticket) {
-    const valid = [direct.scope, direct.acceptance].every(s => s.trim() && !/[\r\n]/.test(s))
+    const template = directTemplate(item.project)
+    const fields = [direct.scope, direct.acceptance]
+    const filled = fields.every(s => s.trim())
+    const valid = filled && fields.every(s => s.length <= DIRECT_FIELD_LIMIT && !/[\r\n]/.test(s))
     return <Stack gap="xs">
       <Text size="xs" weight="medium">{t('仅在刹车后续窗，不打断本窗。')}</Text>
-      <Textarea label={t('任务范围')} rows={2} maxLength={900} disabled={disabled} value={direct.scope}
+      {template ? <Row gap="xs" align="center" wrap>
+        <Button size="xs" variant="outline" disabled={disabled || filled} onPress={() => {
+          const draft = read(directForm)
+          if (read(busyKeyAtom) || draft?.identity !== identity || draft.ticket !== ticket) return
+          set(directForm, { ...draft,
+            scope: draft.scope.trim() ? draft.scope : template.scope,
+            acceptance: draft.acceptance.trim() ? draft.acceptance : template.acceptance })
+        }}>{t('填入通用模板')}</Button>
+        <Text size="xs" muted>{t('只填空栏，可修改。')}</Text>
+      </Row> : <Text size="xs" muted>{t('项目名不可用，请手动填写。')}</Text>}
+      <Textarea label={t('任务范围')} rows={3} maxLength={DIRECT_FIELD_LIMIT} disabled={disabled} value={direct.scope}
         onChange={scope => set(directForm, { ...direct, scope })} />
-      <Textarea label={t('验收要求')} rows={2} maxLength={900} disabled={disabled} value={direct.acceptance}
+      <Textarea label={t('验收要求')} rows={3} maxLength={DIRECT_FIELD_LIMIT} disabled={disabled} value={direct.acceptance}
         onChange={acceptance => set(directForm, { ...direct, acceptance })} />
       <Text size="xs" muted>{t('仅在刹车后核实 CONTINUE 才执行。沿用当前模型，最多再开 {0} 窗或 12 小时。内容临时存于本机并发给后继，请勿填写敏感信息。', cfg.maxRelaysPerChain - item.chainCount)}</Text>
       {!valid ? <Text size="xs" muted>{t('请分两栏填写任务范围与验收要求，每栏一行。')}</Text> : null}

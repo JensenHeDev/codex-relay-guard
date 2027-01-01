@@ -37,7 +37,9 @@ The **Settings / 守护设置** section starts closed. Open it for language, aut
 
 **Submitted** excludes recognized Guard stops. **User records** shows whether the local minimum of two is met and flags an included project instruction. Local results cannot guarantee platform acceptance. Tools and the coding tools included in that total share one row. See [counting rules](MODELS.md).
 
-**One task · Continue in a new window** applies only to verified successors after a Guard stop. Confirming **Stage plan · Start here** sends the plan to the original native Chat immediately. If **Review lock** appears after a pause, check the source before choosing **Confirm unlock**. This gives you ten minutes to [grant permission again](RELAY.md).
+**One task · Continue in a new window** applies only to verified successors after a Guard stop. **Fill from template** uses this card’s project name and leaves existing text intact. Edit either field as needed. The grant takes effect when you select **Authorize successors only**.
+
+Confirming **Stage plan · Start here** sends the plan to the original native Chat immediately. If **Review lock** appears after a pause, check the source before choosing **Confirm unlock**. This gives you ten minutes to [grant permission again](RELAY.md).
 
 **Recent relays** previews the two latest results while cards are active. At idle, only unverified deliveries from this preview remain visible. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
 

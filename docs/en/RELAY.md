@@ -12,11 +12,15 @@ A protected window that accepts new work after a verified stop can receive one f
 
 **Regular automatic relay** opens a successor only after a verified stop and handoff. A verified continuation of the same Run directly task keeps that preference. Other regular strict successors review the plan first.
 
-**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches and open the form on a verified, active Chat or CLI card. Enter the scope and acceptance criteria yourself or choose **Fill from template**. It uses the card’s project name and fills only blank fields. Review both fields, edit as needed and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
 **Stage plan · Start here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
 
 ## A grant for one task
+
+**Fill from template** names the project in both fields. The scope limits work to the current agreed task and asks for clarification if needed. The acceptance criteria call for relevant checks, results and any gaps. Add specific requirements before granting permission. The template uses the card’s project name without reading conversation text. If the name is missing or unsuitable, fill in the fields manually.
+
+To restore a single field, clear it and select **Fill from template** again. The button is disabled while both fields contain text. Canceling or losing the task binding discards the draft.
 
 For example, enter “Fix truncated Unicode export filenames and preserve the API” and “Add a regression case, run export tests and compare the legacy format”. Use one line per field, up to 900 characters each. Omit sensitive information. Only the explicit panel action grants permission. Log text, a window number or a writable handoff cannot grant it.
 

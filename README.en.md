@@ -43,7 +43,7 @@ The default stop request comes at **75 responses or 180K context tokens**. At 33
 
 **Regular automatic relay** opens a successor only after a verified stop and handoff. A verified continuation of the same Run directly task keeps that preference. Other regular strict successors review the plan first.
 
-**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches, expand a verified working Chat or CLI, enter the scope and acceptance criteria and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches and open the form on a verified, active Chat or CLI card. Enter the scope and acceptance criteria yourself or choose **Fill from template**. It uses the card’s project name and fills only blank fields. Review both fields, edit as needed and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
 **Stage plan · Start here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
 
