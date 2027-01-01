@@ -3,7 +3,7 @@ import { translator } from './messages'
 
 import { runtimeIssues, type ModelRule, type RuntimeSummary } from './runtime'
 import type { EffortChoice, TaskOptions } from './launch'
-import type { DispatchRequest, DispatchResult } from './dispatch'
+import type { DispatchRequest, DispatchResult, HistoryQuery, HistoryResult } from './dispatch'
 
 export type HealthStatus =
   | 'normal'
@@ -150,17 +150,21 @@ export function windowReview(s: MonitoredSession, language: Language = 'zh-CN') 
   else if (s.priorAbnormal) issues.push(t('曾中断或报错'))
   if (unknown) issues.push(s.incomplete ? t('日志不完整') : s.binding === 'previous' ? t('等待本轮日志') : t('尚未匹配'))
   // In a live row, an early shortfall is useful detail, not a warning.
-  const liveIssues = issues.length
+  const alerts = issues.slice()
   if (!unknown && guarded) {
     if (roleEvidence(s) < PIRTEN_LIMITS.minUsers) issues.push(brakeCaution(s) ? t('含刹车，需核对用户轮') : t('用户角色证据不足'))
-    if (s.agentState === 'done' && s.programTools === 0) issues.push(s.toolCalls ? t('编程工具待核对') : t('无工具调用'))
-    if (s.rounds === PIRTEN_LIMITS.minRounds) issues.push(t('15 轮临界，历史待核对'))
+    // Tool and boundary warnings stay visible even when the local counts are folded.
+    const attention = []
+    if (s.agentState === 'done' && s.programTools === 0) attention.push(s.toolCalls ? t('编程工具待核对') : t('无工具调用'))
+    if (s.rounds === PIRTEN_LIMITS.minRounds) attention.push(t('15 轮临界，历史待核对'))
+    issues.push(...attention)
+    alerts.push(...attention)
     if (s.rounds < PIRTEN_LIMITS.minRounds) issues.push(t('助手差 {0} 轮', PIRTEN_LIMITS.minRounds - s.rounds))
   }
   const urgent = !!(hard || s.runtime?.redline || (guarded && s.compacted) || s.missingTools || (guarded && s.agentState === 'done' && s.toolCalls === 0) || (high && s.agentState !== 'done'))
   const compactIssues = s.agentState === 'working' && s.rounds < PIRTEN_LIMITS.minRounds
-    ? issues.slice(0, liveIssues) : issues
-  return { issues, compactIssues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
+    ? alerts : issues
+  return { issues, alerts, compactIssues, urgent, hard, high, unknown, priority: urgent ? 0 : s.agentState === 'done' ? 1 : unknown ? 3 : 2 }
 }
 
 // A lower user setting wins independently on each axis. Only a live chain
@@ -388,6 +392,8 @@ export interface GuardSnapshot {
   workspaces: WorkspaceOption[]
   summary: GuardSummary
   updatedAt: number
+  /** Volatile publication order. Older workers and synthetic scenes may omit it. */
+  order?: { instance: string; sequence: number }
   lastError: string | null
 }
 
@@ -453,6 +459,7 @@ declare module 'orca' {
       input: { workspaceId: string }
       output: { opened: boolean }
     }
+    'guard.dispatchHistory': { input: HistoryQuery; output: HistoryResult }
     'guard.dispatch': { input: DispatchRequest; output: DispatchResult }
     'guard.launchTask': {
       input: { workspaceId: string; taskPrompt: string } & TaskOptions

@@ -39,6 +39,8 @@ The **Settings / 守护设置** section starts closed. Open it for language, aut
 
 **One task · Continue in a new window** applies only to verified successors after a Guard stop. **Fill from template** uses this card’s project name and leaves existing text intact. Edit either field as needed. The grant takes effect when you select **Authorize successors only**.
 
+If the name looks like a path, enter both fields manually. The form explains invalid entries and keeps the grant button disabled until you correct them. A delayed refresh cannot overwrite a newer draft. Canceling the form or losing the task binding clears it.
+
 Confirming **Stage plan · Start here** sends the plan to the original native Chat immediately. If **Review lock** appears after a pause, check the source before choosing **Confirm unlock**. This gives you ten minutes to [grant permission again](RELAY.md).
 
 **Recent relays** previews the two latest results while cards are active. At idle, only unverified deliveries from this preview remain visible. **Show all** opens a scrollable history of up to 30 records, including handoff links, usage and relay counts. **Show less** returns to the preview. Clearing history also removes pending history reconciliation data. Delivery safeguards remain intact.
@@ -47,16 +49,35 @@ Finished cards leave the main list after three minutes plus up to one idle polli
 
 Smart dispatch and New task default to Run directly for new sessions. Review plan first requests a proposal before work begins. Follow-ups to an existing Chat send only the original prompt.
 
-Windows start in a compact, risk-first list. Expand one row for details. With one to four windows, **Full cards** restores the review strip and detailed cards. **Compact** returns to the list. This preference is remembered. At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
+### Choose an existing Chat
 
-Each compact row shows separate meters for assistant responses and context. A typical new task keeps initial target shortfalls inside the details. At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 180K threshold, 179,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
+In **Smart dispatch**, enter the development or verification task, check the workspace path and branch, then select **Send to → Choose an existing Chat**. Guard looks up candidates only on request. Both automatic switches can stay off.
+
+- **Eligible Chats** lists the 30 most recently completed eligible windows. **Chat ID or threadId** accepts a full UUID, including Orca’s `orca_session_id:` prefix for Chat IDs. It searches all candidates from this check. Titles, partial IDs and ambiguous matches cannot select a target. There is no default selection.
+- Check the title, time, both ID suffixes, model, rounds and context, then select **Confirm follow-up**. The Chat can be absent from Follow up. The same thread keeps its context, usage, strict model and `xhigh` effort. Guard sends the prompt once without granting relay permission.
+- Only a successfully completed native Codex Chat with a complete log and one verifiable local pane on Windows qualifies. Reopen a closed Chat in Orca history first. A cleared or replaced thread, a CLI record alone or an uncertain identity cannot qualify.
+- Work in progress, pending input or approval in the same directory, or a conflicting relay blocks submission. Guard excludes ignored or stopped Chats, credential filtering, interruptions, errors, compaction, model or effort changes and missing tool results. It also blocks at 80% of either configured threshold (60 rounds or 144K by default), with absolute cutoffs of 75 rounds, 180K context tokens or 75 tool calls.
+- Check the workspace and full ID if no match appears. Guard checks again before sending. A failed check never launches a replacement. For an uncertain receipt, inspect the original Chat. Never send repeated messages to increase round counts.
+
+### Window cards
+
+The compact list puts higher risks first. Check the project, status and short Chat or CLI identifier. **Rounds** and **Context** show current usage against that window’s thresholds. **Pending** means context usage has yet to sync.
+
+- Use the locate icon to find a window. Where available, the square stop icon sends that window a request to wrap up. **Stop chain** beside relay progress stops future relays. Check the project and identifier before choosing either action.
+- Expand a row for authorization, binding, handoff, stop and ignore controls. With one to four windows, **Full cards** shows all cards and the review list. **Compact** returns to the list. The panel remembers the layout.
+- Open **Details** below the controls for the full branch, observed model and effort, launch requirements, elapsed time, cache, submission and tool counts, local minimums, thread verification and the active grant’s expiry in local time. Cards expand independently. Refreshing or switching languages preserves the selection for the same task. A new task in the same window starts with details closed.
+- Early progress toward the local minimum stays in **Details**. Hard limits, strict rule alerts, missing tool results, relay issues and requests for manual intervention remain visible on the card.
+
+At five or more windows, choose **Filter** to reveal separate full-width fields. Search by project, branch, identifier, model or effort. Hiding the fields keeps the query, matching totals, hidden high-risk count and **Clear filters** available. Each page holds up to 40 rows. Dropping below five resets filters and pagination. Live refreshes keep the same task expanded and discard the selection when its identity changes.
+
+At 80% of either threshold the panel warns you. At 100% it requests a stop if eligible. Percentages round down, bars saturate at 100%, and decisions use raw values. With a 180K threshold, 179,999 tokens is still below the line. Incomplete, unmatched or previous logs cannot establish current usage.
 
 - **Locate Chat** verifies the workspace and session, then opens only the workspace. Orca 1.4.329 has no Host API to select a specific Chat tab. Another tab may still be active. Select the tab yourself and check the identifier and last task before pasting. **Locate terminal** requests focus for a verified terminal. Neither action sends input. Results show the action, time, project and short identifier on the originating row. Dismiss them manually or wait five seconds for a focused terminal and ten for other outcomes.
 - **Ignore** suspends automatic handling for the selected window. **Dismiss** removes a specific finished notice or follow-up. Neither closes a terminal. A fresh event or resumed task can change the card again.
 
 ## Read relay progress
 
-**First window** marks a verified starting point. A count of 3/24 means three successors have opened and 21 remain. The initial window is excluded. **Stage 3/8** is a position in the plan. **Direct continuation** lets a successor work within the approved scope of one task. **Automatic relay** appears when a native Chat takes a [new request after a natural finish](RELAY.md). The original deadline and relay budget still apply. Permission to execute the previous task has ended. A warning appears at 80% or with one relay left. Reaching or exceeding the limit prevents another relay. Pausing leaves in-flight work alone.
+In **Details**, **First window** marks a verified starting point. A count of 3/24 means three successors have opened and 21 remain. The initial window is excluded. **Stage 3/8** is a position in the plan. **Direct continuation** lets a successor work within the approved scope of one task. **Automatic relay** appears when a native Chat takes a [new request after a natural finish](RELAY.md). The original deadline and relay budget still apply. Permission to execute the previous task has ended. A warning appears at 80% or with one relay left. Reaching or exceeding the limit prevents another relay. Pausing leaves in-flight work alone.
 
 A pending review means the link is uncertain. Check the original before opening anything. Ended and detached cards show the last count. History retains the budget recorded then. Normal closing shows the outstanding event while actual risks stay visible.
 

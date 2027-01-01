@@ -8,7 +8,34 @@ export interface DispatchRequest {
   manual: boolean
   planFirst?: boolean
   stamp: string
-  route: string // "new" or a specific settled turn
+  route: string // "new", "history" or a suggested short Chat ticket
+  history?: HistoryRef
+}
+
+export interface HistoryRef {
+  chatId: string
+  threadId: string
+  ticket: string
+}
+
+export interface HistoryChoice extends HistoryRef {
+  title: string
+  model: string
+  rounds: number
+  contextTokens: number
+  completedAt: number
+}
+
+export type HistoryQuery = Pick<DispatchRequest, 'workspaceId' | 'stamp'>
+export type HistoryResult = { choices: HistoryChoice[]; message: string }
+
+// Orca's copied address is explicitly a Chat. Bare UUIDs must be unique
+// across both namespaces. Never treat suffixes, titles or paths as IDs.
+export function historyChoice(choices: HistoryChoice[], input: string) {
+  const id = input.trim().toLowerCase()
+  if (!/^(?:orca_session_id:)?[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(id)) return
+  const hits = choices.filter(c => c.chatId === id || c.threadId === id || 'orca_session_id:' + c.chatId === id)
+  return hits.length === 1 ? hits[0] : undefined
 }
 
 export type DispatchResult = {
@@ -54,7 +81,7 @@ export function nearLimit(card: MonitoredSession, settings: GuardSnapshot['setti
   // Finished cards intentionally have no live warning badge. Keep the raw
   // ratios here so a completed high-context turn is never offered for reuse.
   const { peak } = waterline(card, settings)
-  return peak >= 80 || reachedWarning(card.rounds, card.contextTokens, RELAY_LIMITS) || !!card.pendingLimit
+  return peak >= 80 || card.toolCalls >= RELAY_LIMITS.warningRounds || reachedWarning(card.rounds, card.contextTokens, RELAY_LIMITS) || !!card.pendingLimit
 }
 
 export function dispatchAdvice(snapshot: GuardSnapshot, workspaceId: string) {

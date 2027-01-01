@@ -35,7 +35,7 @@ import {
   type Tone
 } from 'orca'
 import { isStrictModel, modelName, runtimeIssues, runtimeLabel, runtimeUsage } from './runtime'
-import { LAUNCH_EFFORTS, featureTemplates, taskPresets, launchEffort, planHint, type EffortChoice, type TaskPreset } from './launch'
+import { DIRECT_FIELD_LIMIT, directHint, LAUNCH_EFFORTS, featureTemplates, taskPresets, launchEffort, planHint, type EffortChoice, type TaskPreset } from './launch'
 import {
   DEFAULT_SETTINGS,
   CLI_BACKGROUND_NOTICE,
@@ -87,7 +87,6 @@ const launchingAtom = atom<boolean>(false)
 
 const approvedPlan = atom(false)
 const planFirst = atom(false)
-const DIRECT_FIELD_LIMIT = 900
 type DirectForm = { identity: string; ticket: string; scope: string; acceptance: string }
 const directForm = atom<DirectForm | null>(null)
 const grantForm = atom<{ identity: string; plan: string } | null>(null)
@@ -97,11 +96,11 @@ const lockForm = atom<{ identity: string; id: string; ticket: string } | null>(n
 function directTemplate(project: string) {
   // Use only the card's display name. Never substitute a path, title or another workspace.
   const name = project.trim()
-  if (!name || name.length > DIRECT_FIELD_LIMIT || /^(?:[a-z]:|[\\/])|:\/\//i.test(name)) return null
-  if (/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]|<!--|【Codex Relay Guard/.test(project)) return null
+  if (!name || name.length > DIRECT_FIELD_LIMIT || /^(?:[a-z]:|\.{1,2}$)|[\\/]/i.test(name)) return null
   const scope = t('仅继续「{0}」中用户已确认的当前任务。范围不清时先询问用户。', name)
   const acceptance = t('逐项核对「{0}」的约定目标，运行相关检查，说明结果和未验证项。', name)
-  return scope.length <= DIRECT_FIELD_LIMIT && acceptance.length <= DIRECT_FIELD_LIMIT ? { scope, acceptance } : null
+  if (directHint(scope, acceptance) || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(project)) return null
+  return { scope, acceptance }
 }
 
 async function reviewLock(item: MonitoredSession, ticket?: string) {
@@ -159,12 +158,10 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
     <Row gap="xs" align="center" wrap>
       {p.stage ? <Text size="xs" weight="medium">{compact || c.direct ? p.stage : t('连续任务') + ' · ' + p.stage}</Text> : null}
       {progressText(p)}
+      {!c.issue && !item.detached ?
+        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button> : null}
     </Row>
-    {c.issue ? <Text size="xs" tone="warning">{fixedMessage(cfg.language, c.issue)}</Text> : item.detached ? null :
-      <Row gap="xs" align="center" wrap>
-        <Text size="xs" muted>{t('授权至 {0}', compact ? localTime(c.until).slice(-5) : localTime(c.until))}</Text>
-        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button>
-      </Row>}
+    {c.issue ? <Text size="xs" tone="warning">{fixedMessage(cfg.language, c.issue)}</Text> : null}
     {item.lockNearLimit ? <Text size="xs" tone="warning">{t('接近警戒线，无法解锁。请收尾后新开会话。')}</Text> : null}
     {c.issue && item.canReviewLock && !item.detached && item.agentState === 'working' ?
       lock && lock.id === c.id && lock.identity === windowIdentity(item) ? <Stack gap="xs">
@@ -185,7 +182,12 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
     const template = directTemplate(item.project)
     const fields = [direct.scope, direct.acceptance]
     const filled = fields.every(s => s.trim())
-    const valid = filled && fields.every(s => s.length <= DIRECT_FIELD_LIMIT && !/[\r\n]/.test(s))
+    const hint = directHint(direct.scope, direct.acceptance)
+    const edit = (patch: Partial<Pick<DirectForm, 'scope' | 'acceptance'>>) => {
+      const draft = read(directForm)
+      if (!read(busyKeyAtom) && draft?.identity === identity && draft.ticket === ticket)
+        set(directForm, { ...draft, ...patch })
+    }
     return <Stack gap="xs">
       <Text size="xs" weight="medium">{t('仅在刹车后续窗，不打断本窗。')}</Text>
       {template ? <Row gap="xs" align="center" wrap>
@@ -199,15 +201,19 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
         <Text size="xs" muted>{t('只填空栏，可修改。')}</Text>
       </Row> : <Text size="xs" muted>{t('项目名不可用，请手动填写。')}</Text>}
       <Textarea label={t('任务范围')} rows={3} maxLength={DIRECT_FIELD_LIMIT} disabled={disabled} value={direct.scope}
-        onChange={scope => set(directForm, { ...direct, scope })} />
+        onChange={scope => edit({ scope })} />
       <Textarea label={t('验收要求')} rows={3} maxLength={DIRECT_FIELD_LIMIT} disabled={disabled} value={direct.acceptance}
-        onChange={acceptance => set(directForm, { ...direct, acceptance })} />
+        onChange={acceptance => edit({ acceptance })} />
       <Text size="xs" muted>{t('仅在刹车后核实 CONTINUE 才执行。沿用当前模型，最多再开 {0} 窗或 12 小时。内容临时存于本机并发给后继，请勿填写敏感信息。', cfg.maxRelaysPerChain - item.chainCount)}</Text>
-      {!valid ? <Text size="xs" muted>{t('请分两栏填写任务范围与验收要求，每栏一行。')}</Text> : null}
+      {hint ? <Text size="xs" muted={!filled} tone={filled ? 'warning' : undefined}>{t(hint)}</Text> : null}
       <Row gap="xs" wrap>
         <Button size="xs" variant="ghost" disabled={disabled} onPress={() => set(directForm, null)}>{t('取消')}</Button>
-        <Button size="xs" variant="solid" tone="accent" disabled={disabled || !valid}
-          onPress={() => void chainAction(item, undefined, direct)}>{t('仅授权后继')}</Button>
+        <Button size="xs" variant="solid" tone="accent" disabled={disabled || !!hint}
+          onPress={() => {
+            const draft = read(directForm)
+            if (draft?.identity === identity && draft.ticket === ticket && !directHint(draft.scope, draft.acceptance))
+              void chainAction(item, undefined, draft)
+          }}>{t('仅授权后继')}</Button>
       </Row>
     </Stack>
   }
@@ -262,6 +268,8 @@ const helpOpen = atom(false)
 const windowFilter = atom('all')
 const windowQuery = atom('')
 const expandedWindow = atom<string | null>(null)
+// In memory only. A reused pane must never inherit another task's disclosure.
+const openDetails = atom<string[]>([])
 const FILTER_AT = 5
 const PAGE_SIZE = 40
 const windowPage = atom(0)
@@ -299,7 +307,22 @@ function panelWindows(snap: GuardSnapshot | null) {
 const recentOpenAtom = atom('recentOpen', false, { persist: 'plugin' })
 const logsOpenAtom = atom('logsOpen', false, { persist: 'plugin' })
 
+const retiredWorkers = atom<string[]>([])
+
 function applySnapshot(snap: GuardSnapshot): void {
+  // Request replies and live pushes can arrive out of order. Compare before
+  // mutating drafts, including when scans share a timestamp or the clock moves.
+  const current = read(snapshotAtom)?.order
+  const next = snap.order
+  if (current && next) {
+    if (current.instance === next.instance) {
+      if (next.sequence < current.sequence) return
+    } else {
+      const retired = read(retiredWorkers)
+      if (retired.includes(next.instance)) return
+      set(retiredWorkers, [...retired.slice(-7), current.instance])
+    }
+  }
   set(snapshotErrorAtom, null)
   const direct = read(directForm)
   if (direct && !snap.active.some(s => s.directTicket === direct.ticket && windowIdentity(s) === direct.identity))
@@ -325,6 +348,12 @@ function applySnapshot(snap: GuardSnapshot): void {
   const expanded = read(expandedWindow)
   if (expanded && ![...windows, ...followUps].some(s => windowIdentity(s) === expanded))
     set(expandedWindow, null)
+  const details = read(openDetails)
+  if (details.length) {
+    const available = new Set([...windows, ...followUps, ...grants].map(windowIdentity))
+    const kept = details.filter(id => available.has(id))
+    if (kept.length !== details.length) set(openDetails, kept)
+  }
   if (windows.length < FILTER_AT) {
     resetFilters()
     set(filterOpen, false)
@@ -345,7 +374,8 @@ async function fetchSnapshot(refresh = false): Promise<void> {
   try {
     const snap = await plugin.request(refresh ? 'guard.refresh' : 'guard.snapshot')
     const current = read(snapshotAtom)
-    if (!current || current === previous || snap.updatedAt > current.updatedAt) applySnapshot(snap)
+    const sameWorker = snap.order && snap.order.instance === current?.order?.instance
+    if (!current || current === previous || sameWorker || snap.updatedAt > current.updatedAt) applySnapshot(snap)
   } catch (err) {
     // A newer push can win the race with a failed request during hot reload.
     if (read(snapshotAtom) === previous) {
@@ -817,22 +847,45 @@ function closingNormally(item: MonitoredSession) {
     !item.runtime?.redline && !item.missingTools && !item.incomplete && !item.chain?.issue
 }
 
-function compactName(item: MonitoredSession) {
-  // Leave common names intact. Preserve the distinguishing end of long names
-  // even when a dense row shares the title line with two action buttons.
-  const trim = (value: string, n: number) => {
-    const chars = Array.from(value)
-    const budget = /[^\x00-\x7f]/.test(value) ? Math.ceil(n * .65) : n
-    return chars.length > budget ? chars.slice(0, budget - 5).join('') + '…' + chars.slice(-4).join('') : value
-  }
-  if (!item.branch) return trim(item.project, 25)
-  const project = trim(item.project, Math.max(12, 24 - item.branch.length))
-  return project + ' / ' + trim(item.branch, Math.max(10, 24 - project.length))
+// Keep the distinguishing suffix of long project and branch names.
+function compactName(value: string, limit: number) {
+  const chars = Array.from(value)
+  const budget = /[^\x00-\x7f]/.test(value) ? Math.ceil(limit * .65) : limit
+  return chars.length > budget ? chars.slice(0, budget - 5).join('') + '…' + chars.slice(-4).join('') : value
+}
+
+function canRequestBrake(item: MonitoredSession, atLimit: boolean) {
+  return !item.warned && !atLimit && item.agentState === 'working' && !item.brakeUnavailable &&
+    !item.ignored && !item.managedByProjectRelay && !!item.sessionId &&
+    item.roundStatus !== 'unknown' && item.health !== 'interrupted'
+}
+
+function sessionMeters(item: MonitoredSession, settings: GuardSettings, tag: string,
+  risk: ReturnType<typeof waterline>, compact = false) {
+  const limits = windowLimits(item, settings)
+  const contextK = Math.floor(item.contextTokens / 1000)
+  const roundsLabel = t('轮数 {0}/{1}', item.rounds, limits.warningRounds)
+  const contextLabel = item.contextTokens ? t('上下文 {0}K/{1}K', contextK, limits.warningTokensK) : t('上下文待同步')
+  const meter = (name: string, value: string, percent: number, label: string) => (
+    <Box minWidth={0} gap="none" justify="end">
+      <Row gap="xs" align="center" justify="between" wrap>
+        <Text size="xs" muted>{name}</Text>
+        <Text size="sm" weight="semibold" tone={metricTone(percent)}>{value}</Text>
+      </Row>
+      <Progress label={label} labelHidden value={Math.min(100, Math.max(0, percent))} />
+    </Box>
+  )
+  return <Box columns={2} gap="sm" minWidth={0} width="100%">
+    {meter(t('轮数'), `${item.rounds}/${limits.warningRounds}`, risk.rounds,
+      compact ? tag + ' · ' + roundsLabel : t('{0} 助手轮数相对 {1} 轮警戒线', item.project, limits.warningRounds))}
+    {meter(t('上下文'), item.contextTokens ? `${contextK}K/${limits.warningTokensK}K` : t('待同步'), risk.tokens,
+      compact ? tag + ' · ' + contextLabel : t('{0} 上下文进度', item.project))}
+  </Box>
 }
 
 function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings, busyKey: string | null) {
   const identity = windowIdentity(item)
-  const open = read(expandedWindow) === identity
+  if (read(expandedWindow) === identity) return renderSessionCard(item, settings, busyKey, tag, true)
   const review = windowReview(item, settings.language)
   const risk = waterline(item, settings, review)
   const done = item.agentState === 'done'
@@ -847,61 +900,46 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
     ? 'danger' : closing && !review.compactIssues.length ? 'accent'
     : risk.level || item.agentState === 'blocked' || review.compactIssues.length ? 'warning'
     : item.health !== 'normal' ? meta.tone : 'neutral'
-  const limits = windowLimits(item, settings)
-  const rounds = t('轮数 {0}/{1}', item.rounds, limits.warningRounds)
-  const context = item.contextTokens ? t('上下文 {0}K/{1}K', Math.floor(item.contextTokens / 1000), limits.warningTokensK) : t('上下文待同步')
-  const meter = (label: string, percent: number) => (
-    <Box minWidth={0} gap="none">
-      <Text size="xs" tone={metricTone(percent)}>{label}</Text>
-      <Progress label={tag + ' · ' + label} labelHidden value={Math.min(100, Math.max(0, percent))} />
-    </Box>
-  )
   return (
     <Box key={item.key} minWidth={0} gap="none" paddingY="xs">
       <Row gap="xs" align="center">
-        <Box minWidth={0} grow shrink>
-          <Text size="sm" weight="semibold" truncate={!open}>{open ? item.project + (item.branch ? ' / ' + item.branch : '') : compactName(item)}</Text>
+        <Box direction="row" align="center" gap="xs" minWidth={0} grow shrink>
+          <Box minWidth={0} shrink>
+            <Text size="md" weight="semibold" truncate>{compactName(item.project, 22)}</Text>
+          </Box>
+          {item.branch ? <Box minWidth={0} maxWidth="40%" shrink>
+            <Text size="xs" muted truncate>{compactName(item.branch, 12)}</Text>
+          </Box> : null}
         </Box>
-        {!open && !item.detached && (item.terminalId || item.sessionId) ? (
+        {!item.detached && risk.current && !item.brakeReason && item.binding !== 'observed' && canRequestBrake(item, review.hard) ? (
+          <IconButton label={t('刹车 {0} {1}', item.project, tag)} icon="stop" tone="warning"
+            tooltip={t('刹车 {0} {1}', item.project, tag)} variant="ghost" size="xs"
+            disabled={!!busyKey} onPress={() => brakeWindow(item)} />
+        ) : null}
+        {!item.detached && (item.terminalId || item.sessionId) ? (
           <IconButton label={t('定位 {0} {1}', item.project, tag)} icon={item.terminalId ? 'terminal' : 'search'}
             tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')} variant="ghost" size="xs"
             disabled={!!busyKey} onPress={() => locateWindow(item, tag)} />
         ) : null}
-        <IconButton label={t('{0}窗口 {1} {2}', open ? t('收起') : t('展开'), item.project, tag)}
-          icon={open ? 'collapse' : 'expand'} variant="ghost" size="xs"
-          onPress={() => set(expandedWindow, open ? null : identity)} />
+        <IconButton label={t('{0}窗口 {1} {2}', t('展开'), item.project, tag)}
+          icon="expand" variant="ghost" size="xs" onPress={() => set(expandedWindow, identity)} />
       </Row>
-      {open ? (
-        <Stack gap="xs">
-          {review.issues.length ? (
-            <Text size="xs" tone={tone}>{review.issues.join(' · ')}</Text>
-          ) : null}
-          {renderSessionCard(item, settings, busyKey, tag)}
-        </Stack>
-      ) : (
-        <Stack gap="none">
-          <Row justify="between" align="start" gap="xs">
-            <Box direction="row" align="center" gap="xs" wrap grow shrink minWidth={0}>
-              <Text size="xs" tone={tone} weight="medium">{status}</Text>
-              {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
-              {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
-              {relay ? <Box maxWidth="100%" shrink={false}>{progressText(relay)}</Box> : null}
-            </Box>
-            <Box shrink={false}><Text size="xs" muted>{tag}</Text></Box>
-          </Row>
-          {item.chain || item.reauthorization ? chainControls(item, settings, true) : null}
-          {review.unknown || item.binding === 'unknown' ? <Text size="xs" muted>{t('进度待核对')}</Text> : (
-            <Box columns={2} gap="sm" minWidth={0} width="100%">
-              {meter(rounds, risk.rounds)}
-              {meter(context, risk.tokens)}
-            </Box>
-          )}
-          {(item.health === 'braked' || item.health === 'stalled' || item.health === 'interrupted') && item.healthReason ?
-            <Text size="xs" muted={closing} tone={closing ? 'neutral' : item.health === 'interrupted' ? 'danger' : 'warning'}>{item.healthReason}</Text> : null}
-          {review.compactIssues.length ? <Text size="xs" tone={tone}>{review.compactIssues.join(' · ')}</Text> : null}
-          {locationResult(item)}
-        </Stack>
-      )}
+      <Row justify="between" align="start" gap="xs">
+        <Box direction="row" align="center" gap="xs" wrap grow shrink minWidth={0}>
+          <Text size="xs" tone={tone} weight="medium">{status}</Text>
+          {status !== state && (done || item.agentState === 'blocked') ? <Text size="xs">{state}</Text> : null}
+          {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
+          {relay ? <Box maxWidth="100%" shrink={false}>{progressText(relay)}</Box> : null}
+        </Box>
+        <Box shrink={false}><Text size="xs" muted>{tag}</Text></Box>
+      </Row>
+      {review.unknown || item.binding === 'unknown' ? <Text size="xs" muted>{t('进度待核对')}</Text>
+        : sessionMeters(item, settings, tag, risk, true)}
+      {item.chain || item.reauthorization ? chainControls(item, settings, true) : null}
+      {(item.health === 'braked' || item.health === 'stalled' || item.health === 'interrupted') && item.healthReason ?
+        <Text size="xs" muted={closing} tone={closing ? 'neutral' : item.health === 'interrupted' ? 'danger' : 'warning'}>{item.healthReason}</Text> : null}
+      {review.compactIssues.length ? <Text size="xs" tone={tone}>{review.compactIssues.join(' · ')}</Text> : null}
+      {locationResult(item)}
       <Separator />
     </Box>
   )
@@ -977,8 +1015,11 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: 
   const cadence = windows.some(s => s.agentState !== 'done') ? t('每 {0} 秒', settings.pollIntervalSec) : t('空闲时降频')
   const rows = windows.map(item => {
     const review = windowReview(item, settings.language)
-    const risk = waterline(item, settings)
+    const risk = waterline(item, settings, review)
     const relay = relayProgress(item, settings)
+    // A healthy new task does not need a duplicate local-minimum reminder above the cards.
+    if (item.health === 'normal' && !item.brakeUnavailable && item.binding !== 'observed')
+      review.issues = [...review.compactIssues]
     if (relay?.attention) review.issues.push([relay.stage, relay.label].filter(Boolean).join(' · '))
     if (risk.intervention && risk.level < 4 && !item.defense) {
       review.issues.unshift(risk.level >= 2 ? t('需人工收尾') : t('接近警戒线，请核对原窗口'))
@@ -1028,49 +1069,84 @@ function reviewList(windows: MonitoredSession[], settings: GuardSettings, tags: 
   )
 }
 
+function sessionDetails(item: MonitoredSession, settings: GuardSettings, tag: string, atLimit: boolean) {
+  const identity = windowIdentity(item)
+  const open = read(openDetails).includes(identity)
+  const runtime = item.runtime
+  const known = item.roundStatus !== 'unknown'
+  const first = !item.chain && item.relayOrigin === 'first' && !relayProgress(item, settings)
+  const until = item.chain && !item.chain.issue && !item.detached ? item.chain.until : undefined
+  const receipt = item.binding === 'launch' ? item.terminalId ? t('已核验接力终端与启动标记') : t('已核验 Chat 回执与线程')
+    : item.binding === 'manual' ? t('已人工核验本轮终端') : item.binding === 'event' ? t('已核验本轮终端事件')
+    : item.binding === 'observed' ? t('估算 · 日志 ') + (item.rolloutId?.slice(-6) || t('待核对')) : ''
+  const deficit = !atLimit && runtime?.rule !== 'general' && item.roundStatus === 'below_minimum' &&
+    item.binding !== 'previous' && !item.incomplete ? shortfall(item) : ''
+  if (!item.branch && !runtime && !known && !receipt && !first && until === undefined)
+    return <Text size="xs" muted>{tag}</Text>
+  return <Collapsible title={t('详情 · {0}', tag)} open={open}
+    onChange={show => update(openDetails, ids => show ? [...ids, identity] : ids.filter(id => id !== identity))}>
+    {open ? <Box minWidth={0} gap="xs">
+      {item.branch ? <Text size="xs" muted>{item.branch}</Text> : null}
+      {runtime ? <Stack gap="none">
+        <Text size="xs" muted>{runtimeLabel(runtime, settings.language)}</Text>
+        {runtime.expectedModel && (!runtime.model || runtime.modelMismatch || runtime.effortMismatch) ? (
+          <Text size="xs" muted>{[t('启动要求'), runtime.expectedModel, runtime.expectedEffort].filter(Boolean).join(' · ')}</Text>
+        ) : null}
+        <Text size="xs" muted>{runtimeUsage(runtime, settings.language)}</Text>
+      </Stack> : null}
+      {known ? <Stack gap="none">
+        <Row gap="xs" wrap>
+          <Text size="xs" muted>{t('提交 {0} 次', Math.max(0, item.userTurns - (item.brakeTurns ?? 0)))}</Text>
+          <Text size="xs" muted>{t('助手 {0} 轮', item.rounds)}</Text>
+          <Text size="xs" muted>{runtime?.rule !== 'general' && item.programTools !== undefined
+            ? t('工具 {0} 次 · 编程 {1}', item.toolCalls, item.programTools) : t('工具 {0} 次', item.toolCalls)}</Text>
+        </Row>
+        {userProgress(item)}
+        {deficit ? <Text size="xs" muted>{deficit}</Text> : null}
+      </Stack> : null}
+      {receipt ? <Text size="xs" muted>{receipt}</Text> : null}
+      {first ? <Text size="xs" muted>{t('首窗 · 尚未接力')}</Text> : null}
+      {until !== undefined ? <Text size="xs" muted>{t('授权至 {0}', localTime(until))}</Text> : null}
+    </Box> : null}
+  </Collapsible>
+}
+
 function renderSessionCard(
   item: MonitoredSession,
   settings: GuardSettings,
   busyKey: string | null,
-  tag = windowTag(item)
+  tag = windowTag(item),
+  inList = false
 ) {
-  const { warningRounds, warningTokensK } = windowLimits(item, settings)
+  const review = windowReview(item, settings.language)
   const meta = healthMeta(item.health)
   const known = item.roundStatus !== 'unknown'
   const runtime = item.runtime
   const changes = runtimeIssues(runtime, settings.language)
   const below = runtime?.rule !== 'general' && item.roundStatus === 'below_minimum'
-  const atLimit = !!windowReview(item, settings.language).hard
+  const atLimit = review.hard
   const done = item.agentState === 'done'
-  const risk = waterline(item, settings)
+  const state = stateShortLabel(item)
+  const risk = waterline(item, settings, review)
+  // The hard limit has its own prominent callout below.
+  const alerts = atLimit ? review.alerts.slice(1) : review.alerts
   const tone: Tone = risk.level >= 2 ? 'danger' : 'warning'
   const closing = closingNormally(item) && !atLimit
   const relay = relayProgress(item, settings)
-  const badge = atLimit ? { tone: 'danger' as const, label: t('已达上限') }
-    : closing && risk.level >= 3 ? { tone: 'danger' as const, label: risk.label }
-    : closing ? { tone: 'accent' as const, label: t('收尾中') }
+  const badge: { tone: Tone; label: string } = atLimit ? { tone: 'danger', label: t('已达上限') }
+    : closing && risk.level >= 3 ? { tone: 'danger', label: risk.label }
+    : closing ? { tone: 'accent', label: t('收尾中') }
     : item.health !== 'normal' ? meta
-    : runtime?.redline ? { tone: 'danger' as const, label: t('严格规则告警') }
-    : changes.length && !risk.level ? { tone: 'warning' as const, label: t('配置变更') }
-    : done ? { tone: 'neutral' as const, label: below ? t('未达标') : t('已结束') }
+    : runtime?.redline ? { tone: 'danger', label: t('严格规则告警') }
+    : changes.length && !risk.level ? { tone: 'warning', label: t('配置变更') }
+    : done ? { tone: 'neutral', label: below ? t('未达标') : t('已结束') }
     : risk.level ? { tone, label: risk.label }
-    : item.brakeUnavailable || !item.sessionId || !settings.enabled ? { tone: 'neutral' as const, label: t('仅监控') }
-    : below ? { tone: 'neutral' as const, label: t('未达线') }
-    : meta
-  const roundsPct = Math.min(100, risk.rounds)
-  const contextK = Math.floor(item.contextTokens / 1000)
-  const contextPct = Math.min(100, risk.tokens)
+    : item.brakeUnavailable || !item.sessionId || !settings.enabled || !risk.current ? { tone: 'neutral', label: t('仅监控') }
+    : below && item.rounds >= PIRTEN_LIMITS.minRounds ? { tone: 'neutral', label: t('未达线') }
+    : { tone: item.agentState === 'blocked' ? 'warning' : item.agentState === 'working' ? meta.tone : 'neutral', label: state }
   const form = read(bindingAtom)
   const isBusy = busyKey === item.key
-  const canBrake =
-    !isBusy &&
-    !item.warned &&
-    !atLimit &&
-    item.agentState === 'working' &&
-    !item.brakeUnavailable &&
-    !item.ignored &&
-    !item.managedByProjectRelay &&
-    Boolean(item.sessionId && known) && item.health !== 'interrupted'
+  const canBrake = !isBusy && canRequestBrake(item, atLimit)
 
   const reason = canBrake || done || closing ? '' : isBusy ? t('正在核对窗口') : item.brakeReason ||
     (atLimit ? t('已达上限，禁止续发') : item.warned ? t('已发送过刹车提醒') :
@@ -1086,61 +1162,20 @@ function renderSessionCard(
       radius="md"
       background="card"
     >
-      {/* Line 1: Workspace identity + Health badge */}
       <Row justify="between" align="center" gap="xs">
-        <Box gap="none" grow shrink minWidth={0}>
-          <Text size="sm" weight="semibold">
-            {item.project}
-          </Text>
-          {item.branch ? (
-            <Text size="xs" muted>
-              {item.branch}
-            </Text>
-          ) : null}
+        <Box grow shrink minWidth={0}>
+          <Text size="md" weight="semibold">{item.project}</Text>
         </Box>
-        <Badge tone={badge.tone}>{badge.label}</Badge>
+        <Box shrink={false} maxWidth="100%"><Badge tone={badge.tone}>{badge.label}</Badge></Box>
+        {inList ? <IconButton label={t('{0}窗口 {1} {2}', t('收起'), item.project, tag)}
+          icon="collapse" variant="ghost" size="xs" onPress={() => set(expandedWindow, null)} /> : null}
       </Row>
-
-      {runtime ? (
-        <Stack gap="none">
-          <Text size="xs" weight="medium">{runtimeLabel(runtime, settings.language)}</Text>
-          <Text size="xs" muted>{runtimeUsage(runtime, settings.language)}</Text>
-          {runtime.expectedModel && (!runtime.model || runtime.modelMismatch || runtime.effortMismatch) ? (
-            <Text size="xs" muted>{[t('启动要求'), runtime.expectedModel, runtime.expectedEffort].filter(Boolean).join(' · ')}</Text>
-          ) : null}
-          {changes.length ? <Text size="xs" tone={runtime.redline ? 'danger' : 'warning'}>{changes.join(' · ')}</Text> : null}
-        </Stack>
-      ) : null}
       {done && item.title && item.title !== 'Codex' ? (
         <Text size="sm" truncate>{item.title.replace(/【Codex Relay Guard (?:启动标记|Launch ID)[^】]*(】|$)/g, t('接力任务'))}</Text>
       ) : null}
-      {known ? (
-        <Stack gap="xs">
-          <Stack gap="none">
-            <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs" weight="medium">{t('提交 {0} 次', Math.max(0, item.userTurns - (item.brakeTurns ?? 0)))}</Text>
-              <Text size="xs" weight="semibold" tone={metricTone(roundsPct)}>
-                {t('助手 {0} 轮', item.rounds)}
-              </Text>
-              <Text size="xs" muted>{runtime?.rule !== 'general' && item.programTools !== undefined
-                ? t('工具 {0} 次 · 编程 {1}', item.toolCalls, item.programTools) : t('工具 {0} 次', item.toolCalls)}</Text>
-            </Row>
-            <Progress label={t('{0} 助手轮数相对 {1} 轮警戒线', item.project, warningRounds)} labelHidden value={roundsPct} />
-          </Stack>
-          {userProgress(item)}
-          <Stack gap="none">
-            <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs" muted>{t('上下文')}</Text>
-              <Text size="xs" weight="medium" tone={metricTone(contextPct)}>
-                {`${contextK}K/${warningTokensK}K`}
-              </Text>
-            </Row>
-            <Progress label={t('{0} 上下文进度', item.project)} labelHidden value={contextPct} />
-          </Stack>
-        </Stack>
-      ) : (
-        <Text size="xs" muted>{t('等待匹配会话记录')}</Text>
-      )}
+      {review.unknown || item.binding === 'unknown'
+        ? <Text size="xs" muted>{known ? t('进度待核对') : t('等待匹配会话记录')}</Text>
+        : sessionMeters(item, settings, tag, risk)}
 
       {atLimit ? (
         <Box padding="xs" radius="sm" background="danger">
@@ -1150,23 +1185,14 @@ function renderSessionCard(
               item.roundStatus === 'over_limit' ? t('已超过 100 轮上限，请勿继续发送。') : t('已达 100 轮上限，请勿继续发送。')}
           </Text>
         </Box>
-      ) : below && item.binding !== 'previous' && !item.incomplete ? (
-        <Stack gap="none">
-          {shortfall(item) ? <Text size="xs" muted>{shortfall(item)}</Text> : null}
-          {done ? <Text size="xs" tone="warning">{t('请核对原会话，仅在有真实开发任务时继续。')}</Text> : null}
-        </Stack>
+      ) : done && below && !review.unknown ? (
+        <Text size="xs" tone="warning">{t('请核对原会话，仅在有真实开发任务时继续。')}</Text>
       ) : null}
-
+      {alerts.length ? <Text size="xs" tone={review.urgent ? 'danger' : 'warning'}>{alerts.join(' · ')}</Text> : null}
       {brakeCaution(item) ? <Text size="xs" tone="warning">{t('用户记录含 {0} 次刹车，不能据此确认真实交互。', item.brakeTurns)}</Text> : null}
-      {!item.chain && relay ? progressText(relay) : !item.chain && item.relayOrigin === 'first'
-        ? <Text size="xs" muted>{t('首窗 · 尚未接力')}</Text> : null}
+      {!item.chain && relay ? progressText(relay) : null}
       {chainControls(item, settings)}
       {relay?.full && !atLimit ? <Text size="xs" tone="warning">{t('接力次数已满，当前窗口可正常收尾。')}</Text> : null}
-      {item.binding === 'launch' ? <Text size="xs" muted>{item.terminalId ? t('已核验接力终端与启动标记') : t('已核验 Chat 回执与线程')}</Text> : null}
-      {item.binding === 'manual' || item.binding === 'event' ? (
-        <Text size="xs" muted>{item.binding === 'manual' ? t('已人工核验本轮终端') : t('已核验本轮终端事件')}</Text>
-      ) : null}
-      {item.binding === 'observed' ? <Text size="xs" muted>{t('估算 · 日志 ') + (item.rolloutId?.slice(-6) || t('待核对'))}</Text> : null}
       {item.detached && done ? <Text size="xs" tone="warning">{t('原窗口未列出，请在 Orca 历史中按标题和会话标识查找。')}</Text> : null}
       {item.healthReason && item.healthReason !== reason ? (
         <Text
@@ -1208,10 +1234,9 @@ function renderSessionCard(
       ) : null}
       {/* Let the action group wrap as a unit on narrow sidebars. */}
       <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="xs" align="center">
-          <Text size="xs" muted>
-            {tag} · {stateShortLabel(item)}
-          </Text>
+        <Row gap="xs" align="center" wrap>
+          {badge.label !== state ? <Text size="xs" muted>{state}</Text> : null}
+          {item.binding === 'observed' ? <Text size="xs" muted>{t('估算')}</Text> : null}
           {item.showActivityTime ? <RelativeTime at={item.lastEventAt} format="short" muted /> : null}
         </Row>
         <Row gap="xs" align="center" wrap>
@@ -1277,6 +1302,7 @@ function renderSessionCard(
         </Row>
       </Row>
       {locationResult(item)}
+      {sessionDetails(item, settings, tag, atLimit)}
     </Box>
   )
 }

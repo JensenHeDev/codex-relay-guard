@@ -50,6 +50,10 @@ export interface RolloutMeter {
 export interface HandoffEvaluation {
   status: HandoffStatus
   sectionsFound: string[]
+  bodies: string[]
+  stage: number
+  total: number
+  checksPassed: boolean
   validHead: boolean
   project: string | null
   marker: string | null
@@ -604,30 +608,56 @@ export async function readWorkspaceHandoff(workspacePath: string): Promise<Hando
 }
 
 export function evaluateHandoffText(text: string): HandoffEvaluation {
-  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
   const head = /^#\s+(.+?)\s+([1-9]\d*)\/([1-9]\d*)\s+(DONE|CONTINUE|BLOCKED)$/.exec(lines[0].trim())
-  const validHead = Boolean(head && Number(head[2]) <= Number(head[3]))
-  const markers = lines.map((line) => /^<!-- codex-relay-guard: ([\da-f-]+) -->$/.exec(line.trim()))
-    .filter((match) => match !== null)
-  const sectionsFound: string[] = []
-  const headers = lines.map(x => x.trim()).filter(x => /^##\s/.test(x))
+  const stage = Number(head?.[2] ?? 0), total = Number(head?.[3] ?? 0)
+  const validHead = !!head && Number.isSafeInteger(stage) && Number.isSafeInteger(total) && stage <= total
+  const headers: string[] = [], sections: string[][] = []
+  let marker: string | null = null, checksPassed = false
+  let fence = '', comment = false
+  // The protocol uses top-level lines. Examples and unpublished notes
+  // cannot supply a marker, a heading, a check receipt or required prose.
+  for (const raw of lines.slice(1)) {
+    const line = raw.trim()
+    if (fence) {
+      if (line.startsWith(fence) && /^(?:`+|~+)$/.test(line)) fence = ''
+      continue
+    }
+    if (!comment) {
+      const opening = /^(`{3,}|~{3,})/.exec(line)
+      if (opening) { fence = opening[1]; continue }
+      if (!/^(?: {4}|\s*\t)/.test(raw)) {
+        const tag = /^<!-- codex-relay-guard: ([\da-f-]+) -->$/.exec(line)
+        if (tag) marker = tag[1]
+        if (raw === '<!-- guard-check: passed -->') checksPassed = true
+        if (/^##\s/.test(line)) {
+          headers.push(line)
+          sections.push([])
+          continue
+        }
+      }
+    }
+    // Skip comment text, including the middle and end of a multiline note.
+    let visible = '', pos = 0
+    while (pos < raw.length) {
+      const at = raw.indexOf(comment ? '-->' : '<!--', pos)
+      if (!comment) visible += raw.slice(pos, at < 0 ? raw.length : at)
+      if (at < 0) break
+      pos = at + (comment ? 3 : 4)
+      comment = !comment
+    }
+    if (visible.trim() && sections.length) sections[sections.length - 1].push(visible.trim())
+  }
   const required = SECTION_SETS.find(set => headers.length === set.length &&
     set.every((heading, i) => headers[i] === '## ' + heading))
-  for (const heading of required ?? []) {
-    const at = lines.findIndex((line) => line.trim() === `## ${heading}`)
-    if (at < 0) continue
-    const body = lines.slice(at + 1).find((line) => line.trim() && !line.trim().startsWith('<!--'))
-    if (body && !/^#/.test(body.trim())) {
-      sectionsFound.push(heading)
-    }
-  }
-
+  const bodies = sections.map(lines => lines.join('\n'))
+  const sectionsFound = (required ?? []).filter((_, i) => bodies[i] && !bodies[i].startsWith('#'))
   return {
     status: validHead && head ? (head[4] as HandoffStatus) : 'NONE',
     project: validHead && head ? head[1] : null,
-    marker: markers.length === 1 ? markers[0]?.[1] ?? null : null,
-    sectionsFound,
-    validHead
+    marker: text.match(/<!--\s*codex-relay-guard\b/gi)?.length === 1 ? marker : null,
+    checksPassed: checksPassed && text.match(/<!--\s*guard-check\b/gi)?.length === 1,
+    stage, total, bodies, sectionsFound, validHead
   }
 }
 

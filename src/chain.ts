@@ -213,20 +213,23 @@ export function checkWork(m: RolloutCursor, guarded: boolean) {
   return null
 }
 
+function noNextStep(text: string) {
+  return /^(?:无|没有|暂无|无后续|完成|none|n\/a|[-— ]*)$/i.test(text.trim())
+}
+
 // Called only after a confirmed Guard stop, a settled task and a fresh file.
 export function advanceDirect(c: Chain, snap: Awaited<ReturnType<typeof handoffSnapshot>>, now: number, limit: number): Decision {
   const doc = evaluateHandoffText(snap.body)
   if (!c.direct || !doc.validHead || doc.project !== c.project || doc.marker !== c.marker ||
-      !/^\uFEFF?# [^\r\n]+ 1\/1 (?:CONTINUE|DONE|BLOCKED)\s*$/m.test(snap.body.split('\n', 1)[0]) ||
+      doc.stage !== 1 || doc.total !== 1 ||
       doc.sectionsFound.length !== 4 || snap.hash === c.before || snap.time < c.at - 2000)
     return { stop: '交接标记、阶段或文件版本不符' }
   if (doc.status === 'DONE') return { stop: '本窗报告 DONE，后继授权已结束', done: true }
   if (doc.status !== 'CONTINUE') return { stop: '本窗未请求继续，后继授权已结束' }
-  const next = snap.body.split(/^## [^\n]+$/gm)
-  if (next.length !== 5 || /^(?:无|没有|暂无|无后续|完成|none|n\/a|[-— ]*)$/i.test(next[4].trim()))
+  if (noNextStep(doc.bodies[3]))
     return { stop: '缺少可执行的后续任务' }
   if (expired(c, now) || c.count >= Math.min(c.max, limit)) return { stop: '达到连续任务时长或接力次数上限' }
-  const progress = digest(next.slice(1).join('|').replace(/\s/g, ''))
+  const progress = digest(doc.bodies.join('|').replace(/\s/g, ''))
   if (progress === c.lastProgress || progress === c.priorProgress) return { stop: '交接内容重复，已停止直接接力' }
   return { next: { ...c, count: c.count + 1, at: now, phase: 'reserved', before: snap.hash,
     marker: randomUUID(), lastProgress: progress, priorProgress: c.lastProgress,
@@ -239,28 +242,25 @@ type Decision = { stop: string; done?: boolean } | { next: Chain }
 export function advance(c: Chain, snap: Awaited<ReturnType<typeof handoffSnapshot>>, now: number, limit: number,
   work: RolloutCursor['counting']['work']): Decision {
   const doc = evaluateHandoffText(snap.body)
-  const text = snap.body.replace(/\r/g, '')
-  const stage = /^#\s+.+?\s+(\d+)\/(\d+)\s+/.exec(text.replace(/^\uFEFF/, ''))
   if (snap.hash === c.before || snap.time < c.at - 2000 || doc.project !== c.project || !doc.validHead ||
-      doc.marker !== c.marker || !stage || +stage[1] !== c.index + 1 || +stage[2] !== c.stages.length)
+      doc.marker !== c.marker || doc.stage !== c.index + 1 || doc.total !== c.stages.length)
     return { stop: '交接标记、阶段或文件版本不符' }
   if (doc.status === 'BLOCKED') return { stop: '阶段报告 BLOCKED，请核对原窗口' }
   // evaluateHandoffText has checked one complete, ordered language set.
-  const parts = text.split(/^## [^\n]+$/gm)
-  if (doc.sectionsFound.length !== 4 || parts.length !== 5)
+  if (doc.sectionsFound.length !== 4)
     return { stop: '交接四节不完整或重复' }
   if (!work?.paired) return { stop: '本次授权后缺少已配对的编程工具调用' }
   const finished = doc.status === 'DONE'
   if (finished && (!work.verified || work.active || work.failed || work.edits || work.ambiguous ||
       work.builds?.length || Object.keys(work.pending).length || Object.keys(work.sessions ?? {}).length))
     return { stop: '本窗未核实成功的检查结果，请人工复核' }
-  if (finished && (!/^<!-- guard-check: passed -->$/m.test(text) || text.match(/<!--\s*guard-check\b/gi)?.length !== 1))
+  if (finished && !doc.checksPassed)
     return { stop: '未确认阶段验收通过' }
   if (finished && c.index + 1 === c.stages.length) return { stop: '全部阶段已验收完成', done: true }
   if (expired(c, now) || c.count >= Math.min(c.max, limit)) return { stop: '达到连续任务时长或接力次数上限' }
   if (!finished && c.attempt >= NIGHT.perStage) return { stop: '本阶段已使用 5 窗，请核对阻塞' }
-  if (/^(?:无|没有|暂无|无后续|完成|none|n\/a|[-— ]+)$/i.test(parts[4].trim())) return { stop: '缺少可执行的后续任务' }
-  const normalized = parts.slice(1,4).map(p => p.replace(/<!--[\s\S]*?-->|HANDOFF\.md|[\d\s.,:，。！#*\-\/]+/gi,'').toLowerCase())
+  if (noNextStep(doc.bodies[3])) return { stop: '缺少可执行的后续任务' }
+  const normalized = doc.bodies.slice(0,3).map(p => p.replace(/<!--[\s\S]*?-->|HANDOFF\.md|[\d\s.,:，。！#*\-\/]+/gi,'').toLowerCase())
   const progress = digest(normalized.join('|'))
   const stagnant = !finished && ((!work.changed && !work.verified) || progress === c.lastProgress || progress === c.priorProgress ||
     /^(无|未修改|暂无|none|na)?$/.test(normalized[1]))

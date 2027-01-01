@@ -9,12 +9,14 @@
 | Monitoring only, estimated or unbound | Verify the local thread, logs and CLI instance. Never route by title. |
 | Waiting, approval or blocked | Resolve it in the source. Previous grants stay paused. If **Review lock** appears when work resumes, follow the [steps for a fresh grant](RELAY.md). |
 | Closing, awaiting host or verifying | Wait for receipts. Some late evidence can settle for up to two minutes. |
+| Handoff written but still waiting | Check the project, current stage, unique marker and four sections. Keep the marker and prose outside code blocks and enclosing comments. |
+| Branch changed after stop | Regular continuation was canceled. Verify the branch and workspace. Switching back cannot replay the launch. |
 | Missing tool or background result | Check the original job for writes. Never rerun an uncertain command. |
 | Delivery uncertain or interrupted | Check the original Chat or terminal, recent relays and events before acting. |
 | Limit or strict alert | Stop new work and verify model, effort and handoff. |
 
 - The main list retires finished cards on the first scan after three minutes. Unresolved alerts stay under Pending reviews until acknowledged. Identified shortfalls can persist after a tab closes or a worker restarts. Resume only for genuine work. Hard-limit sessions are excluded from follow-up.
-- Three inputs including one Guard stop show as “2 submitted”. The stop alone does not trigger a warning in this case. The local user record count can include one project instruction.
+- In **Details**, three inputs including one Guard stop show as “2 submitted”. The stop alone does not trigger a warning in this case. The local user record count can include one project instruction.
 - A possible stall requires a uniquely matched, complete, open task in the working state. Input, actual response or reasoning events, tool activity and new usage advance the progress clock. Connection retries, generic warnings, metadata and duplicate cumulative snapshots do not. A verified unanswered input can already be stale at first scan. A task marker alone gets a full observation interval. Missing or ambiguous logs cannot establish a stall.
 - Waiting, blocking, ending, disappearance, rebinding or a new run resets the observation interval. One notice is issued per stall. A silent long-running tool can also cause this warning. Inspect the original window and connection before acting. This warning does not send input, restart the task or terminate a process.
 

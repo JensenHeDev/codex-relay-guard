@@ -39,6 +39,109 @@ for (const language of ['zh-CN', 'en'] as const) {
   const search = { label: en ? 'Search windows' : '搜索窗口' }
   const show = { text: en ? 'Show all' : '全部记录' }
   const hide = { text: en ? 'Show less' : '收起记录' }
+  test('window details are local to each task across refresh, language and pane reuse · ' + language, async () => {
+    const snap = relayWindows(language)
+    const plan = { ...snap.active[5], terminalId: null, branch: 'feature/long-branch-for-diagnostics',
+      userTurns: 3, brakeTurns: 1, userRoles: 2, rounds: 38, roundStatus: 'in_range' as const,
+      toolCalls: 35, programTools: 24, contextTokens: 110000 }
+    const peer = { ...snap.active[0], project: 'peer' }
+    const cards = { ...snap, active: [plan, peer], recent: [], settings: { ...snap.settings, warningRounds: 90, warningTokensK: 220 } }
+    view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => cards } }) })
+    const details = { label: (en ? 'Details' : '详情') + ' · Chat · 000006' }
+    const stop = { text: en ? 'Stop chain' : '停止本链' }
+    const hidden = /gpt-6\.3-astra|xhigh|本地用户记录|User records|已核验 Chat|Chat receipt|授权至|Authorized until|提交 2 次|2 submitted/
+    assert.ok(view.find(stop))
+    assert.ok(!hidden.test(JSON.stringify(view.tree())))
+    await view.press({ text: en ? 'Full cards' : '展开卡片' })
+    assert.equal(view.find(details)?.props.open, false)
+    assert.ok(!hidden.test(JSON.stringify(view.tree())))
+    assert.ok(view.find(stop))
+    assert.equal(view.findAll({ text: en ? 'Stop' : '刹车' }).length, 2)
+    assert.equal(view.find({ text: 'flux' })?.props.size, 'md')
+    assert.equal(view.find({ text: 'flux' })?.props.weight, 'semibold')
+    for (const text of ['38/75', '110K/180K']) {
+      const value = view.find({ text })
+      assert.equal(value?.props.size, 'sm')
+      assert.equal(value?.props.weight, 'semibold')
+    }
+    assert.equal(view.find({ text: en ? 'Context' : '上下文' })?.props.muted, true)
+    assert.equal(view.findAll({ type: 'Progress' }).length, 4)
+    await view.toggle(details)
+    const model = view.find({ text: /gpt-6\.3-astra · xhigh/ })
+    assert.equal(model?.props.muted, true)
+    assert.equal(model?.props.size, 'xs')
+    for (const text of [plan.branch, en ? '2 submitted' : '提交 2 次', en ? 'Tools 35 · Coding 24' : '工具 35 次 · 编程 24',
+      /已达标（≥2）|Local minimum met/, /已核验 Chat|Chat receipt/, /^(授权至|Authorized until) \d{4}-\d\d-\d\d \d\d:\d\d$/])
+      assert.ok(view.find({ text }), String(text))
+    const other = { label: (en ? 'Details' : '详情') + ' · Chat · 000001' }
+    assert.equal(view.find(other)?.props.open, false)
+    await view.toggle(other)
+    assert.ok(view.find({ text: /首窗|First window/ }))
+    await view.toggle(other)
+    assert.ok(view.find(details)?.props.open)
+    const refreshed: GuardSnapshot = { ...cards, active: [peer, { ...plan, rounds: 39 }],
+      settings: { ...cards.settings, language: en ? 'zh-CN' : 'en' } }
+    await view.post('guard.updated', refreshed)
+    assert.ok(view.find({ text: en ? '助手 39 轮' : 'Assistant · 39 rounds' }))
+    await view.post('guard.updated', { ...cards, active: [{ ...plan, stateStartedAt: plan.stateStartedAt + 1 }] })
+    assert.equal(view.find(details)?.props.open, false)
+    await view.post('guard.updated', cards)
+    assert.ok(!hidden.test(JSON.stringify(view.tree())))
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
+  test('folded diagnostics keep critical evidence and pending readings visible · ' + language, async () => {
+    const snap = relayWindows(language)
+    const item = { ...snap.active[0], rounds: 61, contextTokens: 179999, userRoles: 2, roundStatus: 'in_range' as const,
+      missingTools: 1, runtime: { ...snap.active[0].runtime!, redline: true, effortMismatch: true } }
+    const single = { ...snap, active: [item], recent: [] }
+    view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => single } }) })
+    await view.press({ label: en ? /^Expand window / : /^展开窗口 / })
+    assert.equal(view.find({ label: en ? /^Details · / : /^详情 · / })?.props.open, false)
+    assert.equal(view.findAll({ text: /曾偏离 xhigh|Departed from xhigh/ }).length, 1)
+    assert.equal(view.find({ text: /缺 1 个工具返回|Missing tool results/ })?.props.tone, 'danger')
+    assert.equal(view.find({ text: '179K/180K' })?.props.tone, 'warning')
+    assert.deepEqual(view.findAll({ type: 'Progress' }).map(p => p.props.value), [81, 99])
+    await view.post('guard.updated', { ...single, active: [{ ...item, rounds: 90, contextTokens: 195000 }] })
+    assert.deepEqual(view.findAll({ type: 'Progress' }).map(p => p.props.value), [100, 100])
+    assert.equal(view.find({ text: '195K/180K' })?.props.tone, 'danger')
+    await view.post('guard.updated', { ...single, active: [{ ...item, contextTokens: 0 }] })
+    assert.ok(view.find({ text: en ? 'Pending' : '待同步' }))
+    for (const update of [{ incomplete: true }, { binding: 'previous' }, { binding: 'unknown' }] as const) {
+      await view.post('guard.updated', { ...single, active: [{ ...item, ...update }] })
+      assert.ok(view.find({ text: en ? 'Check progress' : '进度待核对' }))
+      assert.equal(view.findAll({ type: 'Progress' }).length, 0)
+    }
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
+  test('compact stop targets the displayed task and disappears on stale or protected readings · ' + language, async () => {
+    const snap = relayWindows(language)
+    const item = { ...snap.active[0], branch: null, rounds: 42, userRoles: 2, roundStatus: 'in_range' as const }
+    const single = { ...snap, active: [item], recent: [] }
+    const stop = { label: en ? 'Request stop for alpha Chat · 000001' : '刹车 alpha Chat · 000001' }
+    const requests: unknown[] = []
+    view = await mount(panelModule, { host: mockHost({ requests: {
+      'guard.snapshot': () => single,
+      'guard.brake': args => {
+        requests.push(args)
+        return { ok: true, message: 'ok', snapshot: { ...single, active: [{ ...item, warned: true, health: 'braked' }] } }
+      }
+    } }) })
+    assert.equal(view.find(stop)?.props.icon, 'stop')
+    await view.press(stop)
+    assert.deepEqual(requests, [{ key: item.key, sessionId: item.sessionId, stateStartedAt: item.stateStartedAt }])
+    assert.equal(view.find(stop), null)
+    for (const patch of [{ ignored: true }, { managedByProjectRelay: true }, { brakeUnavailable: true },
+      { agentState: 'waiting' }, { incomplete: true }, { binding: 'previous' }, { binding: 'observed' },
+      { health: 'interrupted' }, { rounds: 100 }, { contextTokens: 250000 }] as const) {
+      await view.post('guard.updated', { ...single, active: [{ ...item, ...patch }] })
+      assert.equal(view.find(stop), null)
+    }
+    assert.equal(requests.length, 1)
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
   test('relay progress survives folding, history, filtering and expansion · ' + language, async () => {
     const snap = relayWindows(language)
     view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
@@ -331,12 +434,53 @@ test('direct template stays with the current grant and never reuses another proj
   assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
 })
 
+for (const language of ['zh-CN', 'en'] as const) test('direct form rejects unsafe or duplicate lines before submission · ' + language, async () => {
+  const en = language === 'en'
+  const item = { ...chainCard(), directTicket: 'bound' }
+  const snap = makeSnapshot({ active: [item], settings: { ...DEFAULT_SETTINGS, enabled: true, autoRelay: true, language } })
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+  await view.press({ text: en ? 'Full cards' : '展开卡片' })
+  await view.press({ text: en ? 'One task · Continue in a new window' : '单任务 · 到限续窗' })
+  const submit = { text: en ? 'Authorize successors only' : '仅授权后继' }
+  const scope = { label: en ? 'Task scope' : '任务范围' }
+  await view.type({ label: en ? 'Acceptance criteria' : '验收要求' }, 'tests')
+  for (const bad of ['<!-- draft -->', 'a\u2028b', 'a\u202eb', 'a\tb', '【Codex Relay Guard', ' tests ']) {
+    await view.type(scope, bad, { replace: true })
+    assert.ok(view.find(submit)?.props.disabled, bad)
+    assert.ok(view.find({ text: en ? /plain text|must differ/ : /纯文本|不能相同/ }))
+  }
+  await view.type(scope, 'parser', { replace: true })
+  assert.equal(view.find(submit)?.props.disabled, false)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
+test('out-of-order snapshots cannot erase a newer draft, even with identical scan times', async () => {
+  const item = { ...chainCard(), directTicket: 'fresh' }
+  const snap = makeSnapshot({ active: [item] })
+  const first = { ...snap, order: { instance: 'current', sequence: 2 } }
+  view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => first } }) })
+  await view.press({ text: '展开卡片' })
+  await view.press({ text: '单任务 · 到限续窗' })
+  await view.press({ text: '填入通用模板' })
+  const scope = { label: '任务范围' }
+  const task = view.find(scope)?.props.value
+  assert.ok(task)
+  const stale = { ...snap, active: [], order: { instance: 'current', sequence: 1 } }
+  await view.post('guard.updated', stale)
+  assert.equal(view.find(scope)?.props.value, task)
+  const restarted = { ...stale, order: { instance: 'next', sequence: 1 } }
+  await view.post('guard.updated', restarted)
+  assert.ok(!view.find(scope))
+  await view.post('guard.updated', first)
+  assert.ok(!view.find({ text: '单任务 · 到限续窗' }))
+})
+
 test('an unusable project name leaves manual direct entry available', async () => {
   const item = { ...chainCard(), directTicket: 'bound' }
   const snap = makeSnapshot({ active: [item] })
   view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
   await view.press({ text: '展开卡片' })
-  for (const project of ['  ', '/example/demo', 'C:\\example\\demo', 'a\nb', 'a\r', 'a\u2028b', '<!--', 'a'.repeat(900)]) {
+  for (const project of ['  ', '/example/demo', 'C:\\example\\demo', '../demo', 'src\\demo', '.', '..', 'a\nb', 'a\r', 'a\u2028b', '<!--', 'a'.repeat(900)]) {
     await view.post('guard.updated', { ...snap, active: [{ ...item, project }] })
     await view.press({ text: '单任务 · 到限续窗' })
     assert.ok(!view.find({ text: '填入通用模板' }))
@@ -414,6 +558,7 @@ for (const en of [false, true]) test('local user minimum and explicit lock revie
   await view.post('guard.updated', snap)
   assert.equal(releases, 0)
   await view.press({ text: en ? 'Full cards' : '展开卡片' })
+  await view.toggle({ label: en ? /^Details · / : /^详情 · / })
   assert.ok(view.find({ text: en ? '1 submitted' : '提交 1 次' }))
   assert.ok(view.find({ text: /已达标（≥2）|Local minimum met/ }))
   assert.ok(view.find({ text: /含项目指令 1 条|Includes 1 project instruction/ }))
@@ -433,6 +578,7 @@ for (const en of [false, true]) test('local user minimum and explicit lock revie
   assert.ok(view.find(stages) && !view.find({ text: /确认并在原窗执行|Confirm and run here/ }))
   await view.post('guard.updated', { ...snap, active: [{ ...card, userRoles: 1, instructionRoles: 0,
     roundStatus: 'below_minimum', agentState: 'waiting', canReviewLock: false }] })
+  await view.toggle({ label: en ? /^Details · / : /^详情 · / })
   assert.ok(view.find({ text: /本地用户记录 1\/2 条 · 未达标|Below local minimum/ }))
   assert.ok(!view.find(review))
   assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
@@ -686,6 +832,7 @@ test('Pirten notices follow either shortfall, a recent completion, recovery and 
   } })
   view = await mount(panelModule, { host })
   await view.press({ text: '展开卡片' })
+  await view.toggle({ label: /^详情 · / })
   assert.ok(view.find({ text: '提交 1 次' }))
   assert.ok(view.find({ text: '助手 15 轮' }))
   assert.ok(view.find(notice))
@@ -851,6 +998,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
   view = await mount(panelModule, { host })
   await view.press({ text: '展开卡片' })
   assert.ok(view.find({ text: 'demo-app' }))
+  await view.toggle({ label: /^详情 · / })
   assert.ok(view.find({ text: '提交 2 次' }))
   assert.ok(view.find({ text: '助手 38 轮' }))
   assert.ok(view.find({ text: '工具 35 次' }))
@@ -1045,14 +1193,32 @@ for (const width of [280, 320, 340, 400]) {
       await view.select({ label: filter }, 'attention')
       assert.ok(view.find({ text: en ? 'No matching windows' : '没有匹配的窗口' }))
       await view.select({ label: filter }, 'all')
+      const first = snap.active[0]
+      const meters = () => nestedBoxes(view!.tree()).filter(b => b.props?.columns === 2 &&
+        JSON.stringify(b).includes('"type":"Progress"'))
+      assert.equal(meters().length, 6)
+      assert.ok(meters().every(b => b.props?.minWidth === 0 && b.props.width === '100%'))
+      assert.equal(view.find({ text: '1/75' })?.props.weight, 'semibold')
+      assert.equal(view.find({ text: '4K/180K' })?.props.size, 'sm')
       await view.press({ label: view.findAll({ label: expand })[0].label! })
+      assert.equal(view.findAll({ text: first.project, type: 'Text' }).length,
+        snap.active.filter(s => s.project === first.project).length)
+      assert.equal(meters().length, 6)
+      assert.ok(!shortage.test(JSON.stringify(view.tree())))
+      await view.toggle({ label: en ? /^Details · / : /^详情 · / })
       assert.ok(shortage.test(JSON.stringify(view.tree())))
+      await view.toggle({ label: en ? /^Details · / : /^详情 · / })
+      assert.ok(!shortage.test(JSON.stringify(view.tree())))
       await view.press({ label: en ? /^Collapse window / : /^收起窗口 / })
       await view.post('guard.updated', sixWindows(true, language))
       assert.ok(view.findAll({ label: expand })[0].label!.endsWith('000005'))
       assert.ok(view.find({ text: en ? /250K reached/ : /已达 250K/ }))
       assert.ok(view.find({ text: en ? /Missing tool results/ : /缺 1 个工具返回/ }))
       assert.ok(view.find({ text: en ? /Waiting for host/ : /等待宿主结束/ }))
+      await view.press({ label: view.findAll({ label: expand })[0].label! })
+      assert.equal(view.find({ label: en ? /^Details · / : /^详情 · / })?.props.open, false)
+      assert.ok(view.find({ text: en ? /250K limit reached/ : /已达 250K 上限/ }))
+      assert.equal(view.find({ text: en ? 'Stop' : '刹车' })?.disabled, true)
       assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
     })
   }
@@ -1215,6 +1381,79 @@ for (const [language, width, theme] of [['zh-CN', 280, 'dark'], ['en', 280, 'lig
   })
 }
 
+const pastChat = { chatId: 'aaaaaaaa-1111-4111-8111-000000000001',
+  threadId: 'bbbbbbbb-1111-4111-8111-000000000002', ticket: 'proof', title: 'Parser tests',
+  rounds: 24, contextTokens: 48000, completedAt: NOW, model: 'gpt-6.3-astra' }
+
+for (const [en, byId, width] of [[false, false, 280], [true, true, 320], [false, true, 320], [true, false, 280]] as const) {
+  test('review existing Chat without defaulting or starting a new task · ' + [en, byId, width].join('/'), async () => {
+    const snap = dispatchSample(en ? 'en' : 'zh-CN')
+    snap.finished = []
+    const queries: unknown[] = [], sent: unknown[] = []
+    const host = mockHost({ requests: {
+      'guard.snapshot': () => snap,
+      'guard.dispatchHistory': query => { queries.push(query); return { choices: [pastChat], message: '' } },
+      'guard.dispatch': req => { sent.push(req); return { status: 'sent', message: 'accepted', snapshot: snap } }
+    } })
+    view = await mount({ setup: panelModule.setup, default: () =>
+      <Box width={width} minWidth={0}>{panelModule.default()}</Box> }, { host, theme: byId ? 'light' : 'dark' })
+    const prompt = 'demo-api verify the parser fix'
+    const field = { label: en ? 'Chat ID or threadId' : 'Chat ID 或 threadId' }
+    const confirm = { text: en ? 'Confirm follow-up' : '确认续接原窗' }
+    await view.press({ label: en ? 'Smart dispatch' : '智能派发' })
+    await view.type({ label: en ? 'Prompt' : '提示词' }, prompt)
+    assert.deepEqual(queries, [])
+    await view.select({ label: en ? 'Send to' : '投递方式' }, 'history')
+    assert.deepEqual(queries, [{ workspaceId: 'ws-1', stamp: 'one' }])
+    assert.equal(view.find({ label: en ? 'Start mode' : '启动方式' }), null)
+    assert.ok(view.find({ text: en ? 'Choose a Chat' : '请选择原会话' })?.props.disabled)
+    assert.equal(view.find(field)?.props.value, '')
+    await view.type(field, pastChat.threadId.slice(-8))
+    assert.ok(view.find(field)?.props.invalid)
+    assert.equal(view.find(confirm), null)
+    if (byId) await view.type(field, '  ' + pastChat.threadId.toUpperCase() + '  ', { replace: true })
+    else await view.select({ label: en ? 'Eligible Chats' : '可续接的 Chat' }, pastChat.chatId)
+    assert.ok(view.find({ text: /Parser tests/ }))
+    assert.ok(view.find({ text: en ? '24 rounds / 48K' : '24 轮 / 48K' }))
+    assert.equal(view.find(confirm)?.props.disabled, false)
+    assert.deepEqual(sent, [])
+    await view.press(confirm)
+    const { chatId, threadId, ticket } = pastChat
+    assert.deepEqual(sent, [{ prompt, workspaceId: 'ws-1', manual: false, stamp: 'one', route: 'history',
+      history: { chatId, threadId, ticket } }])
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+}
+
+test('history selection does not leak to another workspace or fall back after a lookup failure', async () => {
+  const snap = dispatchSample('en')
+  let queries = 0
+  view = await mount(panelModule, { host: mockHost({ requests: {
+    'guard.snapshot': () => snap,
+    'guard.dispatchHistory': () => {
+      if (++queries > 1) throw Error('private host detail')
+      return { choices: [pastChat], message: '' }
+    }
+  } }) })
+  await view.press({ label: 'Smart dispatch' })
+  await view.type({ label: 'Prompt' }, 'demo-api validate')
+  await view.select({ label: 'Send to' }, 'history')
+  await view.type({ label: 'Chat ID or threadId' }, pastChat.chatId)
+  assert.equal(view.find({ text: 'Confirm follow-up' })?.props.disabled, false)
+  await view.type({ label: 'Prompt' }, 'demo-web validate', { replace: true })
+  assert.equal(view.find({ label: 'Send to' })?.props.value, 'history')
+  assert.equal(view.find({ text: 'Confirm new session' }), null)
+  assert.ok(!JSON.stringify(view.tree()).includes(pastChat.chatId))
+  await view.press({ text: 'Check again' })
+  assert.ok(view.find({ text: /Unverified inventory/ }))
+  assert.ok(!JSON.stringify(view.tree()).includes('private host detail'))
+  assert.ok(view.find({ text: 'Choose a Chat' })?.props.disabled)
+  await view.post('guard.updated', { ...snap, workspaces: [{ ...snap.workspaces[1], dispatchStamp: 'changed' }] })
+  assert.equal(view.find({ label: 'Chat ID or threadId' }), null)
+  assert.ok(view.find({ text: 'Choose a Chat' })?.props.disabled)
+  assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+})
+
 for (const dispatch of [false, true]) test('plan review is opt-in for one launch only · dispatch ' + dispatch, async () => {
   const snap = dispatchSample('zh-CN')
   const calls: unknown[] = []
@@ -1336,11 +1575,13 @@ for (const count of [16, 32]) {
     await view.post('guard.updated', { ...snap, active: reversed })
     assert.deepEqual(labels(), initial)
     await view.press({ label: /^展开窗口 .*Chat · 000007$/ })
+    await view.toggle({ label: /^详情 · / })
     assert.ok(view.find({ text: '严格 · gpt-6.3-astra · xhigh' }))
     assert.ok(view.find({ text: '累计 7 分 · 缓存 83%' }))
     await view.press({ label: /^展开窗口 .*CLI · 000006$/ })
     assert.equal(view.findAll({ type: 'Progress' }).length, meterCount)
     assert.equal(view.findAll({ label: /上下文进度$/ }).length, 1)
+    await view.toggle({ label: /^详情 · / })
     assert.ok(view.find({ text: '通用 · local/sample · medium' }))
     assert.equal(view.find({ text: '累计 7 分 · 缓存 83%' }), null)
     await view.press({ label: /^定位 .*CLI · 000006$/ })
@@ -1365,6 +1606,7 @@ test('a live refresh keeps filters and only the original expanded task, with a w
   assert.ok(view.find({ text: /未显示.*高风险/ }))
   await view.press({ label: /^展开窗口 .*000007$/ })
   const items = snap.active.map(s => ({ ...s, lastEventAt: s.lastEventAt + 1, rounds: 33 }))
+  await view.toggle({ label: /^详情 · / })
   await view.post('guard.updated', { ...snap, active: items })
   assert.ok(view.find({ text: '助手 33 轮' }))
   assert.equal(view.valueOf({ label: '窗口筛选' }), 'chat')
@@ -1455,6 +1697,7 @@ test('cards distinguish verified model, launch expectation, general work and per
     'guard.snapshot': () => makeSnapshot({ active: [item] })
   } }) })
   await view.press({ text: '展开卡片' })
+  await view.toggle({ label: /^详情 · / })
   assert.ok(view.find({ text: '严格 · 模型未核实 · 档位未知' }))
   assert.ok(view.find({ text: '启动要求 · gpt-6.3-astra · xhigh' }))
   assert.ok(view.find({ text: '累计 1 时 0 分 · 缓存 87%' }))
@@ -1500,6 +1743,7 @@ test('monitor-only cards explain disabled controls and escalate 155K and 83 roun
   await view.type({ label: '本轮会话 ID' }, thread, { replace: true })
   await view.press({ text: '确认绑定本轮' })
   assert.ok(bound)
+  await view.toggle({ label: /^详情 · / })
   assert.ok(view.find({ text: '已人工核验本轮终端' }))
   await view.post('guard.updated', { ...snap, active: [{ ...unbound, rounds: 83, contextTokens: 188_000 }] })
   assert.ok(view.find({ text: '已到警戒线' }))

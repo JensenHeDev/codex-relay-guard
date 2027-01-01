@@ -1572,7 +1572,9 @@ test('rejects malformed, incomplete, foreign and mismatched handoffs, then consu
   const valid = continueDoc(host, 'demo', 'fixture-t1')
   agent.state = 'done'
   for (const invalid of ['work in progress', valid.replace('# demo', '# other'),
-    valid.replace('## 已改文件', '## files'), valid.replace('guard: ', 'guard: a')]) {
+    valid.replace('## 已改文件', '## files'), valid.replace('guard: ', 'guard: a'),
+    valid.replace('## 已改文件', '```md\n## 已改文件') + '\n```',
+    valid.replace('## 下一步清单', '## 下一步清单\n<!-- draft') + '\n-->']) {
     writeDoc(invalid)
     const snap = await worker.request('guard.refresh')
     assert.equal(snap.active[0].health, 'interrupted')
@@ -1635,6 +1637,48 @@ for (const mode of ['strict-99', 'strict-100', 'general-101', 'strict-250k', 'ge
     assert.equal(f.host.callsOf('agent.launch').length, Number(allow))
     assert.equal(f.host.callsOf('terminal.sendText').length, 1)
     await next.deactivate()
+  })
+}
+
+for (const mode of ['before-done', 'before-launch', 'before-brake']) {
+  test('ordinary handoff stays on the branch that received the stop · ' + mode, async () => {
+    const f = makeFixture()
+    let engine!: GuardEngine, branch = 'main', launches = 0, reads = 0
+    f.host.respond('workspace.list', () => {
+      if (++reads === 2 && mode === 'before-brake') branch = 'other'
+      return { workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+        path: f.path, branch, hostId: 'local' }], truncated: false }
+    })
+    const worker = await mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { desktop: {
+        openPanel: async () => {},
+        launch: async spec => {
+          if (mode === 'before-launch') branch = 'other'
+          if (!await spec.canLaunch?.()) throw Error('cancelled')
+          launches++
+          return { terminalId: 'synthetic-next', terminalCreated: true, promptDelivered: true }
+        }
+      } })
+    } }, { host: f.host })
+    const first = await engine.refresh()
+    if (mode === 'before-brake') {
+      assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+      assert.ok((await engine.refresh()).active[0].warned)
+    } else {
+      assert.ok(first.active[0].warned)
+      if (mode === 'before-done') branch = 'other'
+      f.writeDoc()
+      f.agent.state = 'done'
+      const end = await engine.refresh()
+      assert.equal(launches, 0)
+      if (mode === 'before-done') assert.match(end.reviews![0].reason, /分支/)
+      branch = 'main'
+      await engine.refresh()
+      assert.equal(launches, 0)
+    }
+    assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+    engine.stop()
+    await worker.deactivate()
   })
 }
 
@@ -2683,12 +2727,14 @@ for (const mode of ['stream', 'refreshed', 'overlap', 'partial', 'duplicate', 'i
 
 for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch', 'approval', 'input', 'conflicting-agent',
   'natural', 'blocked', 'done', 'model', 'instance', 'missing', 'foreign', 'timeout', 'race', 'budget',
-  'default-context', 'capped-context', 'capped-rounds', 'lower-context']) {
+  'default-context', 'capped-context', 'capped-rounds', 'lower-context',
+  'source-failure', 'other-failure', 'late-deadline', 'before-deadline']) {
   test('successor-only grant is scoped, bounded and never submits to the source: ' + mode, async () => {
     const f = makeFixture({ rounds: 18, tokens: 11000 })
     const cli = mode === 'cli' || mode === 'instance'
     if (!cli) f.agent.terminalId = null
-    let time = Date.now(), brake = '', instance = cliInstance
+    let time = Date.now(), brake = '', instance = cliInstance, waiting = mode.endsWith('-deadline')
+    let deadline = 0
     let stopping: Promise<unknown> | undefined
     const file = f.addLog(cliThread, 18)
     appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
@@ -2700,10 +2746,20 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
         terminalInstance: async () => instance,
         resolveChat: async () => ({ threadId: cliThread, chatId: successorChat, worktreeId: 'fixture', fence: 1, turnAt: time }),
         linkedThread: chat => chat === successorChat ? cliThread : successorThread,
-        completed: async (_, request) => mode !== 'missing' && request === cliInstance,
+        completed: async (_, request) => waiting ? 'pending' : mode !== 'missing' && request === cliInstance,
         steer: async (_, text) => { brake = text; return { attempted: true, requestId: cliInstance } },
         launch: async spec => {
           if (mode === 'race') stopping = engine.stopChain(savedChain(f.host).id)
+          if (deadline) time = deadline - Number(mode === 'before-deadline')
+          if (mode === 'source-failure' || mode === 'other-failure') {
+            assert.equal(savedChain(f.host).phase, 'reserved')
+            const event = { workspaceId: 'fixture', workspaceListId: 'fixture', paneKey: 'synthetic',
+              sessionId: mode === 'source-failure' ? cliThread : successorThread, receivedAt: time }
+            engine.recordAgentStatusEvent({ ...event, state: 'done',
+              mainAgent: { state: 'done', stateStartedAt: time, outcome: 'failure' } })
+            engine.recordAgentStatusEvent({ ...event, state: 'working',
+              mainAgent: { state: 'working', stateStartedAt: time + 1 } })
+          }
           if (!await spec.canLaunch?.()) throw Error('cancelled')
           launches.push(spec.prompt)
           return { surface: 'chat', terminalId: null, terminalCreated: false, promptDelivered: true, chatId: cliInstance }
@@ -2727,6 +2783,12 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
       assert.equal(brake, '')
       await worker.deactivate()
       return
+    }
+    if (mode === 'chat') {
+      for (const scope of ['a\u2028b', 'a\u202eb', 'a\tb', '【Codex Relay Guard', ' Pass parser tests ']) {
+        await assert.rejects(engine.authorizeDirect(windowRef(card), card.directTicket!, scope, 'Pass parser tests'))
+        assert.ok(!savedChain(f.host))
+      }
     }
     const running = await grant(card.directTicket!)
     const c = savedChain(f.host)
@@ -2799,10 +2861,17 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
       if (mode === 'budget') await engine.setSetting('maxRelaysPerChain', 10)
     }
     await engine.refresh()
+    if (waiting) {
+      // The first wait can start in the post-brake scan, before the log catches up.
+      const since = savedChain(f.host).pendingAt!
+      assert.ok(since > 0 && since <= time)
+      deadline = since + 120_000
+      waiting = false
+    }
     await engine.refresh()
     await stopping
     const end = savedChain(f.host)
-    const allowed = ['chat','cli','restart','budget'].includes(mode)
+    const allowed = ['chat','cli','restart','budget','other-failure','before-deadline'].includes(mode)
     assert.equal(launches.length, Number(allowed), end.issue ?? end.phase)
     if (allowed) {
       assert.ok(launches[0].includes('Implement parser') && launches[0].includes('Pass parser tests'))
@@ -3675,6 +3744,12 @@ test('continuous CLI brake uses its stage marker and closes only after a matchin
   appendFileSync(f.file, logEvent('task_started', f.at + 1, { turn_id: 'b' }) +
     inputEvent(calls[0].text, f.at + 2))
   appendModel(f.file, 'lab/general', 'medium', f.at + 3)
+  const preview = ['# demo 1/1 CONTINUE', marker, '## 当前进度', 'ok', '## 已改文件', 'demo.ts',
+    '## 验证结果', 'ok', '## 下一步清单', 'review'].join('\n')
+  f.writeDoc(preview.replace('1/1', '1/2'))
+  assert.equal((await f.worker.request('guard.refresh')).active[0].closing?.phase, 'responding')
+  f.writeDoc(preview)
+  assert.equal((await f.worker.request('guard.refresh')).active[0].closing?.phase, 'handoff')
   appendFileSync(f.file, logEvent('task_complete', f.at + 4, { turn_id: 'b' }))
   f.agent.state = 'done'
   f.agent.stateStartedAt = f.at + 4
@@ -4198,10 +4273,12 @@ test('duplicate host thread blocks both paths and unchanged scans do not republi
   const f = nativeFixture()
   f.agents.push({ ...f.agent, terminalId: 'resumed' })
   const w = await mountWorker(f.module, { host: f.host })
-  await w.request('guard.snapshot')
+  const first = await w.request('guard.snapshot')
   const before = w.posts.length
   const updates = f.host.callsOf('statusBar.update').length
-  await w.request('guard.refresh')
+  const second = await w.request('guard.refresh')
+  assert.ok(first.order && second.order && first.order.instance === second.order.instance &&
+    first.order.sequence < second.order.sequence)
   assert.equal(w.posts.length, before)
   assert.equal(f.host.callsOf('statusBar.update').length, updates)
   assert.equal(f.host.callsOf('terminal.sendText').length, 0)
@@ -4402,7 +4479,7 @@ for (const delay of [119999, 120000]) {
   })
 }
 
-for (const mode of ['late', 'resumed', 'changed', 'restart', 'input', 'ignored', 'conflict', 'late-log', 'late-tool']) {
+for (const mode of ['late', 'resumed', 'changed', 'restart', 'input', 'ignored', 'conflict', 'late-log', 'late-tool', 'branch']) {
   test('a timed-out Chat wait pins the same completed turn and handoff: ' + mode, async () => {
     const f = nativeFixture('pending')
     let w = await mountWorker(f.module, { host: f.host })
@@ -4434,6 +4511,10 @@ for (const mode of ['late', 'resumed', 'changed', 'restart', 'input', 'ignored',
     }
     f.complete()
     if (mode === 'resumed') f.agent.state = 'working'
+    if (mode === 'branch') f.host.respond('workspace.list', {
+      workspaces: [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
+        path: f.path, branch: 'other', hostId: 'local' }], truncated: false
+    })
     if (mode === 'changed') f.writeDoc(doc + ' different')
     if (mode === 'restart') {
       await w.deactivate()
@@ -5367,13 +5448,13 @@ test('clearing a shortfall is durable, stale-safe and does not ignore the next t
 
 // Exercise the production matching, scanner, native Chat resolver, CLI argument
 // builder and receipt parser. Only the host, local index and subprocess are fakes.
-async function dispatchFixture(mode = 'ok') {
-  const f = makeFixture({ fresh: true, rounds: 6, tokens: mode === 'high' ? 144_000 : 12_000 })
+async function dispatchFixture(mode = 'ok', rounds = 6, ageMs = 5_000) {
+  const f = makeFixture({ fresh: true, rounds, ageMs, tokens: mode === 'high' ? 144_000 : 12_000 })
   f.agent.terminalId = mode === 'terminal' ? 'fixture-t1' : null
   f.agent.state = mode === 'busy' ? 'working' : mode === 'waiting' ? 'waiting' : 'done'
   const at = f.agent.stateStartedAt
-  const file = f.addLog(cliThread, 6)
-  appendModel(file, 'gpt-6.3-astra', 'xhigh', at)
+  const file = f.addLog(cliThread, rounds)
+  appendModel(file, 'gpt-6.3-astra', mode === 'effort' ? 'high' : 'xhigh', at)
   if (mode !== 'unfinished') appendFileSync(file, logEvent('task_complete', at, { turn_id: '1' }))
   const otherPath = makeTempDir('crg-other-')
   const spaces = [{ id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo',
@@ -5391,11 +5472,12 @@ async function dispatchFixture(mode = 'ok') {
   const calls: string[][] = []
   let reads = 0
   const run: CliRunner = async args => {
-    if (args[1] === 'list') return { agents: [place], truncated: false }
+    if (args[1] === 'list') return { agents: mode === 'closed' ? [] : mode === 'two-panes'
+      ? [place, { ...place, paneKey: 'two' }] : [place], truncated: mode === 'partial' }
     if (args[1] === 'show') {
       if (mode === 'resumed') f.agent.state = 'working'
       if (mode === 'new-log') appendFileSync(file, logEvent('task_started', at + 1, { turn_id: 'next' }))
-      return { kind: 'chat', orcaSessionId: successorChat, places: [place] }
+      return { kind: 'chat', orcaSessionId: successorChat, places: mode === 'vanished' ? [] : [place] }
     }
     calls.push(args)
     if (mode === 'lost') throw Error('synthetic prompt must stay private')
@@ -5405,12 +5487,94 @@ async function dispatchFixture(mode = 'ok') {
   }
   const mount = () => mountWorker({ default: orca => startWorker(orca, desktopActions(orca, run, (_, done) =>
     done ? [{ chatId: successorChat, threadId: cliThread, worktreeId: 'fixture', fence: 1,
-      turnState: mode === 'open' ? 'open' : 'settled', turnAt: mode === 'moved' && ++reads > 1 ? at + 1 : at }] : [])), deactivate }, { host: f.host })
+      turnState: mode === 'open' ? 'open' : 'settled',
+      turnAt: mode === 'stale-turn' ? at - 31_000 : mode === 'moved' && ++reads > 1 ? at + 1 : at }] : [])), deactivate }, { host: f.host })
   const worker = await mount()
   const snap = await worker.request('guard.snapshot')
   const request = { prompt: 'demo · synthetic prompt must stay private', manual: false, workspaceId: 'fixture',
     stamp: snap.workspaces[0].dispatchStamp!, route: snap.finished[0]?.dispatchTicket ?? 'new' }
-  return { ...f, worker, snap, request, calls, spaces, mount, file }
+  const review = () => worker.request('guard.dispatchHistory', { workspaceId: 'fixture', stamp: request.stamp })
+  return { ...f, worker, snap, request, calls, spaces, mount, file, review, place }
+}
+
+for (const mode of ['ok', 'lost', 'queue']) test('history follows an older, unlisted settled Chat once · ' + mode, async () => {
+  const f = await dispatchFixture(mode, 24, 5 * 86_400_000)
+  assert.equal(f.snap.finished.length, 0)
+  assert.equal(f.request.route, 'new')
+  const { choices } = await f.review()
+  assert.equal(choices.length, 1)
+  const { chatId, threadId, ticket, rounds, model } = choices[0]
+  assert.deepEqual([chatId, threadId, rounds, model], [successorChat, cliThread, 24, 'gpt-6.3-astra'])
+  const request = { ...f.request, route: 'history', history: { chatId, threadId, ticket } }
+  for (const invalid of [{ route: 'new' }, { history: undefined }, { planFirst: false },
+    { history: { ...request.history, ticket: ticket + '0' } }, { history: { chatId: threadId, threadId: chatId, ticket } },
+    { history: { ...request.history, chatId: cliInstance } }, { prompt: 'sample-web' }]) {
+    assert.equal((await f.worker.request('guard.dispatch', { ...request, ...invalid })).status, 'blocked')
+  }
+  assert.deepEqual(f.calls, [])
+  const answers = await Promise.all([1, 2].map(() => f.worker.request('guard.dispatch', request)))
+  assert.deepEqual(answers.map(a => a.status).sort(), ['blocked', mode === 'ok' ? 'sent' : 'unknown'])
+  assert.deepEqual(f.calls, [['agent', 'send', 'orca_session_id:' + successorChat, request.prompt]])
+  assert.ok(!JSON.stringify([answers, f.host.data().storage]).includes(request.prompt))
+  assert.equal(f.host.callsOf('terminal.sendText').length, 0)
+  f.agents.length = 0
+  await f.worker.request('guard.refresh')
+  await f.worker.deactivate()
+  f.agents.push(f.agent)
+  const worker = await f.mount()
+  const stamp = (await worker.request('guard.snapshot')).workspaces[0].dispatchStamp!
+  assert.deepEqual((await worker.request('guard.dispatchHistory', { workspaceId: 'fixture', stamp })).choices, [])
+  assert.equal((await worker.request('guard.dispatch', { ...request, stamp })).status, 'blocked')
+  assert.equal(f.calls.length, 1)
+  await worker.deactivate()
+})
+
+for (const mode of ['high', 'busy', 'waiting', 'terminal', 'unfinished', 'effort', 'open', 'stale-turn',
+  'closed', 'partial', 'two-panes', '60', '100', 'sibling', 'other-agent', 'aborted', 'missing', 'filtered', 'prior-filter']) {
+  test('history does not offer an unsafe Chat · ' + mode, async () => {
+    const f = await dispatchFixture(mode, Number(mode) || 8)
+    const at = f.agent.stateStartedAt
+    if (mode === 'sibling' || mode === 'other-agent') {
+      f.agents.push({ ...f.agent, sessionId: cliInstance, state: 'blocked', agent: mode === 'sibling' ? 'codex' : 'other' })
+    }
+    if (mode === 'aborted') appendFileSync(f.file, logEvent('turn_aborted', at, { turn_id: '1' }))
+    if (mode === 'missing') appendFileSync(f.file, JSON.stringify({ timestamp: at, type: 'response_item',
+      payload: { type: 'function_call', name: 'exec_command', call_id: 'no-result' } }) + '\n' +
+      logEvent('task_complete', at, { turn_id: '1' }))
+    if (mode === 'filtered' || mode === 'prior-filter') {
+      const message = JSON.stringify({ status: 400, error: { code: 'invalid_request_error',
+        message: '疑似真实密钥/私钥/凭据，已拦截未转发，请新开会话' } })
+      appendFileSync(f.file, logEvent('task_complete', at, { turn_id: '1', error: { message } }))
+      if (mode === 'prior-filter') appendFileSync(f.file, logEvent('task_started', at, { turn_id: 'next' }) +
+        logEvent('task_complete', at, { turn_id: 'next' }))
+    }
+    const history = await f.review()
+    assert.deepEqual(history.choices, [])
+    assert.ok(history.message)
+    assert.deepEqual(f.calls, [])
+    await f.worker.deactivate()
+  })
+}
+
+for (const mode of ['resumed', 'new-log', 'moved', 'vanished', 'foreign-path', 'concurrent', 'swapped', 'new-worker']) {
+  test('history rechecks reviewed IDs, workspace and task at send time · ' + mode, async () => {
+    const f = await dispatchFixture(mode, 20)
+    const [history] = (await f.review()).choices
+    assert.ok(history)
+    if (mode === 'foreign-path') f.spaces[0].path = f.spaces[1].path
+    if (mode === 'concurrent') f.agents.push({ ...f.agent, sessionId: cliInstance, agent: 'other', state: 'working' })
+    if (mode === 'swapped') f.place.orcaSessionId = cliInstance
+    let worker = f.worker
+    let stamp = f.request.stamp
+    if (mode === 'new-worker') {
+      await worker.deactivate()
+      worker = await f.mount()
+      stamp = (await worker.request('guard.snapshot')).workspaces[0].dispatchStamp!
+    }
+    assert.equal((await worker.request('guard.dispatch', { ...f.request, stamp, route: 'history', history })).status, 'blocked')
+    assert.deepEqual(f.calls, [])
+    await worker.deactivate()
+  })
 }
 
 for (const planFirst of [false, true]) test('dispatch new session honors only the selected startup policy · ' + planFirst, async () => {
@@ -5437,6 +5601,9 @@ for (const mode of ['ok', 'lost', 'queue']) test('dispatch follows a verified sh
   assert.equal(f.calls.length, 0)
   const answer = await f.worker.request('guard.dispatch', f.request)
   assert.equal(answer.status, mode === 'ok' ? 'sent' : 'unknown')
+  assert.ok(!answer.snapshot.finished[0]?.dispatchTicket)
+  assert.deepEqual((await f.worker.request('guard.dispatchHistory', { workspaceId: 'fixture',
+    stamp: answer.snapshot.workspaces[0].dispatchStamp! })).choices, [])
   assert.deepEqual(f.calls, [['agent', 'send', 'orca_session_id:' + successorChat, f.request.prompt]])
   assert.equal(JSON.stringify([answer, f.host.data().storage]).includes('synthetic prompt must stay private'), false)
   assert.equal((await f.worker.request('guard.dispatch', f.request)).status, 'blocked')

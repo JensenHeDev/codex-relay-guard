@@ -12,7 +12,7 @@ A protected window that accepts new work after a verified stop can receive one f
 
 **Regular automatic relay** opens a successor only after a verified stop and handoff. A verified continuation of the same Run directly task keeps that preference. Other regular strict successors review the plan first.
 
-**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches and open the form on a verified, active Chat or CLI card. Enter the scope and acceptance criteria yourself or choose **Fill from template**. It uses the card’s project name and fills only blank fields. Review both fields, edit as needed and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
+**One task · Continue in a new window** is for one agreed task that may span windows. Enable both switches. On a verified, active Chat or CLI card, check the workspace and open **Details** to confirm the branch, model and effort before opening the authorization form. Enter the scope and acceptance criteria yourself or choose **Fill from template**. It uses the card’s project name and fills only blank fields. Review both fields, edit as needed and select **Authorize successors only**. This sends no input to the source. Only a verified `CONTINUE` after a Guard stop starts a successor that checks the workspace and proceeds directly. New sessions from Smart dispatch and New task default to Run directly. Choose Review plan first to pause for approval. Neither option grants stage authorization.
 
 **Stage plan · Start here** sends a stage plan to a native Chat. Stages can advance on verified natural completion or continue after a stop.
 
@@ -22,7 +22,7 @@ A protected window that accepts new work after a verified stop can receive one f
 
 To restore a single field, clear it and select **Fill from template** again. The button is disabled while both fields contain text. Canceling or losing the task binding discards the draft.
 
-For example, enter “Fix truncated Unicode export filenames and preserve the API” and “Add a regression case, run export tests and compare the legacy format”. Use one line per field, up to 900 characters each. Omit sensitive information. Only the explicit panel action grants permission. Log text, a window number or a writable handoff cannot grant it.
+For example, enter “Fix truncated Unicode export filenames and preserve the API” and “Add a regression case, run export tests and compare the legacy format”. Use one line per field, up to 900 characters each. Describe the work in one field and how to verify it in the other. The fields must differ after trimming. Remove preset instructions, control characters, HTML comments and Guard markers. Omit sensitive information. Only the explicit panel action grants permission. Log text, a window number or a writable handoff cannot grant it.
 
 - **Availability** requires a unique deliverable working task, verified model and effort, no competing work or grant for that directory, and headroom under the warning and hard limits. Read-only audits and settled or uncertain windows are excluded. Recheck the task if the form closes.
 - **Scope** stays on the same workspace, directory, branch, model and effort. The source is bound to its thread, log identity, task, input counts and Chat or terminal instance. Each child needs the local launch receipt, first input marker, thread and file. Its prompt requires a review of the handoff, local changes and background results, and a pause for new risks, destructive actions or approvals. Guard cannot assess the risk of every command.
@@ -106,17 +106,21 @@ Parser tests passed.
 Connect the parser to the CLI and run exit-code tests.
 ```
 
+Place the unique handoff marker on its own line below the header. A stage verification marker also needs its own line. Avoid copying extra example markers. Include at least one line of prose in each section outside fenced code blocks and HTML comments. You can add fenced commands and output. Headings and markers inside those blocks do not count.
+
 Use exactly four nonempty level-two sections in one language, in order. The compatible Chinese set is 当前进度, 已改文件, 验证结果, 下一步清单. Mixed, reordered, duplicated or extra level-two headings cannot authorize continuation. Valid regular DONE or BLOCKED results end the relay. A BLOCKED result or an exhausted relay budget leaves a pending review that survives clearing history. Acknowledging it or raising the limit cannot repeat delivery. A marker alone cannot authorize a launch. Staged handoffs additionally check the approved stage and file digest. Symlinks and handoffs over 256 KiB are rejected.
 
 A regular relay requires a function or custom tool call before the stop. Protected sessions also need at least 16 responses before the stop. At verification, Guard checks for a usage snapshot, two user-role records and a recognized coding tool in protected sessions. An early manual stop uses the same checks. A short task with high context usage can receive a stop and still be ineligible for a successor.
 
 Guard rechecks usage before opening a window. Automatic continuation stops at 100 responses for protected models, including a pending 100th response, or at 250K for any model. A logged interruption or error, or a strict model alert, also prevents a successor.
 
+Guard checks the workspace branch before sending a stop and before launching a successor. A branch change detected after a regular stop cancels that continuation. Switching back does not replay it. Check the branch, local changes and handoff in the original window.
+
 If the host reports failure for this task during or after delivery of the stop request, Guard halts this relay even if the window immediately shows “Working” again. Check the original window for the cause and the tool receipts. Failures from an earlier task, a different session, workspace or terminal do not cancel this relay.
 
 During closing, the panel distinguishes the model finishing, tool returns, a new handoff, reply completion, host confirmation, an unverified background exit and final verification. The timer follows the current phase. A qualifying host wait produces one reminder after about a minute. A session handle acknowledges the call. When closing, allow at most one brief empty-input `write_stdin` on the original handle for a short command. Stage verification can use the final receipt from the same grant and task. A cleared panel hint alone cannot establish success. Record unknown checks as pending. If background writes make continuation unsafe, use BLOCKED. Avoid repeated polling or rerunning an uncertain command.
 
-After host completion, an eligible CONTINUE can wait about two minutes for late tool, usage or Chat completion evidence. The worker checks the same request again without resending it. Changes to the file digest, task, input, run, workspace or authorization can cancel continuation. A restart preserves the original deadline. A pending or ambiguous outcome is a reason to inspect the original window.
+After host completion, an eligible CONTINUE can wait about two minutes for late tool, usage or Chat completion evidence. The worker checks the same request again without resending it. Changes to the file digest, task, input, run, workspace or authorization can cancel continuation. A restart preserves the original deadline. For single-task and staged relays, reserving a successor keeps the source failure checks and any running verification timer active. A matching failure or reaching the two-minute deadline before dispatch stops the launch. A pending or ambiguous outcome is a reason to inspect the original window.
 
 ---
 

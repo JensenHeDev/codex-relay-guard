@@ -105,6 +105,38 @@ test('reject stale handoffs, missing validation, wrong stage, exhausted budgets,
   }
 })
 
+test('handoff examples, comments and ambiguous markers cannot advance a stage or a direct grant', () => {
+  const c = create(), doc = report(c)
+  const check = '<!-- guard-check: passed -->'
+  const marker = '<!-- codex-relay-guard: ' + c.marker + ' -->'
+  for (const bad of [doc.body.replace(check, '~~~md\n' + check + '\n~~~'),
+    doc.body.replace(check, '<!-- example\n' + check + '\n-->'),
+    doc.body.replace(check, '    ' + check)]) {
+    assert.ok('stop' in advance(c, { ...doc, body: bad }, now, 24))
+  }
+  for (const bad of [doc.body.replace(marker, '```md\n' + marker + '\n```'),
+    doc.body.replace('## 当前进度', '~~~\n## 当前进度') + '\n~~~',
+    doc.body.replace('src/parser.ts', '<!-- draft\nsrc/parser.ts\n-->'),
+    doc.body.replace('tests passed', '<!-- pending -->'),
+    doc.body + '\n<!-- codex-relay-guard: invalid -->']) {
+    assert.ok('stop' in advance(c, { ...doc, body: bad }, now, 24))
+    const body = bad.replace('1/2 DONE', '1/1 CONTINUE')
+    assert.ok('stop' in advanceDirect({ ...c, direct: true }, { ...doc, body }, now, 24))
+  }
+  const example = doc.body.replace('tests passed', 'tests passed\n```text\n## output\n```')
+  assert.ok('next' in advance(c, { ...doc, body: example }, now, 24))
+})
+
+test('one header parser handles stage-like project names and both languages with CRLF', () => {
+  const c = { ...create(), project: 'demo 2/3 app' }, doc = report(c)
+  const body = doc.body.replace('demo', c.project).replace('当前进度', 'Current Progress')
+    .replace('已改文件', 'Changed Files').replace('验证结果', 'Validation Results')
+    .replace('下一步清单', 'Next Steps').replace(/\n/g, '\r\n')
+  assert.ok('next' in advance(c, { ...doc, body }, now, 24))
+  const direct = { ...c, direct: true as const }
+  assert.ok('next' in advanceDirect(direct, { ...doc, body: body.replace('1/2 DONE', '1/1 CONTINUE') }, now, 24))
+})
+
 test('self-reported checks, invalid stage templates and duplicate markers cannot advance a chain', () => {
   const c = create(), doc = report(c)
   for (const work of [undefined, { ...verified, paired: 0 }, { ...verified, verified: false }]) {

@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { dispatchAdvice, matchWorkspaces, nearLimit, validPrompt } from './dispatch'
+import { dispatchAdvice, historyChoice, matchWorkspaces, nearLimit, validPrompt } from './dispatch'
 import { manyWindows } from './panel.check'
 import { DEFAULT_SETTINGS, type GuardSnapshot, type MonitoredSession } from './protocol'
 
@@ -45,6 +45,19 @@ test('a single live shortfall wins, ambiguous original windows require a choice,
   assert.equal(advice([sample(), sample({ dispatchTicket: 'second' })]).suggested, '')
   assert.equal(advice([sample()], [], { lastError: 'partial' }).available, false)
   assert.equal(advice([sample({ managedByProjectRelay: true })]).available, false)
+})
+
+test('history matches complete, unambiguous addresses only', () => {
+  const chatId = '11111111-1111-4111-8111-aaaaaaaaaaaa'
+  const threadId = '22222222-1111-4111-8111-bbbbbbbbbbbb'
+  const choice = { chatId, threadId, title: 'Example', ticket: 'proof', rounds: 2, model: 'strict',
+    contextTokens: 12000, completedAt: 1234 }
+  for (const id of [chatId, threadId, 'orca_session_id:' + chatId, ' ' + chatId.toUpperCase() + ' '])
+    assert.equal(historyChoice([choice], id), choice)
+  for (const id of [chatId.slice(-8), 'orca_session_id:' + threadId, 'Example', '--now', '', chatId + ' extra'])
+    assert.equal(historyChoice([choice], id), undefined)
+  assert.equal(historyChoice([choice, { ...choice, chatId: threadId, threadId: chatId }], threadId), undefined)
+  assert.equal(nearLimit(sample({ toolCalls: 75 }), DEFAULT_SETTINGS), true)
 })
 
 test('dispatch honors both safety caps even with higher custom thresholds', () => {

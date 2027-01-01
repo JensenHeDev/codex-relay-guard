@@ -274,7 +274,7 @@ test('evaluates HANDOFF.md status and required sections', () => {
 
   assert.equal(evaluateHandoffText('# demo-app 1/1 DONE\nDone').status, 'DONE')
   assert.equal(evaluateHandoffText('# demo-app 1/1 BLOCKED\nNeed key').status, 'BLOCKED')
-  for (const text of ['   ', 'CONTINUE', '# demo-app 2/1 CONTINUE', 'prose mentioning DONE', '# demo 1/1 CONTINUE later']) {
+  for (const text of ['   ', 'CONTINUE', '# demo-app 2/1 CONTINUE', '# demo 9007199254740993/9007199254740992 CONTINUE', 'prose mentioning DONE', '# demo 1/1 CONTINUE later']) {
     assert.equal(evaluateHandoffText(text).status, 'NONE')
   }
   assert.equal(evaluateHandoffText('# DONE 1/1 BLOCKED').status, 'BLOCKED')

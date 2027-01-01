@@ -64,6 +64,7 @@ export function startWorker(orca: OrcaWorkerApi, desktop: DesktopActions, schedu
     orca.panels.handle('guard.openHandoff', async ({ workspaceId }) =>
       wake().openHandoff(workspaceId)
     ),
+    orca.panels.handle('guard.dispatchHistory', query => wake().dispatchHistory(query)),
     orca.panels.handle('guard.dispatch', request => wake().dispatch(request)),
     orca.panels.handle('guard.launchTask', async ({ workspaceId, taskPrompt, ...options }) =>
       wake().launchTask(workspaceId, taskPrompt, options)

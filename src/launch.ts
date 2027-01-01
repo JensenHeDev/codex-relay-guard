@@ -27,6 +27,21 @@ export function taskPresets(language: GuardSettings['language']) {
 
 export const featureTemplates = [TASK_PRESETS[1].text, EN_PRESETS[1].text]
 
+export const DIRECT_FIELD_LIMIT = 900
+const reservedText = /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]|<!--|【Codex Relay Guard/
+
+// The worker rechecks exactly what the form previews before saving a grant.
+export function directHint(scope: string, acceptance: string) {
+  const fields = [scope, acceptance]
+  if (fields.some(s => typeof s !== 'string' || !s.trim()))
+    return '请分两栏填写任务范围与验收要求，每栏一行。'
+  if (fields.some(s => s.length > DIRECT_FIELD_LIMIT || reservedText.test(s)))
+    return '每栏限 900 字单行纯文本，请移除控制字符、注释和守护标记。'
+  if (scope.trim() === acceptance.trim()) return '任务范围与验收要求不能相同。'
+  if (planHint(fields.join('\n'), 1)) return '请用具体任务和验收要求替换预设说明。'
+  return ''
+}
+
 // A preset is prose for a single task, never a stage in an approved plan.
 export function planHint(plan: string, max: number) {
   const lines = plan.split(/\r?\n/).map(x => x.trim()).filter(Boolean)

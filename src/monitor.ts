@@ -2,9 +2,9 @@ import { translator, fixedMessage } from './messages'
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { closingLabel, closingPhase } from './closing'
 import { uuid } from './chat'
-import { dispatchAdvice, matchesDestination, nearLimit, validPrompt, type DispatchRequest, type DispatchResult } from './dispatch'
+import { dispatchAdvice, matchesDestination, nearLimit, validPrompt, type DispatchRequest, type DispatchResult, type HistoryQuery, type HistoryResult } from './dispatch'
 import { advance, advanceDirect, directPrompt, boundInput, chainPrompt, checkWork, expired, handoffRules, handoffSnapshot, newChain, NIGHT, validChain, type Chain } from './chain'
-import { launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
+import { directHint, launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
 import { MobileReport } from './mobile'
 import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliBinding, type CliLaunch } from './cli'
 import type { ChatLink } from './chat'
@@ -300,6 +300,17 @@ function threadKey(id: string): string {
   return 'thread:' + id.replace(/^orca_session_id:/, '').trim()
 }
 
+// A Chat may disappear from the pane inventory and later be restored.
+// A task fence survives pane cleanup, without storing its prompt or an address.
+function dispatchFence(thread: string, task: string) {
+  return 'dispatch:' + createHash('sha256').update(JSON.stringify([thread, task])).digest('hex')
+}
+
+function historyTicket(stamp: string, ticket: string, link: ChatLink) {
+  return createHash('sha256').update(JSON.stringify([stamp, ticket, link.chatId, link.threadId,
+    link.worktreeId, link.fence, link.turnAt])).digest('hex')
+}
+
 function isLocalWorkspace(hostId: string | null, path: string): boolean {
   if (hostId !== null && hostId !== 'local') return false
   if (!path || isWslOrRemotePath(path) || /^(?:\\\\|\/\/)/.test(path)) return false
@@ -376,7 +387,7 @@ export class GuardEngine {
   private panelSignature = ''
   private statusSignature = ''
   private readonly reservations = new Set<string>()
-  private readonly dispatchRows = new Map<string, { ticket: string; row: RolloutCacheEntry }>()
+  private readonly dispatchRows = new Map<string, { ticket: string; row: RolloutCacheEntry; card: MonitoredSession; fence: string }>()
   private readonly dispatchEpoch = new Map<string, string>()
   private readonly workerId = randomUUID()
   // Recovery never resumes a chain. Only the right to submit a new grant
@@ -393,6 +404,9 @@ export class GuardEngine {
   // A second host event may arrive before the first one's refresh runs.
   // A failed outcome vetoes this grant even if the next task is already working.
   private readonly failedChains = new WeakSet<Chain>()
+  // A reserved successor already owns the chain ID. Keep the original
+  // source bound to its last preflight until launch returns.
+  private readonly advancingSources = new WeakMap<PersistedSessionState, Chain>()
 
   private store: PersistedStore = emptyStore()
   private settings: GuardSettings = { ...DEFAULT_SETTINGS }
@@ -403,6 +417,8 @@ export class GuardEngine {
   private reviewWindows = new Map<string, MonitoredSession>()
   private lastError: string | null = null
   private updatedAt = 0
+  private readonly snapshotInstance = randomUUID()
+  private snapshotSequence = 0
   private readonly desktop: DesktopActions
   private readonly mobile: MobileReport
   private mobileStatus: GuardSnapshot['mobile'] = 'off'
@@ -550,6 +566,8 @@ export class GuardEngine {
         if (recovered) await this.saveStore()
       }
       for (const rec of Object.values(this.store.sessions)) {
+        if (rec.sessionId && rec.dispatchedTask)
+          this.store.deliveries[dispatchFence(threadKey(rec.sessionId).slice(7), rec.dispatchedTask)] = true
         if (rec.sessionId && (rec.warned || rec.brakePending || rec.brakeError)) {
           const k = threadKey(rec.sessionId)
           this.store.deliveries[k] = true
@@ -600,6 +618,14 @@ export class GuardEngine {
     }
   }
 
+  // Keep eligible rows verifiable when a poll overlaps our pre-send save.
+  // A reserved task must never reappear as a suggestion or a history choice.
+  private suggestedTicket(card: MonitoredSession) {
+    const target = this.dispatchRows.get(card.key)
+    if (target && !card.detached && card.followUp && card.rounds < PIRTEN_LIMITS.minRounds &&
+        !this.store.deliveries[target.fence]) return target.ticket
+  }
+
   buildSnapshot(): GuardSnapshot {
     const summary = this.computeSummary()
     // Orca checks the entire value before transport, including nested optional
@@ -610,7 +636,7 @@ export class GuardEngine {
       metrics: { ...this.metrics },
       active: this.activeSessions.map((s) => ({ ...s })),
       finished: this.finishedSessions.map(s => ({ ...s,
-        dispatchTicket: !s.detached && s.followUp ? this.dispatchRows.get(s.key)?.ticket : undefined })),
+        dispatchTicket: this.suggestedTicket(s) })),
       reviews: Object.values(this.store.reviews).filter(r => r.acknowledged !== true).map(({ id, at, project, reason, suffix }) => {
         const current = this.reviewWindows.get(id)
         return { id, at, project, reason, suffix, ref: current && !this.lastError ? windowRef(current) : undefined }
@@ -620,6 +646,7 @@ export class GuardEngine {
       workspaces: this.workspaces.map((w) => ({ ...w })),
       summary,
       updatedAt: this.updatedAt || this.now(),
+      order: { instance: this.snapshotInstance, sequence: ++this.snapshotSequence },
       lastError: this.lastError
     })) as GuardSnapshot
   }
@@ -747,7 +774,7 @@ export class GuardEngine {
       // milliseconds between two otherwise identical scans.
       // Even a completely idle scan must publish the three-minute transition.
       const retired = [...snapshot.active, ...snapshot.finished].map(s => retireCard(s, snapshot.updatedAt))
-      const signature = JSON.stringify({ ...snapshot, updatedAt: 0, retired }, (key, value) => {
+      const signature = JSON.stringify({ ...snapshot, updatedAt: 0, order: undefined, retired }, (key, value) => {
         if (key !== 'elapsedMs' || typeof value !== 'number') return value
         const unit = value < 60_000 ? 1000 : 60_000
         return Math.floor(value / unit) * unit
@@ -796,8 +823,9 @@ export class GuardEngine {
           .filter(s => s.sessionId === payload.sessionId && (!workspace || workspace === s.workspaceId))
         for (const source of sources) {
           if (since < source.stateStartedAt) continue
-          const chain = source.chainId && this.store.chains[source.chainId]
-          if (chain && !source.relayed) this.failedChains.add(chain)
+          const chain = this.advancingSources.get(source) ??
+            (!source.relayed && source.chainId && this.store.chains[source.chainId])
+          if (chain) this.failedChains.add(chain)
           // The host can finish before sendText/steer returns its receipt.
           if (!source.chainId && (source.warned || source.brakePending) &&
               (!source.relayed || this.reservations.has(normalizePath(source.workspacePath))))
@@ -1111,6 +1139,8 @@ export class GuardEngine {
               dirty = true
             }
             if (rec.branch !== ws.branch) {
+              if (rec.warned && !rec.relayed && !rec.chainId)
+                this.cancelFinish(rec, this.t('刹车后工作区分支已变化，已取消本次接力'))
               rec.branch = ws.branch
               dirty = true
             }
@@ -1684,6 +1714,25 @@ export class GuardEngine {
             paused.target.model === meter?.runtime?.model && paused.target.effort === meter?.runtime?.effort &&
             boundInput(paused, matched.cursor, false) && this.verifiedNaturalEnd(paused, rec, matched)
           if (await this.rememberReview(card, reviewWindows, cleanLegacyEnd ? { rec, row: matched!, chain: paused! } : undefined)) dirty = true
+          // Index clean settled turns before applying display expiry, follow-up
+          // dismissal or short-session suggestions. No saved card grants access.
+          const completed = matched?.cursor.counting
+          if (finished && health === 'normal' && exact && matched && meter && uuid(rolloutId) &&
+              completed?.closed && completed.lastTaskId && completed.completedTask === completed.lastTaskId &&
+              completed.completedAt && Math.abs(completed.completedAt - agent.stateStartedAt) <= 30_000 &&
+              !completed.readOnlyAudit && !completed.grantMarker && !completed.grantConflict && !completed.awaitingSnapshot &&
+              !agent.terminalId && rec.sessionId && !rec.chainId && !orphan && !rec.relayed && !rec.brakePending &&
+              !rec.brakeError && !recorded && !finalFence && !otherBrake && !outcomeInterrupted && !managedByProjectRelay &&
+              !rec.ignored && !rec.warned && !meter.failed && !meter.interrupted && meter.ended && !meter.abnormal &&
+              !meter.turnFailure && !meter.unmatchedTools && !meter.compacted && !meter.brakeTurns && meter.rounds > 0 &&
+              pressure > 0 && !nearLimit(card, settings) && runtime?.model && runtime.effort === 'xhigh' &&
+              runtime.rule === 'strict' && !runtime.redline && !runtime.switched && !runtime.effortChanged &&
+              this.desktop.resolveChat && this.desktop.submitPlan) {
+            const ticket = createHash('sha256').update(JSON.stringify([key, rolloutId, matched.identity,
+              matched.size, matched.ctimeMs, matched.mtimeMs, completed.lastTaskId, completed.completedAt,
+              meter.rounds, meter.toolCalls, pressure, runtime.model, rec.stateStartedAt])).digest('hex')
+            this.dispatchRows.set(key, { ticket, row: matched, card, fence: dispatchFence(rolloutId, completed.lastTaskId) })
+          }
           if (expiredCard) continue
           const review = windowReview(card)
           if (card.brakeUnavailable && agent.state !== 'done') {
@@ -1737,24 +1786,6 @@ export class GuardEngine {
             if (old?.dismissed && old.card.lastEventAt === card.lastEventAt &&
                 old.card.stateStartedAt === card.stateStartedAt) continue
             card.followUp = true
-            // Never restore delivery authority from a saved follow-up. Require
-            // the current host, a complete successful turn and its actual model.
-            const c = matched?.cursor.counting
-            if (exact && matched && meter && c?.closed && c.lastTaskId && c.completedTask === c.lastTaskId &&
-                c.completedAt && Math.abs(c.completedAt - agent.stateStartedAt) <= 30_000 &&
-                rec.dispatchedTask !== c.lastTaskId && !c.readOnlyAudit && !c.grantMarker && !pendingRound &&
-                !agent.terminalId && rec.sessionId && !rec.chainId && !orphan && !rec.relayed && !rec.brakePending &&
-                !rec.brakeError && !recorded && !otherBrake && !outcomeInterrupted && !managedByProjectRelay &&
-                !rec.warned && !meter.failed && !meter.interrupted && meter.ended && !meter.abnormal &&
-                !meter.unmatchedTools && !meter.compacted && !meter.brakeTurns && meter.rounds > 0 &&
-                meter.rounds < PIRTEN_LIMITS.minRounds && pressure > 0 && !nearLimit(card, settings) &&
-                runtime?.model && runtime.effort === 'xhigh' && runtime.rule === 'strict' &&
-                !runtime.redline && !runtime.switched && !runtime.effortChanged &&
-                this.desktop.resolveChat && this.desktop.submitPlan) {
-              const ticket = createHash('sha256').update(JSON.stringify([key, rolloutId, matched.identity,
-                c.lastTaskId, c.completedAt, meter.rounds, pressure, runtime.model, rec.stateStartedAt])).digest('hex')
-              this.dispatchRows.set(key, { ticket, row: matched })
-            }
             if (!old || JSON.stringify(old.card) !== JSON.stringify(card)) {
               this.store.followUps[rolloutId] = { card }
               dirty = true
@@ -1958,7 +1989,8 @@ export class GuardEngine {
     try {
       const permitted = async () => await this.chainReady(c, path) && await verify() &&
         surface === this.settings.launchSurface &&
-        this.settings.enabled && this.settings.autoRelay && c.phase === 'reserved' && !this.stopped
+        this.settings.enabled && this.settings.autoRelay && c.phase === 'reserved' && !this.stopped &&
+        !expired(c, this.now()) && c.count <= this.settings.maxRelaysPerChain
       if (!await permitted()) throw Error()
       const receipt = await this.desktop.launch({
         workspaceId, path, ...c.target, surface,
@@ -2233,8 +2265,8 @@ export class GuardEngine {
         rec.relayed || rec.warned || rec.brakePending ||
         rec.brakeError || this.hasOtherBrake(rec) || (!ref.reauthorization && this.targets.get(ref.key) !== row) ||
         this.store.deliveries[threadKey(card.sessionId)] || !row.cursor.counting.lastTaskId) throw invalid()
-    if (![scope, acceptance].every(s => typeof s === 'string' && s.trim() && !/[\r\n]/.test(s) && s.length <= 900))
-      throw Error(this.t('请分两栏填写任务范围与验收要求，每栏一行。'))
+    const hint = directHint(scope, acceptance)
+    if (hint) throw Error(this.t(hint))
     const old = rec.chainId || ref.reauthorization ? await this.replacement(windowRef(card), rec) : undefined
     const target = relayTarget(this.settings, row.meter.runtime)
     const id = threadKey(card.sessionId).slice(7)
@@ -2485,8 +2517,14 @@ export class GuardEngine {
     rec.relayed = true
     if ('stop' in decision) return this.finishChain(c, decision.stop, decision.done)
     const next = decision.next
-    await this.reserve(next, c)
-    await this.launchChain(next, rec.workspacePath, verify)
+    this.advancingSources.set(rec, c)
+    try {
+      await this.reserve(next, c)
+      await this.launchChain(next, rec.workspacePath, async () =>
+        await verify() && !this.failedChains.has(c) && !overdue() && !expired(c, this.now()))
+    } finally {
+      this.advancingSources.delete(rec)
+    }
     this.addRecent({ project: c.project, workspaceId: c.workspace, branch: c.branch,
       rounds: m.rounds, contextTokens: m.context, outcome: 'relayed', handoffStatus: next.index > c.index ? 'DONE' : 'CONTINUE',
       relayedToTerminalId: next.terminal ?? null, chainCount: next.count, completedAt: now,
@@ -2633,7 +2671,7 @@ export class GuardEngine {
     if (matches.length !== 1) return false
     const { ws, agent } = matches[0]
     if (ws.id !== rec.workspaceId || normalizePath(ws.path) !== normalizePath(rec.workspacePath) ||
-        !isCodexAgent(agent.agent) || agent.terminalId !== rec.terminalId ||
+        ws.branch !== rec.branch || !isCodexAgent(agent.agent) || agent.terminalId !== rec.terminalId ||
         agent.state !== state || agent.stateStartedAt !== started) return false
     if (viaLaunch !== !!rec.viaLaunch || proof !== rec.cliBinding ||
         (viaLaunch || proof ? !!agent.sessionId : agent.sessionId !== id)) return false
@@ -2815,7 +2853,10 @@ export class GuardEngine {
       const snap = await handoffSnapshot(rec.workspacePath).catch(() => null)
       if (snap && snap.time === modified && snap.hash && (!chain || snap.hash !== chain.before)) {
         const doc = evaluateHandoffText(snap.body)
-        ready = doc.validHead && doc.project === rec.project && doc.marker === marker && doc.sectionsFound.length === 4
+        const stageMatches = !chain || (doc.stage === chain.index + 1 &&
+          doc.total === (chain.direct ? 1 : chain.stages.length))
+        ready = doc.validHead && stageMatches && doc.project === rec.project &&
+          doc.marker === marker && doc.sectionsFound.length === 4
       }
     }
     const phase = closingPhase(rec.lastState, row?.cursor, ready, !!rec.finishWait || !!chain)
@@ -3212,7 +3253,7 @@ export class GuardEngine {
       }
     }
     const result = await this.triggerBrake(rec, 'manual', this.now(), target)
-    return { ...result, snapshot: await this.refresh() }
+    return { ...result, snapshot: await this.refresh(true) }
   }
 
   async acknowledgeReview(id: string): Promise<GuardSnapshot> {
@@ -3270,7 +3311,7 @@ export class GuardEngine {
       this.addLog('info', ignored ? this.t('已忽略该窗口的自动监控') : this.t('已恢复该窗口的自动监控'), rec.project)
     }
     await this.saveStore()
-    return this.refresh()
+    return this.refresh(true)
   }
 
   async setSetting(
@@ -3299,7 +3340,7 @@ export class GuardEngine {
     await this.reloadSettings()
     this.addLog('info', this.t('已更新设置 {0}', key))
     await this.saveStore()
-    return this.refresh()
+    return this.refresh(true)
   }
 
   private async focusTerminal(terminalId: string): Promise<{ focused: boolean }> {
@@ -3317,17 +3358,59 @@ export class GuardEngine {
     return { opened: Boolean(res?.opened) }
   }
 
+  private chatMatches(rec: PersistedSessionState, link: ChatLink) {
+    return uuid(link.chatId) && (!rec.chatId || rec.chatId === link.chatId) &&
+      (rec.chatLaunchMarker ? this.store.chatLaunches[rec.chatLaunchMarker]?.chatId === link.chatId
+        : !Object.values(this.store.chatLaunches).some(p => p.chatId === link.chatId))
+  }
+
+  // Return only selectable metadata from the requested workspace. The prompt
+  // never crosses the panel bridge during review. CLI and Host workspace IDs
+  // use different namespaces, so both inventories are scoped by the same path.
+  async dispatchHistory(query: HistoryQuery): Promise<HistoryResult> {
+    const unavailable = () => ({ choices: [], message: this.t('工作区或窗口已变化，请重新选择。') })
+    if (!query?.workspaceId || !query.stamp || this.stopped || !this.desktop.dispatchChats) return unavailable()
+    try {
+      const snapshot = await this.refresh(true)
+      const ws = snapshot.workspaces.find(w => w.id === query.workspaceId)
+      if (!ws?.path || ws.dispatchStamp !== query.stamp) return unavailable()
+      const advice = dispatchAdvice(snapshot, ws.id)
+      if (!advice.available || advice.waiting.length || advice.busy.length || this.busyPath(ws.path) ||
+          this.reservations.has(normalizePath(ws.path)) || await isManagedByProjectRelay(ws.path))
+        return { choices: [], message: this.t('工作区有活动任务、待确认操作或接力，暂不能续发。') }
+      const links = await this.desktop.dispatchChats(ws.path)
+      if (!await this.dispatchCurrent(query, ws.path)) return unavailable()
+      const choices = []
+      for (const { card, ticket, fence } of this.dispatchRows.values()) {
+        if (this.store.deliveries[fence] || card.workspaceId !== ws.id || card.workspacePath !== ws.path) continue
+        const rec = this.store.sessions[card.key]
+        const matches = links.filter(l => l.threadId === card.rolloutId)
+        const link = matches[0]
+        if (matches.length !== 1 || !rec || !card.runtime?.model || !this.chatMatches(rec, link) || link.turnState !== 'settled' ||
+            Math.abs(link.turnAt - card.stateStartedAt) > 30_000) continue
+        choices.push({ chatId: link.chatId, threadId: link.threadId, ticket: historyTicket(query.stamp, ticket, link),
+          title: card.title.slice(0, 120), model: card.runtime.model, rounds: card.rounds,
+          contextTokens: card.contextTokens, completedAt: card.stateStartedAt })
+      }
+      choices.sort((a, b) => b.completedAt - a.completedAt)
+      return { choices, message: choices.length ? '' : this.t('此工作区没有可核验的历史 Chat。') }
+    } catch {
+      return { choices: [], message: this.t('窗口列表未核实，请刷新后重试。') }
+    }
+  }
+
   // Check the complete inventory again after slow filesystem / CLI work. A
   // path selector must resolve to exactly the workspace the user reviewed.
-  private async dispatchCurrent(request: DispatchRequest, path: string) {
+  private async dispatchCurrent(request: DispatchRequest | HistoryQuery, path: string) {
     const list = await this.orca.host.call('workspace.list', { includeStatus: true })
     if (list.truncated !== false) return false
     const local = list.workspaces.filter(w => isLocalWorkspace(w.hostId, w.path)).map(workspaceOption)
     const targets = local.filter(w => w.id === request.workspaceId || normalizePath(w.path!) === normalizePath(path))
     if (targets.length !== 1 || targets[0].id !== request.workspaceId || targets[0].path !== path) return false
-    if (!matchesDestination(request, local)) return false
+    if ('prompt' in request && !matchesDestination(request, local)) return false
     const response = await this.orca.host.call('agents.list', { workspaceId: request.workspaceId })
     return !incompleteList(response) && !this.stopped && !this.lastError && !this.busyPath(path) &&
+      (('route' in request && request.route === 'new') || response.agents.every(a => a.state === 'done')) &&
       this.dispatchStamp(targets[0], response.agents) === request.stamp
   }
 
@@ -3339,7 +3422,9 @@ export class GuardEngine {
     if (!request || !validPrompt(request.prompt) || typeof request.manual !== 'boolean' ||
         (request.planFirst !== undefined && (request.route !== 'new' || typeof request.planFirst !== 'boolean')) ||
         !request.workspaceId || !request.stamp || !request.route || this.stopped) return blocked()
-    const { prompt, workspaceId, route } = request
+    const { prompt, workspaceId, route, history } = request
+    if (route === 'history' ? !history || !uuid(history.chatId) || !uuid(history.threadId) ||
+        typeof history.ticket !== 'string' : history !== undefined) return blocked()
     const snapshot = await this.refresh(true)
     const ws = snapshot.workspaces.find(w => w.id === workspaceId)
     const path = ws?.path
@@ -3369,38 +3454,45 @@ export class GuardEngine {
         return result(launch.ok ? 'sent' : 'unknown', launch.message)
       }
 
-      const card = advice.choices.find(s => s.dispatchTicket === route)
-      const target = card && this.dispatchRows.get(card.key)
+      if (advice.busy.length || advice.waiting.length) return blocked()
+      const suggested = advice.choices.find(s => s.dispatchTicket === route)
+      const target = history ? [...this.dispatchRows.values()].find(({ card }) =>
+        card.workspaceId === workspaceId && card.rolloutId === history.threadId)
+        : suggested && this.dispatchRows.get(suggested.key)
+      const card = target?.card
       const rec = card && this.store.sessions[card.key]
-      if (!card?.sessionId || !target || target.ticket !== route || !rec || rec.workspacePath !== path ||
+      if (!card?.sessionId || !target || (!history && target.ticket !== route) || !rec ||
+          rec.workspaceId !== workspaceId || rec.workspacePath !== path ||
           !this.desktop.resolveChat || !this.desktop.submitPlan) return blocked()
       const row = target.row
       const task = row.cursor.counting.lastTaskId
       const thread = threadKey(card.sessionId).slice(7)
-      if (!task || !uuid(thread) || rec.dispatchedTask === task) return blocked()
+      if (!task || !uuid(thread)) return blocked()
+      const { fence } = target
+      if (fence !== dispatchFence(thread, task) || this.store.deliveries[fence]) return blocked()
       const link = await this.desktop.resolveChat(path, thread, true)
-      if (!link || link.turnState === 'open' || link.threadId !== thread || !uuid(link.chatId) ||
-          (rec.chatId && rec.chatId !== link.chatId) ||
-          (!rec.chatLaunchMarker && Object.values(this.store.chatLaunches).some(p => p.chatId === link.chatId)) ||
-          (rec.chatLaunchMarker && this.store.chatLaunches[rec.chatLaunchMarker]?.chatId !== link.chatId)) return blocked()
+      if (!link || link.turnState !== 'settled' || link.threadId !== thread || !this.chatMatches(rec, link) ||
+          (history && (link.chatId !== history.chatId || Math.abs(link.turnAt - card.stateStartedAt) > 30_000 ||
+            historyTicket(request.stamp, target.ticket, link) !== history.ticket))) return blocked()
       const current = async () => await this.index.confirmForAction(row) &&
         await this.currentBinding(rec, 'done', card.stateStartedAt, row) &&
         await this.dispatchCurrent(request, path) && await unchanged(row) &&
         !this.stopped && !rec.warned && !rec.ignored && !rec.brakePending && !rec.brakeError && !rec.chainId &&
-        !rec.relayed && !this.store.deliveries[threadKey(thread)] && this.dispatchRows.get(card.key)?.ticket === route &&
-        this.findCard(windowRef(card))?.followUp === true
+        !rec.relayed && !this.store.deliveries[threadKey(thread)] && this.chatMatches(rec, link) &&
+        this.dispatchRows.get(card.key)?.ticket === target.ticket &&
+        (!!history || this.findCard(windowRef(card))?.followUp === true)
       if (!await current()) return blocked()
       // Fence the completed task before submission. A crash or uncertain
       // receipt never causes another attempt on that same turn.
-      rec.dispatchedTask = task
+      this.store.deliveries[fence] = true
       await this.saveStore()
       const receipt = await this.desktop.submitPlan(path, link, prompt, async () => {
         if (!await current()) return false
         consume()
         return true
-      })
+      }, true)
       if (!attempted) {
-        delete rec.dispatchedTask
+        delete this.store.deliveries[fence]
         await this.saveStore()
         return blocked()
       }

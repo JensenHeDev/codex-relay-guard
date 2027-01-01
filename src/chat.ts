@@ -85,28 +85,45 @@ function running(p: Place, state = 'working'): boolean {
     !!p.worktreeId && uuid(p.orcaSessionId)
 }
 
+// Only CLI IDs from this exact local workspace reach the point-read index.
+// History is opt-in. A pane in the list is a candidate, never authority to send.
+export async function chatInventory(
+  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, done: boolean, exclusive = false
+) {
+  const list = await run(['agent', 'list', '--worktree', 'path:' + path])
+  if (list.truncated !== false || !Array.isArray(list.agents)) return []
+  if (exclusive && list.agents.some(a => a.state !== 'done' ||
+      (a.mainAgentState !== undefined && a.mainAgentState !== 'done'))) return []
+  const rows = list.agents.filter(a => a.kind === 'chat' && a.agent === 'codex')
+  if (!rows.length || rows.some(a => !uuid(a.orcaSessionId))) return []
+  const state = done ? 'done' : 'working'
+  const bindings = links(rows.map(a => a.orcaSessionId!), done)
+  return bindings.flatMap(link => {
+    if (!uuid(link.threadId) || !Number.isSafeInteger(link.fence) ||
+        !Number.isSafeInteger(link.turnAt) || link.turnAt <= 0 ||
+        (done && link.turnState === 'open') || (exclusive && link.turnState !== 'settled') ||
+        bindings.some(b => b !== link && (b.threadId === link.threadId || b.chatId === link.chatId))) return []
+    const found = rows.filter(a => a.orcaSessionId === link.chatId)
+    return found.length === 1 && running(found[0], state) && found[0].worktreeId === link.worktreeId
+      ? [{ link, paneKey: found[0].paneKey }] : []
+  })
+}
+
 export async function resolveChat(
-  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, threadId: string, done = false
+  run: (args: string[]) => Promise<ChatReply>, links: ReadLinks, path: string, threadId: string, done = false,
+  exclusive = false
 ): Promise<ChatLink | null> {
   if (!uuid(threadId)) return null
-  const list = await run(['agent', 'list', '--worktree', 'path:' + path])
-  if (list.truncated !== false || !Array.isArray(list.agents)) return null
-  const rows = list.agents.filter((a) => a.kind === 'chat' && a.agent === 'codex')
-  if (!rows.length || rows.some((a) => !uuid(a.orcaSessionId))) return null
-  const state = done ? 'done' : 'working'
-  const matches = links(rows.map((a) => a.orcaSessionId!), done).filter((l) => l.threadId === threadId)
+  const matches = (await chatInventory(run, links, path, done, exclusive)).filter(x => x.link.threadId === threadId)
   if (matches.length !== 1) return null
-  const link = matches[0]
-  if (done && link.turnState === 'open') return null
-  const found = rows.filter((a) => a.orcaSessionId === link.chatId)
-  if (found.length !== 1 || !running(found[0], state) || found[0].worktreeId !== link.worktreeId ||
-      !Number.isSafeInteger(link.fence) || !Number.isSafeInteger(link.turnAt) || link.turnAt <= 0) return null
+  const { link, paneKey } = matches[0]
+  const state = done ? 'done' : 'working'
   const show = await run(['agent', 'show', 'orca_session_id:' + link.chatId])
   if (show.kind !== 'chat' || show.orcaSessionId !== link.chatId ||
       !Array.isArray(show.places) || show.places.length !== 1) return null
   const place = show.places[0]
   return running(place, state) && place.orcaSessionId === link.chatId &&
-    place.worktreeId === link.worktreeId && place.paneKey === found[0].paneKey ? link : null
+    place.worktreeId === link.worktreeId && place.paneKey === paneKey ? link : null
 }
 
 export function currentLink(links: ReadLinks, expected: ChatLink, done = false): boolean {

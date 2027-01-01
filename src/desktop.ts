@@ -1,5 +1,5 @@
 // Use the local CLI for native Chat, launch options and panel selection. Never use a shell.
-import { acceptedSteer, currentLink, readLocalLinks, resolveChat, uuid,
+import { acceptedSteer, chatInventory, currentLink, readLocalLinks, resolveChat, uuid,
   type ChatLink, type ChatReply, type ReadLinks } from './chat'
 import { normalizePath } from './rollout'
 import { execFile } from 'node:child_process'
@@ -25,7 +25,8 @@ export interface DesktopActions {
   openPanel(): Promise<void>
   linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
-  submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>): Promise<string | null>
+  dispatchChats?(path: string): Promise<ChatLink[]>
+  submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>, exclusive?: boolean): Promise<string | null>
   resolveChat?(path: string, threadId: string, done?: boolean): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
   completed?(chatId: string, requestId: string): Promise<boolean | 'pending'>
@@ -119,9 +120,13 @@ export function desktopActions(
       return rows.length === 1 && rows[0].chatId === chatId && uuid(rows[0].threadId)
         ? rows[0].threadId : null
     },
-    async submitPlan(path, link, prompt, current) {
+    async dispatchChats(path) {
+      if (!canChat() || !isAbsolute(path)) return []
+      return (await chatInventory(run, links, path, true, true)).map(item => item.link)
+    },
+    async submitPlan(path, link, prompt, current, exclusive) {
       if (!canChat()) return null
-      const fresh = await resolveChat(run, links, path, link.threadId, true)
+      const fresh = await resolveChat(run, links, path, link.threadId, true, exclusive)
       if (!fresh || fresh.chatId !== link.chatId || fresh.worktreeId !== link.worktreeId ||
           fresh.turnAt !== link.turnAt || fresh.fence !== link.fence || !await current() || !currentLink(links, link, true)) return null
       // A pasted list or flag must remain one positional message, never a CLI option.
