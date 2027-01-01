@@ -35,7 +35,7 @@ Monitor local Codex Chat and CLI windows from the Orca sidebar. See which task n
 
 ## Check the destination before sending
 
-Choose **Smart dispatch** and paste a task that names a project or folder. Check the workspace path, then confirm a new window or an eligible original Chat. If the match is ambiguous or missing, select the workspace yourself. Check the original window before retrying an uncertain delivery.
+Choose **Smart dispatch** and paste a task that names a project or folder. Check the workspace path, then confirm a new window or an eligible original Chat. If the match is ambiguous or missing, select the workspace yourself. For a closed tab, use **Choose an existing Chat** and select a record or paste the full Chat ID or threadId. If delivery is uncertain, check Orca history and avoid resending.
 
 The default stop request comes at **75 responses or 180K context tokens**. At 33 responses and 152K, Guard only shows a warning. Relay chains respect lower custom thresholds. [See unlock and relay conditions](docs/en/RELAY.md)
 

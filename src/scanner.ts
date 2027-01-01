@@ -108,6 +108,7 @@ async function sample(handle: Awaited<ReturnType<typeof open>>, offset: number, 
 // entire displayed log is still present, even after a same-inode rewrite.
 type PrefixHash = ReturnType<typeof createHash>
 const prefixes = new WeakMap<RolloutCacheEntry, PrefixHash>()
+const closedDigests = new WeakMap<RolloutCacheEntry, string>()
 type Reader = Awaited<ReturnType<typeof open>>
 
 async function readRecords(handle: Reader, cursor: RolloutCursor, offset: number, end: number, hash?: PrefixHash) {
@@ -165,6 +166,7 @@ export async function readMeter(entry: RolloutFileEntry, cache: Cache): Promise<
       if (!sameFile(after, before)) return null
       const result = snapshot(before, cursor, offset, head, tail)
       if (offset === before.size && !cursor.counting.closed) prefixes.set(result, hash)
+      if (offset === before.size && cursor.counting.closed) closedDigests.set(result, hash.digest('hex'))
       cache.set(entry.file, result)
       return result
     } finally {
@@ -173,6 +175,12 @@ export async function readMeter(entry: RolloutFileEntry, cache: Cache): Promise<
   } catch {
     return null
   }
+}
+
+// Reuse the digest already computed by the parser without persisting it or
+// changing how a closed log is reparsed after a subsequent append.
+export function rolloutDigest(row: RolloutCacheEntry) {
+  return closedDigests.get(row)
 }
 
 export function completeRollout(entry: RolloutCacheEntry): boolean {

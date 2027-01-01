@@ -21,7 +21,7 @@ Codex Relay Guard runs as an Orca **trusted worker**. It has the local user's No
 
 The worker reads local Codex JSONL records, including tool input and output for matching and check evidence. The historical cache stores derived state and pairing information. Private storage may include local paths, titles, branches, identifiers, alerts, follow-ups and the current stage plan or successor scope and acceptance criteria. When a chain finishes or pauses, the grant text in private storage is replaced by stage numbers. The original prompt may remain in Orca, Codex logs or local process arguments.
 
-Chat verification reads identity metadata from the Windows Orca index in read-only mode. The worker uses the local Orca CLI to launch tasks and steer verified turns. Messages submitted to an agent are handled under the agent provider's own data policy. Guard does not operate a network service, proxy requests or query online compliance scores. A file named `HANDOFF.md` can contain sensitive work. Exclude it from public commits.
+Chat verification reads the Windows Orca index in read-only mode. An explicit history lookup checks local identity, ownership, tab, queue and turn status metadata against Codex logs. It does not select message bodies, tool output or credentials from the index. Closed entries use completion times instead of conversation titles. The worker uses the local Orca CLI to launch tasks and steer verified turns. Messages submitted to an agent are handled under the agent provider's own data policy. Guard does not operate a network service, proxy requests or query online compliance scores. A file named `HANDOFF.md` can contain sensitive work. Exclude it from public commits.
 
 Paired phone reports expose short project and branch names, task state and usage in a registered local folder. Disable reports and verify all three pages are redacted before removing the folder, uninstalling or downgrading. Never enter credentials or confidential material into a goal or stage list.
 
@@ -31,7 +31,7 @@ Paired phone reports expose short project and branch names, task state and usage
 
 插件在本机解析 Codex 日志及工具结果，历史缓存保留派生状态与配对信息。私有存储可能包含路径、标题、分支、标识、事件、跟进记录和当前计划或后继授权范围及验收要求。结束或暂停后，已存授权正文会替换为序号。原始提示仍可能出现在 Orca 对话、Codex 日志或进程参数中。不要在任务和阶段清单中输入凭据或保密资料。
 
-原生 Chat 核验只读 Windows 本机索引中的身份信息。插件通过本机 Orca CLI 启动和引导已核实的会话。交给代理的信息适用代理服务商的数据政策。插件不代理网络请求，不查询站点评分。请将工作区交接文件排除在公开提交之外。手机报告会显示项目和分支短名。请限制文件夹访问，停用或降级前先关闭摘要并核对三页内容。
+原生 Chat 核验以只读方式访问 Windows 本机 Orca 索引。用户主动查询历史时，插件核对身份、运行归属、标签、队列、回合状态与本地 Codex 日志。不从索引提取消息正文、工具输出或凭据。已关标签以完成时间代替对话标题。插件通过本机 Orca CLI 启动和引导已核实的会话。交给代理的信息适用代理服务商的数据政策。插件不代理网络请求，不查询站点评分。请将工作区交接文件排除在公开提交之外。手机报告会显示项目和分支短名。请限制文件夹访问，停用或降级前先关闭摘要并核对三页内容。
 
 ## Report a concern · 报告问题
 

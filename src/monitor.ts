@@ -2,7 +2,8 @@ import { translator, fixedMessage } from './messages'
 // Core Codex monitoring and automatic HANDOFF.md relay engine.
 import { closingLabel, closingPhase } from './closing'
 import { uuid } from './chat'
-import { dispatchAdvice, matchesDestination, nearLimit, validPrompt, type DispatchRequest, type DispatchResult, type HistoryQuery, type HistoryResult } from './dispatch'
+import type { ClosedLink } from './closed-chat'
+import { dispatchLimit, type HistoryChoice, dispatchAdvice, matchesDestination, nearLimit, validPrompt, type DispatchRequest, type DispatchResult, type HistoryQuery, type HistoryResult } from './dispatch'
 import { advance, advanceDirect, directPrompt, boundInput, chainPrompt, checkWork, expired, handoffRules, handoffSnapshot, newChain, NIGHT, validChain, type Chain } from './chain'
 import { directHint, launchEffort, relayTarget, targetLabel, taskTarget, type LaunchTarget, type TaskOptions } from './launch'
 import { MobileReport } from './mobile'
@@ -10,7 +11,7 @@ import { boundCli, markedPrompt, observeCli, provenCli, sameDirectory, type CliB
 import type { ChatLink } from './chat'
 import { isStrictModel, modelName, runtimeEffort, runtimeIssues, runtimeLabel, runtimeNotices, runtimeSummary } from './runtime'
 import {
-  RolloutIndex, assessRow, expectedFor, completeRollout, matchRolloutForWorkspaceAgent, readForDirectGrant, unchanged,
+  RolloutIndex, readMeter, rolloutDigest, assessRow, expectedFor, completeRollout, matchRolloutForWorkspaceAgent, readForDirectGrant, unchanged,
   type LaunchExpectations, type RolloutCacheEntry
 } from './scanner'
 import { basename } from 'node:path'
@@ -342,7 +343,7 @@ export function computeUsagePct(rounds: number, contextTokens: number, settings:
   }
 }
 
-function chatStartThread(rec: PersistedSessionState, row: RolloutCacheEntry, path: string, at: number): string | null {
+function chatStartThread(rec: Pick<PersistedSessionState, 'terminalId' | 'workspacePath'>, row: RolloutCacheEntry, path: string, at: number): string | null {
   const meta = row.meter.meta
   const start = Date.parse(meta?.timestamp ?? '')
   if (rec.terminalId || !uuid(meta?.id) || meta.source !== 'other' ||
@@ -3364,6 +3365,78 @@ export class GuardEngine {
         : !Object.values(this.store.chatLaunches).some(p => p.chatId === link.chatId))
   }
 
+  private historyBusy(path: string) {
+    const key = normalizePath(path)
+    return this.busyPath(path) || Object.values(this.store.sessions).some(s =>
+      normalizePath(s.workspacePath) === key && !s.relayed && !s.ignored &&
+      (s.warned || s.brakePending || s.brakeError || s.finishWait || s.lastState !== 'done')) ||
+      this.store.recent.some(r => r.pendingChat && normalizePath(r.pendingChat.path) === key &&
+        this.now() - r.pendingChat.at < NIGHT.bindingMs)
+  }
+
+  // Detached records never become monitored panes, relay grants or suggestions.
+  // A retained launch receipt is an additional constraint, never a substitute
+  // for the live index, the final provider turn and a complete native rollout.
+  private closedAllowed(ws: WorkspaceOption, link: ClosedLink, row: RolloutCacheEntry) {
+    const { chatId, threadId, closed } = link
+    const key = threadKey(threadId)
+    const m = row.meter, c = row.cursor.counting
+    const marker = c.launchId
+    const launches = Object.entries(this.store.chatLaunches).filter(([id, p]) =>
+      id === marker || p.chatId === chatId || p.thread === threadId)
+    if (marker || launches.length) {
+      const p = launches[0]?.[1]
+      if (!marker || launches.length !== 1 || launches[0][0] !== marker || p.chatId !== chatId ||
+          p.workspaceId !== ws.id || p.thread !== threadId || p.fileIdentity !== row.identity ||
+          chatStartThread({ terminalId: null, workspacePath: ws.path! }, row, p.path, p.at) !== threadId) return false
+    }
+    const check = assessRow(row, this.settings.strictModelAliases, this.store.expectations)
+    return !this.stopped && !this.historyBusy(ws.path!) && link.turnState === 'settled' &&
+      !this.store.ignoredKeys.some(k => k === 'sess:' + threadId || k === 'sess:orca_session_id:' + threadId) &&
+      !this.store.deliveries[key] && !this.store.deliveries['final:' + key] && !this.store.defenses[key] &&
+      !Object.values(this.store.sessions).some(s => s.chatId === chatId || s.sessionId && threadKey(s.sessionId) === key) &&
+      !Object.values(this.store.chains).some(c => c.thread === threadId || c.parent === threadId || c.chat === chatId) &&
+      !this.store.recent.some(r => r.pendingChat?.chatId === chatId) &&
+      completeRollout(row) && c.nativeChat && !c.brokenHistory && !m.meta?.subagent &&
+      m.meta?.id === threadId && (!m.meta.sessionId || m.meta.sessionId === threadId) &&
+      !!m.meta.cwd && normalizePath(m.meta.cwd) === normalizePath(ws.path!) &&
+      c.closed && c.lastTaskId === closed.task && c.completedTask === closed.task &&
+      !!c.taskAt && !!c.completedAt && c.taskAt <= c.completedAt && Math.abs(c.completedAt - link.turnAt) <= 30_000 &&
+      !c.readOnlyAudit && !c.grantMarker && !c.grantConflict && !c.guardMarker && !c.closedGuard && !c.awaitingSnapshot &&
+      !m.failed && !m.interrupted && m.ended && !m.abnormal && !m.turnFailure && !m.unmatchedTools &&
+      !m.compacted && !m.brakeTurns && m.rounds > 0 && m.context > 0 && m.userTurns > 0 &&
+      !dispatchLimit(m.rounds, m.context, m.toolCalls, this.settings) &&
+      m.runtime?.model === closed.model && m.runtime.effort === 'xhigh' && !m.runtime.effortChanged &&
+      check.rule === 'strict' && !check.redline && !check.switched && !m.runtime.nonXhigh
+  }
+
+  private async closedTargets(ws: WorkspaceOption, stamp: string, links: ClosedLink[], reserved?: string) {
+    const targets: { choice: HistoryChoice; row: RolloutCacheEntry; fence: string; link: ClosedLink }[] = []
+    if (!links.length) return targets
+    // A separate index includes old date folders and detects duplicate files
+    // without changing polling caches, even during a concurrent refresh.
+    const index = new RolloutIndex()
+    const files = await index.scan(this.getCodexHome(), 0, this.now(), new Set(links.map(l => l.threadId)))
+    for (const link of links) {
+      const { threadId, chatId, closed, turnAt } = link
+      const fence = dispatchFence(threadId, closed.task)
+      if (this.store.deliveries[fence] && fence !== reserved) continue
+      const matches = files.filter(f => f.name.endsWith('-' + threadId + '.jsonl'))
+      if (matches.length !== 1 || !matches[0].file.replace(/\\/g, '/').endsWith('/sessions/' + closed.suffix)) continue
+      const row = await readMeter(matches[0], new Map())
+      if (!row || !this.closedAllowed(ws, link, row)) continue
+      const digest = rolloutDigest(row)
+      if (!digest) continue
+      const ticket = 'closed.' + historyTicket(stamp, JSON.stringify([closed, row.identity, row.size,
+        row.ctimeMs, row.mtimeMs, digest]), link)
+      const title = this.t('已关标签 · {0}', new Date(turnAt).toLocaleString(this.settings.language))
+      const choice: HistoryChoice = { chatId, threadId, ticket, title, model: closed.model, closed: true,
+        rounds: row.meter.rounds, contextTokens: row.meter.context, completedAt: turnAt }
+      targets.push({ choice, row, fence, link })
+    }
+    return targets
+  }
+
   // Return only selectable metadata from the requested workspace. The prompt
   // never crosses the panel bridge during review. CLI and Host workspace IDs
   // use different namespaces, so both inventories are scoped by the same path.
@@ -3375,12 +3448,15 @@ export class GuardEngine {
       const ws = snapshot.workspaces.find(w => w.id === query.workspaceId)
       if (!ws?.path || ws.dispatchStamp !== query.stamp) return unavailable()
       const advice = dispatchAdvice(snapshot, ws.id)
-      if (!advice.available || advice.waiting.length || advice.busy.length || this.busyPath(ws.path) ||
+      if (!advice.available || advice.waiting.length || advice.busy.length || this.historyBusy(ws.path) ||
           this.reservations.has(normalizePath(ws.path)) || await isManagedByProjectRelay(ws.path))
         return { choices: [], message: this.t('工作区有活动任务、待确认操作或接力，暂不能续发。') }
       const links = await this.desktop.dispatchChats(ws.path)
-      if (!await this.dispatchCurrent(query, ws.path)) return unavailable()
-      const choices = []
+      const closed = await this.desktop.closedChats?.(ws.path)
+      if (closed === null) return { choices: [], message: this.t('工作区有活动任务、待确认操作或接力，暂不能续发。') }
+      const choices = (await this.closedTargets(ws, query.stamp, (closed ?? []).filter(c =>
+        !links.some(l => l.chatId === c.chatId || l.threadId === c.threadId)))).map(t => t.choice)
+      if (!await this.dispatchCurrent(query, ws.path) || this.reservations.has(normalizePath(ws.path))) return unavailable()
       for (const { card, ticket, fence } of this.dispatchRows.values()) {
         if (this.store.deliveries[fence] || card.workspaceId !== ws.id || card.workspacePath !== ws.path) continue
         const rec = this.store.sessions[card.key]
@@ -3401,24 +3477,35 @@ export class GuardEngine {
 
   // Check the complete inventory again after slow filesystem / CLI work. A
   // path selector must resolve to exactly the workspace the user reviewed.
-  private async dispatchCurrent(request: DispatchRequest | HistoryQuery, path: string) {
+  private async dispatchCurrent(request: DispatchRequest | HistoryQuery, path: string, detached?: string) {
     const list = await this.orca.host.call('workspace.list', { includeStatus: true })
     if (list.truncated !== false) return false
+    if (!('route' in request && request.route === 'new') && (list.statusTruncated ||
+        list.workspaces.some(w => w.id === request.workspaceId &&
+          (w.status?.state === 'working' || w.status?.state === 'permission')))) return false
     const local = list.workspaces.filter(w => isLocalWorkspace(w.hostId, w.path)).map(workspaceOption)
     const targets = local.filter(w => w.id === request.workspaceId || normalizePath(w.path!) === normalizePath(path))
     if (targets.length !== 1 || targets[0].id !== request.workspaceId || targets[0].path !== path) return false
     if ('prompt' in request && !matchesDestination(request, local)) return false
+    if (detached) {
+      const others = await Promise.all(local.filter(w => w.id !== request.workspaceId).map(w =>
+        this.orca.host.call('agents.list', { workspaceId: w.id })))
+      if (others.some(r => incompleteList(r) || r.agents.some(a => a.sessionId && threadKey(a.sessionId) === threadKey(detached)))) return false
+    }
     const response = await this.orca.host.call('agents.list', { workspaceId: request.workspaceId })
     return !incompleteList(response) && !this.stopped && !this.lastError && !this.busyPath(path) &&
-      (('route' in request && request.route === 'new') || response.agents.every(a => a.state === 'done')) &&
+      (('route' in request && request.route === 'new') || (!this.historyBusy(path) &&
+        response.agents.every(a => a.state === 'done' && (!detached || !a.sessionId || threadKey(a.sessionId) !== threadKey(detached))))) &&
       this.dispatchStamp(targets[0], response.agents) === request.stamp
   }
 
   async dispatch(request: DispatchRequest): Promise<DispatchResult> {
     const result = (status: DispatchResult['status'], message: string): DispatchResult =>
       ({ status, message, snapshot: this.buildSnapshot() })
-    const blocked = () => result('blocked', this.t('未发送。请刷新并重新核对工作区和窗口。'))
-    const unknown = () => result('unknown', this.t('投递未确认，请先检查目标窗口，勿重复发送。'))
+    const blocked = () => result('blocked', request?.route === 'history'
+      ? this.t('历史记录或工作区状态未核实，未发送。请刷新后重试。') : this.t('未发送。请刷新并重新核对工作区和窗口。'))
+    const unknown = () => result('unknown', request?.route === 'history'
+      ? this.t('原线程投递未确认，请核对 Orca 历史，勿重复发送。') : this.t('投递未确认，请先检查目标窗口，勿重复发送。'))
     if (!request || !validPrompt(request.prompt) || typeof request.manual !== 'boolean' ||
         (request.planFirst !== undefined && (request.route !== 'new' || typeof request.planFirst !== 'boolean')) ||
         !request.workspaceId || !request.stamp || !request.route || this.stopped) return blocked()
@@ -3454,7 +3541,46 @@ export class GuardEngine {
         return result(launch.ok ? 'sent' : 'unknown', launch.message)
       }
 
-      if (advice.busy.length || advice.waiting.length) return blocked()
+      if (advice.busy.length || advice.waiting.length || !this.desktop.submitPlan ||
+          /^\/(?:compact|clear|new|resume)(?:\s|$)/i.test(prompt.trim())) return blocked()
+
+      // Open and closed paths share one durable, per-provider-task reservation.
+      // Only a verified pre-send refusal may release it. Never retry a send.
+      const deliver = async (link: ChatLink | ClosedLink, fence: string, current: (final?: boolean) => Promise<boolean>, key?: string) => {
+        if (this.store.deliveries[fence] || !await current()) return blocked()
+        this.store.deliveries[fence] = true
+        await this.saveStore()
+        const receipt = await this.desktop.submitPlan!(path, link, prompt, async prove => {
+          if (!await current(true) || (prove && !prove())) return false
+          consume()
+          return true
+        }, true)
+        if (!attempted) {
+          delete this.store.deliveries[fence]
+          await this.saveStore()
+          return blocked()
+        }
+        if (key) this.dispatchRows.delete(key)
+        await this.refresh(true)
+        return uuid(receipt) ? result('sent', this.t('原 Chat 已接收 · {0}', ws.label)) : unknown()
+      }
+      if (history?.ticket.startsWith('closed.')) {
+        const records = await this.desktop.closedChats?.(path)
+        const hits = records?.filter(l => l.chatId === history.chatId && l.threadId === history.threadId)
+        if (!hits || hits.length !== 1) return blocked()
+        const [target] = await this.closedTargets(ws, request.stamp, hits)
+        if (!target || target.choice.ticket !== history.ticket) return blocked()
+        const { row, link, fence } = target
+        return await deliver(link, fence, async final => {
+          // Repeat discovery after agent show and storage. A second file for
+          // the same UUID invalidates the review even if the first is unchanged.
+          if (final && (await this.closedTargets(ws, request.stamp, hits, fence))[0]?.choice.ticket !== history.ticket)
+            return false
+          return !await isManagedByProjectRelay(path) && await this.dispatchCurrent(request, path, link.threadId) &&
+            await unchanged(row) && !!this.closedAllowed(ws, link, row)
+        })
+      }
+
       const suggested = advice.choices.find(s => s.dispatchTicket === route)
       const target = history ? [...this.dispatchRows.values()].find(({ card }) =>
         card.workspaceId === workspaceId && card.rolloutId === history.threadId)
@@ -3481,24 +3607,7 @@ export class GuardEngine {
         !rec.relayed && !this.store.deliveries[threadKey(thread)] && this.chatMatches(rec, link) &&
         this.dispatchRows.get(card.key)?.ticket === target.ticket &&
         (!!history || this.findCard(windowRef(card))?.followUp === true)
-      if (!await current()) return blocked()
-      // Fence the completed task before submission. A crash or uncertain
-      // receipt never causes another attempt on that same turn.
-      this.store.deliveries[fence] = true
-      await this.saveStore()
-      const receipt = await this.desktop.submitPlan(path, link, prompt, async () => {
-        if (!await current()) return false
-        consume()
-        return true
-      }, true)
-      if (!attempted) {
-        delete this.store.deliveries[fence]
-        await this.saveStore()
-        return blocked()
-      }
-      this.dispatchRows.delete(card.key)
-      await this.refresh(true)
-      return uuid(receipt) ? result('sent', this.t('原 Chat 已接收 · {0}', ws.label)) : unknown()
+      return await deliver(link, fence, current, card.key)
     } catch {
       // CLI errors may contain command arguments. Never return or log them.
       if (attempted) await this.refresh(true).catch(() => {})

@@ -1,6 +1,6 @@
 // Shared, local-only decisions. The panel can suggest a route. Only the worker
 // has live workspace, rollout and Chat evidence to actually use it.
-import { PIRTEN_LIMITS, RELAY_LIMITS, reachedWarning, waterline, type GuardSnapshot, type MonitoredSession, type WorkspaceOption } from './protocol'
+import { PIRTEN_LIMITS, RELAY_LIMITS, reachedWarning, windowLimits, type GuardSnapshot, type MonitoredSession, type WorkspaceOption } from './protocol'
 
 export interface DispatchRequest {
   prompt: string
@@ -24,6 +24,7 @@ export interface HistoryChoice extends HistoryRef {
   rounds: number
   contextTokens: number
   completedAt: number
+  closed?: boolean
 }
 
 export type HistoryQuery = Pick<DispatchRequest, 'workspaceId' | 'stamp'>
@@ -77,11 +78,16 @@ export function matchesDestination(request: DispatchRequest, workspaces: readonl
   return hits.length === 1 ? hits[0].id === request.workspaceId : request.manual === true
 }
 
+export function dispatchLimit(rounds: number, tokens: number, tools: number,
+  settings: Pick<GuardSnapshot['settings'], 'warningRounds' | 'warningTokensK'>) {
+  return rounds * 5 >= settings.warningRounds * 4 || tokens >= settings.warningTokensK * 800 ||
+    tools >= RELAY_LIMITS.warningRounds || reachedWarning(rounds, tokens, RELAY_LIMITS)
+}
+
 export function nearLimit(card: MonitoredSession, settings: GuardSnapshot['settings']) {
   // Finished cards intentionally have no live warning badge. Keep the raw
   // ratios here so a completed high-context turn is never offered for reuse.
-  const { peak } = waterline(card, settings)
-  return peak >= 80 || card.toolCalls >= RELAY_LIMITS.warningRounds || reachedWarning(card.rounds, card.contextTokens, RELAY_LIMITS) || !!card.pendingLimit
+  return dispatchLimit(card.rounds, card.contextTokens, card.toolCalls, windowLimits(card, settings)) || !!card.pendingLimit
 }
 
 export function dispatchAdvice(snapshot: GuardSnapshot, workspaceId: string) {

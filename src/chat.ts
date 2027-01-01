@@ -73,7 +73,8 @@ export interface ChatReply {
   status?: string
   requestId?: string
   outcome?: string | { kind?: string; handle?: string; sessionId?: string }
-  receipt?: { mode?: string; detail?: string; orcaSessionId?: string; requestId?: string; delivery?: string }
+  receipt?: { mode?: string; detail?: string; orcaSessionId?: string; requestId?: string; delivery?: string
+    chat?: { sessionId?: string; epoch?: string; fence?: number } }
 }
 
 export const uuid = (id: unknown): id is string =>

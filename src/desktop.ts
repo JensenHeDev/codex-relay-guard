@@ -1,6 +1,7 @@
 // Use the local CLI for native Chat, launch options and panel selection. Never use a shell.
 import { acceptedSteer, chatInventory, currentLink, readLocalLinks, resolveChat, uuid,
   type ChatLink, type ChatReply, type ReadLinks } from './chat'
+import { readClosedChats, type ClosedLink, type ReadClosed } from './closed-chat'
 import { normalizePath } from './rollout'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -26,7 +27,9 @@ export interface DesktopActions {
   linkedThread?(chatId: string, includeSettled?: boolean): string | null
   terminalInstance?(terminalId: string, path: string, launching?: boolean): Promise<string | null>
   dispatchChats?(path: string): Promise<ChatLink[]>
-  submitPlan?(path: string, link: ChatLink, prompt: string, current: () => Promise<boolean>, exclusive?: boolean): Promise<string | null>
+  closedChats?(path: string): Promise<ClosedLink[] | null>
+  submitPlan?(path: string, link: ChatLink | ClosedLink, prompt: string,
+    current: (prove?: () => boolean) => Promise<boolean>, exclusive?: boolean): Promise<string | null>
   resolveChat?(path: string, threadId: string, done?: boolean): Promise<ChatLink | null>
   steer?(link: ChatLink, prompt: string): Promise<{ attempted: false } | { attempted: true; requestId: string | null }>
   completed?(chatId: string, requestId: string): Promise<boolean | 'pending'>
@@ -39,6 +42,7 @@ type LaunchFields = {
 }
 
 type CliResult = ChatReply & Pick<LaunchFields, 'prompt'> & {
+  worktree?: { id?: string; hostId?: string; path?: string }
   plugins?: { pluginKey?: string; status?: string; panels?: { id?: string }[] }[]
   terminal?: { handle?: string; incarnationId?: string; worktreePath?: string; executionHostId?: string
     orphaned?: boolean; connected?: boolean; writable?: boolean; agentIdentity?: string }
@@ -99,7 +103,8 @@ const runLocal: CliRunner = (args) => new Promise((resolve, reject) => {
 })
 
 export function desktopActions(
-  orca: OrcaWorkerApi, run: CliRunner = runLocal, links: ReadLinks = readLocalLinks
+  orca: OrcaWorkerApi, run: CliRunner = runLocal, links: ReadLinks = readLocalLinks,
+  history: ReadClosed | undefined = links === readLocalLinks && run === runLocal ? readClosedChats : undefined
 ): DesktopActions {
   const canChat = () => ['agent:read', 'terminal:send'].every((cap) =>
     orca.grantedCapabilities.some((grant) => grant === cap))
@@ -112,7 +117,26 @@ export function desktopActions(
       t.connected === true && t.writable === true && uuid(t.incarnationId) &&
       (t.agentIdentity === 'codex' || (launching && !t.agentIdentity)) ? t.incarnationId : null
   }
+  // SDK and CLI workspace IDs have different namespaces. Resolve the reviewed
+  // path independently, never build selectors or file paths from pasted IDs.
+  async function closedChats(path: string) {
+    if (!history || !canChat() || !orca.grantedCapabilities.includes('workspace:read') || !isAbsolute(path)) return null
+    const selector = ['--worktree', 'path:' + path]
+    const { worktree: ws } = await run(['worktree', 'show', ...selector])
+    if (!ws?.id || ws.hostId !== 'local' || !ws.path || normalizePath(ws.path) !== normalizePath(path)) throw Error()
+    const list = await run(['agent', 'list', ...selector])
+    if (list.truncated !== false || !Array.isArray(list.agents) || list.agents.some(a =>
+        a.state !== 'done' || a.mainAgentState !== undefined && a.mainAgentState !== 'done' ||
+        a.worktreeId !== ws.id || a.hostId !== 'local' || a.kind === 'chat' && !uuid(a.orcaSessionId))) return null
+    const records = history(ws.id)
+    if (!records) return null
+    const open = new Set(list.agents.map(a => a.orcaSessionId))
+    return records.filter(l => l.worktreeId === ws.id && !open.has(l.chatId) && uuid(l.chatId) && uuid(l.threadId) &&
+      records.every(r => r === l || (l.chatId !== r.chatId && l.threadId !== r.threadId)))
+  }
+
   return {
+    closedChats: history ? closedChats : undefined,
     terminalInstance,
     linkedThread(chatId, includeSettled) {
       if (!canChat() || !uuid(chatId)) return null
@@ -126,12 +150,29 @@ export function desktopActions(
     },
     async submitPlan(path, link, prompt, current, exclusive) {
       if (!canChat()) return null
-      const fresh = await resolveChat(run, links, path, link.threadId, true, exclusive)
-      if (!fresh || fresh.chatId !== link.chatId || fresh.worktreeId !== link.worktreeId ||
-          fresh.turnAt !== link.turnAt || fresh.fence !== link.fence || !await current() || !currentLink(links, link, true)) return null
+      if ('closed' in link) {
+        if (!exclusive || !history) return null
+        const same = (rows: ClosedLink[] | null) => {
+          const hits = rows?.filter(r => r.chatId === link.chatId || r.threadId === link.threadId)
+          return hits?.length === 1 && JSON.stringify(hits[0]) === JSON.stringify(link)
+        }
+        if (!same(await closedChats(path))) return null
+        const show = await run(['agent', 'show', 'orca_session_id:' + link.chatId])
+        if (show.kind !== 'chat' || show.orcaSessionId !== link.chatId ||
+            !Array.isArray(show.places) || show.places.length !== 0 ||
+            !await current(() => same(history(link.worktreeId)))) return null
+      } else {
+        const fresh = await resolveChat(run, links, path, link.threadId, true, exclusive)
+        if (!fresh || fresh.chatId !== link.chatId || fresh.worktreeId !== link.worktreeId ||
+            fresh.turnAt !== link.turnAt || fresh.fence !== link.fence || !await current() || !currentLink(links, link, true)) return null
+      }
       // A pasted list or flag must remain one positional message, never a CLI option.
       const text = prompt.startsWith('-') ? '\n' + prompt : prompt
       const result = await run(['agent', 'send', 'orca_session_id:' + link.chatId, text])
+      if ('closed' in link) {
+        const proof = result.receipt?.chat
+        if (proof?.sessionId !== link.chatId || proof.fence !== link.fence || proof.epoch !== link.closed.epoch) return null
+      }
       return acceptedSteer(result, link, true)
     },
     async resolveChat(path, threadId, done = false) {

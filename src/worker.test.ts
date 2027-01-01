@@ -12,6 +12,7 @@ import type { Chain } from './chain'
 import { MobileReport, mobileContent } from './mobile'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { desktopActions, parseCliResult, type CliRunner } from './desktop'
+import type { ClosedLink } from './closed-chat'
 
 // Inject a stand-in for the desktop. Tests and checks never invoke the real CLI.
 const workerModule = {
@@ -5448,6 +5449,130 @@ test('clearing a shortfall is durable, stale-safe and does not ignore the next t
 
 // Exercise the production matching, scanner, native Chat resolver, CLI argument
 // builder and receipt parser. Only the host, local index and subprocess are fakes.
+async function detachedFixture(mode = 'ok') {
+  const f = makeFixture({ fresh: true, tokens: mode === 'pressure' ? 144000 : 12000, ageMs: 70 * 86_400_000 })
+  const at = f.agent.stateStartedAt
+  f.agents.length = 0
+  const file = f.addLog(cliThread, mode === 'rounds' ? 60 : 5, 1)
+  const base = readFileSync(file, 'utf8').replace('"turn_id":"0"', '"turn_id":"' + cliInstance + '"')
+  writeFileSync(file, base.replace('"cwd":', '"source":"vscode","originator":"orca_desktop","cwd":'))
+  appendModel(file, 'gpt-6.3-astra', 'xhigh', at)
+  appendFileSync(file, logEvent('task_complete', at, { turn_id: cliInstance }))
+  const link: ClosedLink = { chatId: successorChat, threadId: cliThread, turnAt: at, worktreeId: 'local-id',
+    fence: 4, turnState: 'settled', closed: { epoch: successorChat, sequence: 20, task: cliInstance,
+      suffix: file.replace(/\\/g, '/').split('/sessions/')[1], model: 'gpt-6.3-astra' } }
+  const calls: string[][] = []
+  let changed = false
+  const run: CliRunner = async args => {
+    if (args[0] === 'worktree') return { worktree: { id: 'local-id', hostId: 'local', path: f.path } }
+    if (args[1] === 'list') return { agents: [], truncated: mode === 'partial' }
+    if (args[1] === 'show') {
+      changed = true
+      if (mode === 'copy') writeFileSync(file.replace('rollout-test-', 'rollout-copy-'), readFileSync(file, 'utf8'))
+      if (mode === 'grew') appendFileSync(file, logEvent('task_started', at + 100, { turn_id: 'next' }))
+      if (mode === 'waiting') f.agents.push({ ...f.agent, agent: 'other', state: 'waiting' })
+      return { kind: 'chat', orcaSessionId: mode === 'wrong-id' ? cliInstance : successorChat,
+        places: mode === 'restored' ? [{ paneKey: 'unexpected' }] : [] }
+    }
+    calls.push(args)
+    if (mode === 'lost') throw Error('private task body')
+    return { status: 'accepted', receipt: { requestId: cliInstance, orcaSessionId: successorChat,
+      delivery: mode === 'queued' ? 'admitted_queued' : 'admitted_submitted',
+      chat: { sessionId: mode === 'redirect' ? cliInstance : successorChat,
+        fence: mode === 'fence' ? 5 : 4, epoch: mode === 'epoch' ? cliInstance : successorChat } } }
+  }
+  const mount = () => mountWorker({ default: orca => startWorker(orca, desktopActions(orca, run, () => [], id => {
+    if (mode === 'held' || id !== 'local-id') return null
+    if (mode === 'ambiguous') return [link, { ...link, chatId: cliInstance }]
+    return [{ ...link, closed: { ...link.closed, sequence: changed && mode === 'race' ? 21 : link.closed.sequence } }]
+  })), deactivate }, { host: f.host })
+  const worker = await mount()
+  const snap = await worker.request('guard.snapshot')
+  const query = { workspaceId: 'fixture', stamp: snap.workspaces[0].dispatchStamp! }
+  const review = () => worker.request('guard.dispatchHistory', query)
+  const request = { ...query, prompt: 'demo verify the parser fix', route: 'history', manual: false }
+  return { ...f, file, link, at, calls, worker, mount, review, request }
+}
+
+for (const mode of ['ok', 'lost', 'queued', 'redirect', 'fence', 'epoch']) {
+  test('closed Chat uses one original thread submission, persists even on uncertainty · ' + mode, async () => {
+    const f = await detachedFixture(mode)
+    const { choices } = await f.review()
+    assert.equal(choices.length, 1)
+    const [history] = choices
+    assert.equal(history.closed, true)
+    assert.equal(history.threadId, cliThread)
+    assert.ok(!JSON.stringify(choices).includes(f.home))
+    assert.deepEqual(f.calls, [])
+    for (const bad of [{ ticket: history.ticket.slice(7) }, { chatId: cliThread }, { threadId: cliInstance }])
+      assert.equal((await f.worker.request('guard.dispatch', { ...f.request, history: { ...history, ...bad } })).status, 'blocked')
+    const request = { ...f.request, history }
+    const results = await Promise.all([1, 2].map(() => f.worker.request('guard.dispatch', request)))
+    assert.deepEqual(results.map(r => r.status).sort(), ['blocked', mode === 'ok' ? 'sent' : 'unknown'])
+    assert.deepEqual(f.calls, [['agent', 'send', 'orca_session_id:' + successorChat, request.prompt]])
+    assert.equal(f.host.callsOf('agent.resume').length + f.host.callsOf('terminal.sendText').length, 0)
+    assert.ok(!JSON.stringify([results, f.host.data().storage]).includes(request.prompt))
+    await f.worker.request('guard.clearHistory')
+    await f.worker.deactivate()
+    const again = await f.mount()
+    const stamp = (await again.request('guard.snapshot')).workspaces[0].dispatchStamp!
+    assert.deepEqual((await again.request('guard.dispatchHistory', { workspaceId: 'fixture', stamp })).choices, [])
+    assert.equal((await again.request('guard.dispatch', { ...request, stamp })).status, 'blocked')
+    assert.equal(f.calls.length, 1)
+    await again.deactivate()
+  })
+}
+
+for (const mode of ['rounds', 'pressure', 'held', 'partial', 'ambiguous', 'missing', 'cut', 'filtered', 'aborted',
+  'model', 'task', 'stale', 'duplicate', 'cli', 'tools', 'effort', 'unfinished', 'compacted', 'busy', 'permission']) {
+  test('closed Chat requires complete, safe and exclusive history · ' + mode, async () => {
+    const f = await detachedFixture(mode)
+    const { at, file, link } = f
+    const body = readFileSync(file, 'utf8')
+    if (mode === 'cut') appendFileSync(file, '{"payload":')
+    if (mode === 'missing') writeFileSync(file, body.replace('function_call_output', 'missing'))
+    if (mode === 'cli') writeFileSync(file, body.replace('"vscode"', '"cli"'))
+    if (mode === 'duplicate') writeFileSync(file.replace('rollout-test-', 'rollout-copy-'), body)
+    if (mode === 'aborted') appendFileSync(file, logEvent('turn_aborted', at))
+    if (mode === 'filtered') appendFileSync(file, logEvent('task_complete', at, { turn_id: cliInstance,
+      error: { message: 'credential filter' } }) + logEvent('task_started', at, { turn_id: cliInstance }) +
+      logEvent('task_complete', at, { turn_id: cliInstance }))
+    if (mode === 'model') link.closed.model = 'gpt-6.3-other'
+    if (mode === 'effort') appendModel(file, link.closed.model, 'high', at)
+    if (mode === 'task') link.closed.task = successorChat
+    if (mode === 'stale') link.turnAt += 31000
+    if (mode === 'busy') f.agents.push({ ...f.agent, agent: 'other', state: 'blocked' })
+    if (mode === 'permission') f.host.respond('workspace.list', () => ({ truncated: false, workspaces: [
+      { id: 'fixture', kind: 'worktree', project: 'demo', name: 'demo', branch: 'main', path: f.path, hostId: 'local',
+        status: { state: 'permission', unread: false, terminalCount: 0, lastActivityAt: null } }
+    ] }))
+    if (mode === 'compacted') appendFileSync(file, logEvent('context_compacted', at))
+    if (mode === 'unfinished') appendFileSync(file, logEvent('task_started', at, { turn_id: 'x' }))
+    if (mode === 'tools') {
+      const pair = body.split('\n').filter(l => l.includes('function_call')).slice(0, 2).join('\n') + '\n'
+      writeFileSync(file, body.replace(/(?=\{[^\n]*"task_complete")/, () => pair.repeat(70)))
+    }
+    const result = await f.review()
+    assert.deepEqual(result.choices, [])
+    assert.ok(result.message)
+    assert.deepEqual(f.calls, [])
+    await f.worker.deactivate()
+  })
+}
+
+for (const mode of ['race', 'wrong-id', 'restored', 'grew', 'copy', 'waiting', 'replaced', 'slash']) {
+  test('closed Chat final recheck never falls back · ' + mode, async () => {
+    const f = await detachedFixture(mode)
+    const [history] = (await f.review()).choices
+    assert.ok(history)
+    if (mode === 'replaced') f.link.closed.sequence++
+    if (mode === 'slash') Object.assign(f.request, { prompt: '/clear', manual: true })
+    assert.equal((await f.worker.request('guard.dispatch', { ...f.request, history })).status, 'blocked')
+    assert.deepEqual(f.calls, [])
+    await f.worker.deactivate()
+  })
+}
+
 async function dispatchFixture(mode = 'ok', rounds = 6, ageMs = 5_000) {
   const f = makeFixture({ fresh: true, rounds, ageMs, tokens: mode === 'high' ? 144_000 : 12_000 })
   f.agent.terminalId = mode === 'terminal' ? 'fixture-t1' : null

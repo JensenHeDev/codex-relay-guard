@@ -1392,7 +1392,7 @@ for (const [en, byId, width] of [[false, false, 280], [true, true, 320], [false,
     const queries: unknown[] = [], sent: unknown[] = []
     const host = mockHost({ requests: {
       'guard.snapshot': () => snap,
-      'guard.dispatchHistory': query => { queries.push(query); return { choices: [pastChat], message: '' } },
+      'guard.dispatchHistory': query => { queries.push(query); return { choices: [{ ...pastChat, closed: byId }], message: '' } },
       'guard.dispatch': req => { sent.push(req); return { status: 'sent', message: 'accepted', snapshot: snap } }
     } })
     view = await mount({ setup: panelModule.setup, default: () =>
@@ -1414,6 +1414,7 @@ for (const [en, byId, width] of [[false, false, 280], [true, true, 320], [false,
     if (byId) await view.type(field, '  ' + pastChat.threadId.toUpperCase() + '  ', { replace: true })
     else await view.select({ label: en ? 'Eligible Chats' : '可续接的 Chat' }, pastChat.chatId)
     assert.ok(view.find({ text: /Parser tests/ }))
+    assert.equal(!!view.find({ text: en ? /tab may stay closed/ : /标签可能保持关闭/ }), byId)
     assert.ok(view.find({ text: en ? '24 rounds / 48K' : '24 轮 / 48K' }))
     assert.equal(view.find(confirm)?.props.disabled, false)
     assert.deepEqual(sent, [])

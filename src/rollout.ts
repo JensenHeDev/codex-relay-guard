@@ -157,6 +157,8 @@ export interface RolloutCursor extends RolloutMeter {
     awaitingSnapshot?: boolean
     pendingTokens?: number
     invalidLine?: boolean
+    nativeChat?: boolean
+    brokenHistory?: boolean
   }
 }
 
@@ -394,7 +396,10 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
   if (type === 'turn_context' || type === 'token_usage_record' || (type === 'session_meta' && !meter.meta)) {
     meter.runtime = observeRuntime(meter.runtime, type, payload, ts)
   }
+  if (type === 'session_meta' && meter.meta) meter.counting.brokenHistory = true
   if (type === 'session_meta' && !meter.meta) {
+    meter.counting.nativeChat = payload.source === 'vscode' && payload.originator === 'orca_desktop' &&
+      !payload.forked_from_id && !payload.parent_thread_id
     // A fork can replay the parent's session_meta after its own header.
     const source = payload.source
     meter.meta = {
@@ -494,6 +499,10 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       observeUserTurn(meter, 'event', ts, payload.message)
     }
     if (msgType === 'task_started') {
+      const prior = meter.counting
+      if (!meter.meta || !payload.turn_id || (prior.lastTaskId &&
+          (!meter.ended || prior.completedTask !== prior.lastTaskId || meter.unmatchedTools)))
+        prior.brokenHistory = true
       const id = typeof payload.turn_id === 'string' ? payload.turn_id : undefined
       if (!id || id !== meter.counting.lastTaskId) {
         const c = meter.counting
@@ -519,6 +528,8 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       meter.turnFailure = null
     }
     if (msgType === 'task_complete' || msgType === 'turn_aborted') {
+      if (!meter.counting.lastTaskId || meter.counting.lastTaskId !== payload.turn_id || meter.unmatchedTools)
+        meter.counting.brokenHistory = true
       meter.counting.userSources.clear()
       meter.counting.closed = true
       meter.counting.completedAt = ts > 0 ? ts : undefined

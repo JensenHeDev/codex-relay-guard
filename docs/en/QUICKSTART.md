@@ -20,7 +20,7 @@ Codex Relay Guard monitors local Codex Chat and CLI sessions in Orca on Windows.
 
 Choose **Smart dispatch**. Paste up to 2,000 characters and check the matched path and branch. If no workspace matches or several match, choose one manually. Choose a new session or a verified short Chat.
 
-To resume development or verification, choose **Send to → Choose an existing Chat**. Select the Chat or paste its full Orca Chat ID (with or without `orca_session_id:`) or Codex `threadId`. Check the title, both ID suffixes, model and usage, then choose **Confirm follow-up**. Guard sends the prompt once to that Chat. Reopen a closed Chat in Orca first. If delivery is uncertain, check the original Chat before sending anything else. [See eligibility rules](PANEL.md#choose-an-existing-chat).
+To resume development or verification, choose **Send to → Choose an existing Chat**. Select the Chat or paste its full Orca Chat ID (with or without `orca_session_id:`) or Codex `threadId`. Check the title, both ID suffixes, model and usage, then choose **Confirm follow-up**. Guard sends the prompt once to that Chat. Eligible closed tabs appear by completion time. You can send without reopening the tab, which may stay closed. If delivery is uncertain, check Orca history and avoid resending. [See eligibility rules](PANEL.md#choose-an-existing-chat).
 
 ## Choose a relay mode
 

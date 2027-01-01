@@ -73,7 +73,8 @@ declare const process: {
   readonly resourcesPath?: string
   readonly execPath: string
   getBuiltinModule?(name: 'node:sqlite'): {
-    DatabaseSync: new (path: string, options: { readOnly: true }) => {
+    DatabaseSync: new (path: string, options: { readOnly: boolean }) => {
+      exec(sql: string): void
       prepare(query: string): { all(id: string): unknown[] }
       close(): void
     }

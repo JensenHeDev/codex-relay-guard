@@ -200,6 +200,7 @@ export function dispatchPanel(snapshot: GuardSnapshot,
         </Row>
         <Text size="xs">Chat · {original.chatId.slice(-8)} / threadId · {original.threadId.slice(-8)}</Text>
         <Text size="xs">{wrap(original.model)} · xhigh</Text>
+        {original.closed ? <Text size="xs" tone="warning">{t('将直接投递到原线程，标签可能保持关闭。')}</Text> : null}
         <Text size="xs" muted>{t('仅用于继续开发或验证。确认后只向原 Chat 发送一次。')}</Text>
       </> : <>
         {list && !recent.length ? <Text size="xs" tone="warning">
@@ -207,7 +208,7 @@ export function dispatchPanel(snapshot: GuardSnapshot,
         </Text> : id.trim() ? <Text size="xs" tone="warning">
           {t('未匹配到唯一可续接的会话，请核对完整 ID 和工作区。')}
         </Text> : null}
-        <Text size="xs" muted>{t('仅列出已正常结束的本机 Chat。已关闭的请先在 Orca 恢复原会话。')}</Text>
+        <Text size="xs" muted>{t('仅列出已正常结束的本机 Chat，含可核验的已关标签。')}</Text>
         <Text size="xs" muted>{t('接近上限、曾被凭据拦截、异常中断或工具回执不全的会话不能续发。')}</Text>
         <Button size="xs" variant="ghost" disabled={pending}
           onPress={() => loadHistory(request)}>{t('重新核验')}</Button>
