@@ -38,7 +38,7 @@ export function relayProgress(s: MonitoredSession, cfg: GuardSettings): RelayPro
   const suffix = paused ? t('已暂停') : past ? t('上次记录') :
     count > limit ? t('已超链上限') : full ? t('已达链上限') : last ? t('仅余1次') : t('余{0}', left)
   return {
-    stage: c?.direct ? t('后继直接执行') : c ? t('阶段 {0}/{1}', c.step, c.total) : '',
+    stage: c?.ordinary ? t('普通自动接力') : c?.direct ? t('后继直接执行') : c ? t('阶段 {0}/{1}', c.step, c.total) : '',
     label: (past ? t('接力 {0}', count) : t('接力 {0}/{1}', count, limit)) + ' · ' + suffix,
     tone: full ? 'danger' : near || paused ? 'warning' : past ? 'neutral' : 'accent',
     attention: paused || near, last, full, pending: false

@@ -42,6 +42,10 @@ test('both languages show the effective round and context limits independently f
       const cfg = { ...DEFAULT_SETTINGS, language, warningRounds, warningTokensK }
       assert.ok(directPrompt({ ...c, direct: true, phase: 'reserved' }, cfg).includes(rounds + ' / ' + tokens + 'K'))
       const limit = rounds + (language === 'en' ? ' rounds / ' : ' 轮 / ') + tokens + 'K'
+      const ordinary = directPrompt({ ...c, direct: true, ordinary: true }, cfg)
+      assert.ok(ordinary.includes(limit))
+      assert.ok(/等待用户确认或修订|Wait for confirmation or revisions/.test(ordinary))
+      assert.ok(c.stages.every(line => !ordinary.includes(line)))
       assert.ok(chainPrompt(c, cfg).includes(limit))
       assert.ok(chainPrompt(c, cfg, true).includes(limit))
     }

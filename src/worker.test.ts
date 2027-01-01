@@ -2,6 +2,7 @@
 // All workspaces, session IDs, and rollout logs are synthetically generated.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { deactivate, startWorker } from './worker'
@@ -609,8 +610,26 @@ test('stops on BLOCKED handoff and enforces maxRelaysPerChain limit', async () =
   assert.ok(snap.recent.some((r) => r.project === 'blocked-app' && r.outcome === 'blocked'))
   assert.ok(snap.recent.some((r) => r.project === 'limit-app' && r.outcome === 'chain_limit'))
   assert.deepEqual(worker.refusals, [])
-
+  const blocked = snap.reviews!.find(r => r.project === 'blocked-app')
+  const limit = snap.reviews!.find(r => r.project === 'limit-app')
+  assert.ok(blocked?.reason.includes('BLOCKED') && blocked.ref?.terminalId === 'term-blocked')
+  assert.ok(limit?.reason.includes('上限') && limit.ref?.terminalId === 'term-limit')
+  assert.equal(snap.reviews!.length, 2)
+  assert.equal((await worker.request('guard.clearHistory')).reviews!.length, 2)
+  await worker.request('guard.acknowledgeReview', { id: blocked!.id })
   await worker.deactivate()
+
+  const next = await mountWorker(workerModule, { host })
+  const restored = await next.request('guard.refresh')
+  assert.deepEqual(restored.reviews!.map(r => r.id), [limit!.id])
+  assert.equal(restored.reviews![0].ref?.terminalId, 'term-limit')
+  await next.request('guard.acknowledgeReview', { id: limit!.id })
+  await next.request('guard.setSetting', { key: 'maxRelaysPerChain', value: 4 })
+  const cleared = await next.request('guard.refresh')
+  assert.equal(cleared.reviews!.length + cleared.recent.length, 0)
+  assert.equal(host.callsOf('agent.launch').length, 0)
+  assert.equal(host.callsOf('terminal.sendText').length, 2)
+  await next.deactivate()
 })
 
 function makeFixture(opts: {
@@ -1583,6 +1602,91 @@ test('paused guard never launches a pending handoff on completion or after re-en
   await worker.deactivate()
 })
 
+for (const mode of ['strict-99', 'strict-100', 'general-101', 'strict-250k', 'general-250k', 'past-error', 'pending-100']) {
+  test('ordinary relay rechecks the source after the brake · ' + mode, async () => {
+    const general = mode.startsWith('general')
+    const rounds = mode.endsWith('250k') || mode === 'past-error' ? 20 : 98
+    const f = makeFixture({ rounds })
+    const file = f.addLog(cliThread, rounds)
+    const at = Date.now()
+    appendModel(file, general ? 'lab/general' : 'gpt-6.3-astra', general ? 'medium' : 'xhigh', at)
+    const w = await mountWorker(workerModule, { host: f.host })
+    assert.ok((await w.request('guard.snapshot')).active[0].warned)
+    if (mode === 'past-error') appendFileSync(file, logEvent('error', at + 1) +
+      logEvent('task_started', at + 2, { turn_id: 'new' }))
+    const end = mode === 'strict-100' ? 100 : mode === 'general-101' ? 101 : rounds + 1
+    for (let n = rounds + 1; n <= end; n++)
+      appendFileSync(file, usageEvent(at + n, n, mode.endsWith('250k') ? 250000 : 190000))
+    if (mode === 'pending-100') appendFileSync(file, JSON.stringify({ type: 'token_usage_record',
+      payload: { response_id: 'last', usage: { output_tokens: 1, total_tokens: 190000 } } }) + '\n')
+    appendFileSync(file, logEvent('task_complete', at + 110, { turn_id: mode === 'past-error' ? 'new' : '1' }))
+    f.writeDoc()
+    f.agent.state = 'done'
+    const snap = await w.request('guard.refresh')
+    const allow = mode === 'strict-99' || mode === 'general-101'
+    assert.equal(snap.recent[0]?.outcome, allow ? 'relayed' : 'manual_stop')
+    if (!allow) {
+      assert.equal(snap.reviews!.length, 1)
+      assert.match(snap.reviews![0].reason, /100 轮|250K|中断|报错/)
+    }
+    await w.deactivate()
+    const next = await mountWorker(workerModule, { host: f.host })
+    assert.equal((await next.request('guard.refresh')).recent.length, 1)
+    assert.equal(f.host.callsOf('agent.launch').length, Number(allow))
+    assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+    await next.deactivate()
+  })
+}
+
+for (const mode of ['current', 'sending', 'session-only', 'late', 'stale', 'foreign', 'other-workspace', 'other-terminal']) {
+  test('ordinary relay keeps a matching failure across a burst of host events · ' + mode, async () => {
+    const f = makeFixture()
+    let engine!: GuardEngine, attempts = 0
+    const report = () => {
+      const since = f.agent.stateStartedAt - Number(mode === 'stale')
+      const event = { workspaceId: 'fixture', paneKey: 'synthetic',
+        workspaceListId: mode === 'other-workspace' ? 'other' : 'fixture',
+        terminalId: mode === 'session-only' ? undefined : mode === 'other-terminal' ? 'other' : f.agent.terminalId!,
+        sessionId: mode === 'foreign' ? successorThread : cliThread, receivedAt: since }
+      engine.recordAgentStatusEvent({ ...event, state: 'done',
+        mainAgent: { state: 'done', stateStartedAt: since, outcome: 'failure' } })
+      // Leave the mismatched hint visible through the final launch check.
+      if (!mode.startsWith('other-')) engine.recordAgentStatusEvent({ ...event, state: 'working',
+        mainAgent: { state: 'working', stateStartedAt: since + 1 } })
+    }
+    const worker = await mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { desktop: {
+        openPanel: async () => {},
+        launch: async spec => {
+          if (mode === 'late') report()
+          if (!await spec.canLaunch?.()) throw Error('cancelled')
+          attempts++
+          return { terminalId: 'synthetic-next', terminalCreated: true, promptDelivered: true }
+        }
+      } })
+    } }, { host: f.host })
+    if (mode === 'sending') f.host.respond('terminal.sendText', () => {
+      report()
+      return { accepted: true }
+    })
+    assert.ok((await engine.refresh()).active[0].warned)
+    f.writeDoc()
+    f.agent.state = 'done'
+    if (mode !== 'late' && mode !== 'sending') report()
+    const end = await engine.refresh()
+    const allow = mode === 'stale' || mode === 'foreign' || mode.startsWith('other-')
+    assert.equal(attempts, Number(allow))
+    if (!allow) assert.equal(end.reviews!.length, 1)
+    await worker.deactivate()
+    const next = await mountWorker(workerModule, { host: f.host })
+    const restored = await next.request('guard.refresh')
+    assert.equal(restored.reviews!.length, Number(!allow))
+    assert.equal(f.host.callsOf('agent.launch').length, 0)
+    assert.equal(f.host.callsOf('terminal.sendText').length, 1)
+    await next.deactivate()
+  })
+}
+
 test('a token-heavy short task cannot qualify itself by writing the handoff', async () => {
   const { host, agent, addLog, writeDoc } = makeFixture({ rounds: 2 })
   const worker = await mountWorker(workerModule, { host })
@@ -2047,6 +2151,11 @@ test('a completed Chat successor respects the inherited chain limit after restar
   const next = await w.request('guard.refresh')
   assert.equal(next.recent[0].outcome, 'chain_limit')
   assert.equal(next.recent[0].chainCount, 1)
+  const review = next.reviews!.find(r => r.ref?.sessionId === child.sessionId)
+  assert.ok(review?.reason.includes('上限'))
+  await w.request('guard.clearHistory')
+  await w.request('guard.acknowledgeReview', { id: review!.id })
+  assert.equal((await w.request('guard.refresh')).reviews!.length, 0)
   assert.equal(f.calls.filter(c => c[1] === 'launch').length, 1)
   await w.deactivate()
 })
@@ -2702,8 +2811,377 @@ for (const mode of ['chat', 'cli', 'restart', 'stale', 'stop', 'ignore', 'switch
       assert.equal(end.max, mode === 'budget' ? 1 : 24)
       assert.ok(!end.parent && !end.file && end.marker !== c.marker && end.direct)
     } else {
-      assert.equal(end.phase, mode === 'done' ? 'done' : 'paused', end.issue)
+      if (mode === 'blocked' || mode === 'foreign') {
+        const paused = await engine.refresh()
+        assert.equal(paused.reviews?.length, 1)
+        assert.ok(paused.reviews![0].reason.includes(end.issue!))
+        await worker.deactivate()
+        worker = await mount()
+        assert.equal((await engine.refresh()).reviews![0].id, paused.reviews![0].id)
+        assert.equal(launches.length, 0)
+      }
+      assert.equal(end.phase, mode === 'done' || mode === 'natural' ? 'done' : 'paused', end.issue)
       assert.ok(!JSON.stringify(end).includes('Implement parser'))
+    }
+    await worker.deactivate()
+  })
+}
+
+for (const mode of ['chat', 'terminal', 'short', 'abort', 'error', 'unconfirmed', 'wrong-link', 'missing-tool', 'hard',
+  'legacy-zh', 'legacy-en', 'legacy-mixed', 'legacy-other', 'legacy-removed', 'legacy-error', 'legacy-locked',
+  'legacy-wrong-link', 'legacy-acknowledged', 'legacy-pending', 'legacy-unknown', 'legacy-handoff',
+  'legacy-warned-at', 'legacy-manual', 'legacy-request', 'legacy-review', 'legacy-time', 'legacy-suffix', 'legacy-peer',
+  'legacy-chat-id', 'legacy-host-wait', 'legacy-receipt', 'legacy-delivery']) {
+  test('only verified clean direct completions avoid pending reviews · ' + mode, async () => {
+    const f = makeFixture({ rounds: 18, tokens: 11000 })
+    if (mode !== 'terminal') f.agent.terminalId = null
+    const file = f.addLog(cliThread, mode === 'short' ? 8 : 18)
+    let time = Date.now(), linked = cliThread
+    appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
+    let engine!: GuardEngine, actions = 0
+    const mount = () => mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => time, desktop: {
+        openPanel: async () => {},
+        terminalInstance: async () => cliInstance,
+        resolveChat: async () => ({ threadId: cliThread, chatId: successorChat, worktreeId: 'fixture', fence: 1, turnAt: time }),
+        linkedThread: () => linked,
+        completed: async () => true,
+        steer: async () => { actions++; throw Error('unexpected stop') },
+        launch: async () => { actions++; throw Error('unexpected launch') }
+      } })
+    } }, { host: f.host })
+    let worker = await mount()
+    const card = (await engine.refresh()).active[0]
+    await engine.authorizeDirect(windowRef(card), card.directTicket!, 'Review changes', 'Check results')
+    if (mode === 'wrong-link') linked = successorThread
+    if (mode === 'missing-tool') appendFileSync(file, JSON.stringify({ timestamp: ++time, type: 'response_item',
+      payload: { type: 'function_call', name: 'exec_command', call_id: 'pending' } }) + '\n')
+    if (mode === 'hard') appendFileSync(file, usageEvent(++time, 19, 250000))
+    if (mode !== 'unconfirmed') appendFileSync(file, logEvent(mode === 'abort' ? 'turn_aborted' : 'task_complete',
+      ++time, { turn_id: '1', ...(mode === 'error' ? { error: 'failed' } : {}) }))
+    f.agent.state = 'done'
+    f.agent.stateStartedAt = time
+    let closed = await engine.refresh()
+    if (mode.startsWith('legacy-')) {
+      await worker.deactivate()
+      const state = JSON.parse(JSON.stringify(f.host.data().storage['guard.state.v1']))
+      const id = state.sessions[card.key].chainId
+      const issue = mode === 'legacy-en' ? 'Window ended without a stop. No successor opened.' :
+        mode === 'legacy-locked' ? '用户已停止本链，当前操作自然结束' : '原窗自然结束，不自动开窗'
+      Object.assign(state.chains[id], { phase: 'paused', recovery: 'blocked', issue })
+      const reviewId = createHash('sha256').update(JSON.stringify([
+        'fixture', cliThread, time, time, id, true, false, 0, false, false, undefined, false, false
+      ])).digest('hex')
+      const notice = { id: reviewId, at: time, project: 'demo', suffix: cliThread.slice(-8),
+        reason: mode === 'legacy-mixed' ? issue + ' · 缺 1 个工具返回' : issue }
+      state.reviews[reviewId] = notice
+      if (mode === 'legacy-other') state.reviews['a'.repeat(64)] = { ...notice, id: 'a'.repeat(64), at: time - 1 }
+      if (mode === 'legacy-acknowledged') state.reviews[reviewId].acknowledged = true
+      if (mode === 'legacy-wrong-link') linked = successorThread
+      if (mode === 'legacy-pending') state.sessions[card.key].brakePending = true
+      if (mode === 'legacy-unknown') state.sessions[card.key].outcomeHint = 'unknown'
+      if (mode === 'legacy-handoff') state.sessions[card.key].handoffIssue = 'Unconfirmed handoff'
+      if (mode === 'legacy-warned-at') state.sessions[card.key].warnedAt = time
+      if (mode === 'legacy-manual') state.sessions[card.key].manualBrake = true
+      if (mode === 'legacy-request') state.chains[id].request = cliInstance
+      if (mode === 'legacy-chat-id') state.sessions[card.key].chatId = successorChat
+      if (mode === 'legacy-host-wait') state.sessions[card.key].hostWaitNotified = true
+      if (mode === 'legacy-receipt') state.sessions[card.key].requestId = cliInstance
+      if (mode === 'legacy-delivery') state.deliveries['thread:' + cliThread] = true
+      if (mode === 'legacy-review') state.chains[id].recovery = 'review'
+      if (mode === 'legacy-time') notice.at--
+      if (mode === 'legacy-suffix') notice.suffix = successorThread.slice(-8)
+      if (mode === 'legacy-peer') f.agents.push({ ...f.agent, state: 'working', sessionId: successorThread })
+      if (mode === 'legacy-error') appendFileSync(file, logEvent('error', ++time))
+      if (mode === 'legacy-removed') f.agents.pop()
+      f.host.respond('storage.get', ({ key }: { key: string }) => ({ value: key === 'guard.state.v1' ? state : null }))
+      worker = await mount()
+      closed = await engine.refresh()
+      const clean = ['legacy-zh', 'legacy-en', 'legacy-other'].includes(mode)
+      assert.equal(closed.reviews!.some(r => r.id === reviewId), !clean && mode !== 'legacy-acknowledged')
+      if (mode === 'legacy-acknowledged') assert.equal(state.reviews[reviewId].acknowledged, true)
+      if (clean) {
+        assert.equal(closed.reviews!.length, Number(mode === 'legacy-other'))
+        assert.ok(!closed.finished.some(c => c.chain?.issue))
+        assert.equal(savedChain(f.host).recovery, 'blocked')
+        assert.equal(savedChain(f.host).phase, 'paused')
+      }
+    } else {
+      const clean = ['chat', 'terminal', 'short'].includes(mode)
+      time += 121000
+      closed = await engine.refresh()
+      assert.equal(closed.reviews!.length, Number(!clean))
+      assert.equal(savedChain(f.host).phase, clean ? 'done' : 'paused')
+      assert.equal(closed.recent[0].outcome, clean ? 'done' : 'blocked')
+      if (mode === 'short') assert.ok(closed.finished.some(c => c.followUp))
+      if (mode === 'terminal') {
+        assert.ok(!savedChain(f.host).recovery)
+        assert.equal(closed.recent[0].rounds, 18)
+        assert.equal(closed.recent[0].contextTokens, 11000)
+      }
+      if (!clean) assert.ok(!closed.reviews![0].reason.includes('原窗自然结束'))
+      await worker.deactivate()
+      worker = await mount()
+      assert.equal((await engine.refresh()).reviews!.length, Number(!clean))
+    }
+    assert.equal(actions + f.host.callsOf('terminal.sendText').length, 0)
+    await worker.deactivate()
+  })
+}
+
+for (const mode of ['rounds', 'context', 'restart', 'fast', 'late-input', 'second', 'hard-rounds', 'hard-context',
+  'no-input', 'same-task', 'wrong-completion', 'abort', 'peer', 'foreign-chat', 'unlinked', 'stopped', 'disabled',
+  'ignored', 'expired', 'unknown-send', 'stale-handoff', 'after-brake', 'replaced-log', 'model', 'plan-header',
+  'fast-split', 'restart-active', 'first-at-limit', 'delayed-close', 'wrong-thread', 'moved', 'late-peer', 'late-thread',
+  'late-abort', 'late-hard', 'malformed', 'extra-input', 'waiting', 'event-only', 'legacy-blocked',
+  'lost-pane', 'lost-stopped', 'orphan-lock', 'fast-failure', 'late-failure', 'fast-bad-time', 'reused-completion',
+  'child', 'child-fast', 'child-unseen', 'child-budget', 'child-restart', 'child-conflict', 'child-extra', 'child-no-tools']) {
+  test('a new Chat task after a natural direct finish · ' + mode, async () => {
+    const delay = mode === 'delayed-close' ? 180_000 : 0
+    const absence = mode.startsWith('lost-') ? 700000 : 0
+    const f = makeFixture({ rounds: 18, tokens: 11000, ageMs: 5000 + delay + absence })
+    f.agent.terminalId = null
+    const file = f.addLog(cliThread, 18)
+    let time = Date.now() - delay - absence, linked = cliThread, chat = successorChat, duringStop = false
+    appendModel(file, 'gpt-6.3-astra', 'xhigh', time)
+    let engine!: GuardEngine, inChild = false
+    const stops: string[] = [], launches: string[] = []
+    const mount = () => mountWorker({ default: orca => {
+      engine = new GuardEngine(orca, { now: () => time, desktop: {
+        openPanel: async () => {},
+        resolveChat: async () => {
+          if (duringStop) {
+            if (mode === 'late-peer') f.agents.push({ ...f.agent, sessionId: successorThread })
+            if (mode === 'late-thread') linked = successorThread
+            if (mode === 'late-abort') appendFileSync(file, logEvent('turn_aborted', ++time))
+            if (mode === 'late-hard') appendFileSync(file, usageEvent(++time, 76, 250000))
+          }
+          if (inChild) return { threadId: successorThread, chatId: cliInstance, worktreeId: 'fixture', fence: 2, turnAt: time }
+          return { threadId: mode === 'wrong-thread' && chat === cliInstance ? successorThread : cliThread,
+            chatId: mode === 'wrong-thread' ? successorChat : chat,
+            worktreeId: mode === 'moved' && chat === cliInstance ? 'elsewhere' : 'fixture', fence: 1, turnAt: time }
+        },
+        linkedThread: id => id === cliInstance ? successorThread : linked,
+        completed: async (id, request) => (id === successorChat || id === cliInstance) && request === cliInstance,
+        steer: async (link, text) => {
+          stops.push(text)
+          assert.equal(link.chatId, inChild ? cliInstance : successorChat)
+          return mode === 'unknown-send' ? { attempted: true, requestId: null } : { attempted: true, requestId: cliInstance }
+        },
+        launch: async spec => {
+          if (!await spec.canLaunch?.()) throw Error('cancelled')
+          launches.push(spec.prompt)
+          return { surface: 'chat', terminalId: null, terminalCreated: false, promptDelivered: true,
+            chatId: inChild ? '77777777-7777-4777-8777-000000000007' : cliInstance }
+        }
+      } })
+    } }, { host: f.host })
+    let worker = await mount()
+    if (mode === 'child-budget') await engine.setSetting('maxRelaysPerChain', 1)
+    const first = (await engine.refresh()).active[0]
+    await engine.authorizeDirect(windowRef(first), first.directTicket!, 'Old private scope', 'Old acceptance')
+    const original = savedChain(f.host)
+    const finish = (turn_id: string) => {
+      appendFileSync(file, logEvent(mode === 'abort' ? 'turn_aborted' : 'task_complete', ++time, { turn_id }))
+      f.agent.state = 'done'
+      f.agent.stateStartedAt = time
+    }
+    const start = (turn_id: string) => {
+      f.agent.state = 'working'
+      f.agent.stateStartedAt = ++time
+      appendFileSync(file, logEvent('task_started', time, { turn_id }))
+      appendModel(file, mode === 'model' ? 'lab/general' : 'gpt-6.3-astra', 'xhigh', ++time)
+    }
+    if (delay) {
+      f.agent.state = 'done'
+      f.agent.stateStartedAt = ++time
+      await engine.refresh()
+      assert.ok(savedChain(f.host).pendingAt)
+    }
+    if (mode === 'fast-bad-time') time -= 30000
+    finish(mode === 'wrong-completion' ? 'foreign' : '1')
+    if (mode === 'fast-bad-time') time += 30000
+    if (mode === 'reused-completion') appendFileSync(file, logEvent('task_complete', ++time, { turn_id: 'foreign' }))
+    if (!mode.startsWith('fast')) {
+      const closed = await engine.refresh()
+      assert.equal(stops.length + launches.length, 0)
+      assert.ok(!JSON.stringify(savedChain(f.host)).includes('Old private scope'))
+      if (mode === 'rounds') {
+        assert.equal(closed.recent[0].outcome, 'done')
+        assert.ok(!closed.reviews?.length)
+      }
+    }
+    time += delay
+    if (mode === 'lost-pane' || mode === 'lost-stopped') {
+      if (mode === 'lost-stopped') await engine.stopChain(original.id)
+      f.agents.pop()
+      await engine.refresh()
+      time += absence
+      await engine.refresh()
+      f.agents.push(f.agent)
+      await worker.deactivate()
+      worker = await mount()
+    }
+    if (mode === 'legacy-blocked' || mode === 'orphan-lock') {
+      await worker.deactivate()
+      const stored = JSON.parse(JSON.stringify(f.host.data().storage['guard.state.v1']))
+      Object.assign(stored.chains[original.id], { phase: 'paused', recovery: 'blocked' })
+      if (mode === 'orphan-lock') delete stored.sessions[first.key]
+      f.host.respond('storage.get', ({ key }: { key: string }) => ({ value: key === 'guard.state.v1' ? stored : null }))
+      worker = await mount()
+    }
+    if (mode === 'restart') { await worker.deactivate(); worker = await mount() }
+    if (mode === 'stopped') await engine.stopChain(original.id)
+    if (mode === 'disabled') {
+      await engine.setSetting('autoRelay', false)
+      await engine.setSetting('autoRelay', true)
+    }
+    if (mode === 'ignored') {
+      await engine.toggleIgnore(first.key, true)
+      await engine.toggleIgnore(first.key, false)
+    }
+    if (mode === 'expired') time += 12 * 3600000
+    if (mode === 'peer') f.agents.push({ ...f.agent, sessionId: successorThread, state: 'working' })
+    if (['foreign-chat', 'wrong-thread', 'moved'].includes(mode)) chat = cliInstance
+    if (mode === 'unlinked') linked = successorThread
+    if (mode === 'replaced-log') {
+      const prior = readFileSync(file, 'utf8')
+      rmSync(file)
+      writeFileSync(file, prior)
+    }
+    let current = mode === 'same-task' ? '1' : 'review'
+    if (mode === 'fast-failure' || mode === 'late-failure') {
+      engine.recordAgentStatusEvent({ workspaceId: 'fixture', paneKey: 'chat', sessionId: cliThread,
+        state: 'done', receivedAt: time, mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: time } })
+    }
+    start(current)
+    if (mode === 'fast-failure') engine.recordAgentStatusEvent({ workspaceId: 'fixture', paneKey: 'chat',
+      sessionId: cliThread, state: 'working', receivedAt: time, mainAgent: { state: 'working', stateStartedAt: time } })
+    if (mode === 'waiting') {
+      f.agent.state = 'waiting'
+      await engine.refresh()
+      f.agent.state = 'working'
+    }
+    if (mode === 'late-input' || mode === 'fast-split') assert.ok((await engine.refresh()).active[0].brakeUnavailable)
+    if (mode === 'malformed') appendFileSync(file, '{broken}\n')
+    if (mode === 'extra-input') appendFileSync(file, inputEvent('Change scope', ++time))
+    if (mode === 'event-only' || mode === 'rounds') appendFileSync(file, logEvent('user_message', ++time, { message: 'Review changes' }))
+    if (mode !== 'no-input' && mode !== 'event-only') appendFileSync(file, inputEvent(mode === 'plan-header'
+      ? '【Codex Relay Guard Launch ID｜' + cliInstance + '】\nGuard message' : 'Review changes', ++time))
+    let count = 18
+    const advance = async (rounds: number, tokens: number) => {
+      while (count < rounds) appendFileSync(file, usageEvent(++time, ++count, tokens))
+      return (await engine.refresh()).active[0]
+    }
+    const expected = mode.startsWith('child') || ['rounds', 'context', 'restart', 'fast', 'late-input', 'second', 'unknown-send',
+      'stale-handoff', 'after-brake', 'fast-split', 'restart-active', 'first-at-limit', 'delayed-close', 'lost-pane'].includes(mode)
+    if (!mode.startsWith('hard-') && mode !== 'first-at-limit') {
+      const near = await advance(67, 137000)
+      assert.equal(stops.length + launches.length, 0)
+      if (expected || ['late-thread', 'late-peer', 'late-abort', 'late-hard'].includes(mode)) {
+        assert.ok(near.chain?.ordinary)
+        assert.equal(near.rounds, 67)
+        assert.equal(near.brakeUnavailable, false, near.brakeReason)
+        assert.ok(!near.lockNearLimit && !near.canReviewLock && !near.chain?.issue)
+        assert.equal(savedChain(f.host).started, original.started)
+      }
+    }
+    if (mode === 'second') {
+      finish(current)
+      await engine.refresh()
+      start(current = 'polish')
+      appendFileSync(file, inputEvent('Polish changes', ++time))
+    }
+    if (mode === 'restart-active') { await worker.deactivate(); worker = await mount() }
+    duringStop = true
+    const at = await advance(mode === 'context' ? 68 : mode === 'hard-rounds' ? 100 : 75,
+      mode === 'hard-context' ? 250000 : mode === 'context' ? 180000 : 137000)
+    await engine.refresh()
+    if (mode === 'lost-pane') assert.ok(at.chain?.ordinary)
+    assert.equal(stops.length, Number(expected), at.brakeReason)
+    assert.equal(launches.length, 0)
+    if (expected) {
+      assert.ok(stops[0].includes('自动刹车') && !stops[0].includes(original.marker))
+      const marker = stops[0].match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+      appendFileSync(file, inputEvent(stops[0], ++time))
+      finish(current)
+      f.writeDoc(['# demo 1/1 CONTINUE', mode === 'stale-handoff' ? marker.replace(savedChain(f.host).marker, original.marker) : marker,
+        '## 当前进度', 'reviewed', '## 已改文件', 'parser.ts', '## 验证结果', 'passed', '## 下一步清单', 'check parser'].join('\n'))
+      if (mode === 'after-brake') {
+        start('another')
+        appendFileSync(file, inputEvent('New request', ++time))
+      }
+      await engine.refresh()
+      await engine.refresh()
+      assert.equal(stops.length, 1)
+      assert.equal(launches.length, Number(!['unknown-send', 'stale-handoff', 'after-brake'].includes(mode)), savedChain(f.host).issue)
+      if (launches.length) {
+        assert.ok(!launches[0].includes('Old private scope') && launches[0].includes('等待用户确认或修订'))
+        assert.equal(savedChain(f.host).count, 1)
+      }
+      if (mode.startsWith('child')) {
+        // Keep the previous pane in the list. The successor asks for a plan
+        // confirmation and the user can reply before the next poll.
+        inChild = true
+        const child = { ...f.agent, state: 'working', sessionId: successorThread, stateStartedAt: ++time }
+        f.agents.push(child)
+        const log = f.addLog(successorThread, 0)
+        const prompt = mode === 'child-conflict' ? launches[0].replace(savedChain(f.host).marker, original.marker) : launches[0]
+        writeFileSync(log, JSON.stringify({ type: 'session_meta', payload: { id: successorThread, cwd: f.path,
+          timestamp: new Date(time).toISOString(), source: 'vscode' } }) + '\n' +
+          logEvent('task_started', ++time, { turn_id: 'plan' }) + inputEvent(prompt, ++time))
+        appendModel(log, 'gpt-6.3-astra', 'xhigh', ++time)
+        const useTool = () => {
+          for (const type of ['function_call', 'function_call_output'])
+            appendFileSync(log, JSON.stringify({ timestamp: ++time, type: 'response_item',
+              payload: { type, name: 'exec_command', call_id: 'paired' } }) + '\n')
+        }
+        if (mode !== 'child-no-tools') useTool()
+        appendFileSync(log, usageEvent(++time, 1))
+        if (mode !== 'child-unseen') await engine.refresh()
+        if (mode === 'child-extra') appendFileSync(log, inputEvent('Change plan in progress', ++time))
+        appendFileSync(log, logEvent('task_complete', ++time, { turn_id: 'plan' }))
+        child.state = 'done'
+        child.stateStartedAt = time
+        if (!['child-fast', 'child-unseen', 'child-extra'].includes(mode)) await engine.refresh()
+        child.state = 'working'
+        child.stateStartedAt = ++time
+        appendFileSync(log, logEvent('task_started', time, { turn_id: 'confirm' }) + inputEvent('Proceed with the plan', ++time))
+        appendModel(log, 'gpt-6.3-astra', 'xhigh', ++time)
+        useTool()
+        for (let i = 2; i <= 75; i++) appendFileSync(log, usageEvent(++time, i))
+        if (mode === 'child-restart') { await worker.deactivate(); worker = await mount() }
+        const observed = await engine.refresh()
+        await engine.refresh()
+        const blocked = mode === 'child-conflict' || mode === 'child-extra'
+        assert.equal(stops.length, blocked ? 1 : 2, savedChain(f.host).issue)
+        if (!blocked) {
+          const active = observed.active.find(s => s.sessionId === successorThread)!
+          assert.ok(active.chain?.ordinary && active.warned && active.chain.count === 1)
+          assert.ok(!stops[1].includes(marker))
+          const nextMarker = stops[1].match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+          appendFileSync(log, inputEvent(stops[1], ++time) + logEvent('task_complete', ++time, { turn_id: 'confirm' }))
+          child.state = 'done'
+          child.stateStartedAt = time
+          f.writeDoc(['# demo 1/1 CONTINUE', nextMarker, '## 当前进度', 'implemented', '## 已改文件', 'worker.ts',
+            '## 验证结果', 'typechecked', '## 下一步清单', 'verify receipts'].join('\n'))
+          const updated = new Date(Date.now() + 5000)
+          utimesSync(join(f.path, 'HANDOFF.md'), updated, updated)
+          await engine.refresh()
+          await worker.deactivate()
+          worker = await mount()
+          const final = await engine.refresh()
+          const full = mode === 'child-budget'
+          assert.equal(launches.length, full ? 1 : 2, savedChain(f.host).issue)
+          assert.equal(stops.length, 2)
+          assert.equal(savedChain(f.host).started, original.started)
+          assert.equal(savedChain(f.host).count, full ? 1 : 2)
+          assert.equal(final.reviews?.length, Number(full || mode === 'child-no-tools'), final.reviews?.[0]?.reason)
+          if (mode === 'child-no-tools') assert.ok(final.reviews![0].reason.includes('无工具调用'))
+          if (full) assert.ok(final.reviews![0].reason.includes('接力次数上限'))
+          if (!full) assert.ok(launches[1].includes('等待用户确认或修订') && !launches[1].includes('Old private scope'))
+        }
+      }
     }
     await worker.deactivate()
   })
@@ -3864,6 +4342,39 @@ test('nine-minute command: a returned handle and a final answer show host wait w
   await engine.refresh()
   assert.equal(f.host.callsOf('agent.launch').length, 1)
   await w.deactivate()
+})
+
+test('ordinary Chat keeps a host interruption observed before the stop receipt across restart', async () => {
+  const f = nativeFixture()
+  let engine!: GuardEngine
+  const w = await mountWorker({ default: orca => {
+    const desktop = f.desktop(orca)
+    engine = new GuardEngine(orca, { desktop: { ...desktop, steer: async (link, text) => {
+      const receipt = await desktop.steer!(link, text)
+      const since = f.agent.stateStartedAt
+      const event = { workspaceId: 'fixture', paneKey: 'chat-one', sessionId: cliThread, receivedAt: since }
+      engine.recordAgentStatusEvent({ ...event, state: 'done',
+        mainAgent: { state: 'done', stateStartedAt: since, outcome: 'interruption' } })
+      engine.recordAgentStatusEvent({ ...event, state: 'working',
+        mainAgent: { state: 'working', stateStartedAt: since + 1 } })
+      return receipt
+    } } })
+  } }, { host: f.host })
+  assert.ok((await engine.refresh()).active[0].warned)
+  engine.stop()
+  await w.deactivate()
+  const marker = f.sends()[0][3].match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
+  f.writeDoc(['# demo 1/1 CONTINUE', marker, '## 当前进度', 'a', '## 已改文件', 'b',
+    '## 验证结果', 'c', '## 下一步清单', 'd'].join('\n'))
+  appendFileSync(f.addLog(cliThread, 67), logEvent('task_complete', Date.now(), { turn_id: '1' }))
+  f.agent.state = 'done'
+  const restarted = await mountWorker(f.module, { host: f.host })
+  const end = await restarted.request('guard.refresh')
+  assert.equal(end.reviews!.length, 1)
+  assert.match(end.reviews![0].reason, /宿主报告异常/)
+  assert.equal(f.commands.filter(a => a[1] === 'launch').length, 0)
+  assert.equal(f.sends().length, 1)
+  await restarted.deactivate()
 })
 
 for (const delay of [119999, 120000]) {

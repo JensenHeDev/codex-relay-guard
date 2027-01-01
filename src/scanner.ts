@@ -552,7 +552,7 @@ export class RolloutIndex {
       m.ended, m.compacted, m.failed, m.turnFailure, m.interrupted, m.abnormal,
       m.runtime?.model, m.runtime?.effort, m.runtime?.previousSelection, m.runtime?.models, m.runtime?.overflow,
       m.runtime?.nonXhigh, m.runtime?.effortChanged, m.runtime?.lastEffort, m.runtime?.turnId,
-      c.closedGuard, c.followupTo, c.followupAt, c.lastTaskId, c.awaitingSnapshot, c.pendingTokens, c.closed, c.invalidLine
+      c.closedGuard, c.followupTo, c.followupAt, c.lastTaskId, c.completedBeforeStart, c.completedLaunch, c.userTask, c.awaitingSnapshot, c.pendingTokens, c.closed, c.invalidLine
     ]
     if (completeRollout(fresh) && JSON.stringify(evidence(fresh)) === JSON.stringify(evidence(target))) return true
     if (this.cache.get(target.file) === target) {

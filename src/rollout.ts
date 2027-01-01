@@ -109,6 +109,11 @@ export interface RolloutCursor extends RolloutMeter {
     userSources: Set<'task' | 'item' | 'event'>
     lastTaskId?: string
     completedTask?: string
+    // Adjacent, clean task boundary and a real user submission in the new turn.
+    // Keep identifiers only, never the request text.
+    completedBeforeStart?: string
+    completedLaunch?: string
+    userTask?: string
     grantMarker?: string
     previousGrant?: string
     grantConflict?: boolean
@@ -231,6 +236,10 @@ function observeUserTurn(meter: RolloutCursor, source: 'task' | 'item' | 'event'
     const first = Array.isArray(content) ? content[0] : content
     const text = typeof first === 'string' ? first : first?.text
     if (typeof text === 'string') {
+      if (source === 'item' && c.completedBeforeStart && c.taskAt && timestamp >= c.taskAt &&
+          text.trim() && !brakeInput(text.trimStart()) &&
+          !/^【(?:Codex Relay Guard|[^\n】]+｜Codex Relay Guard】)/.test(text.trimStart()))
+        c.userTask = c.lastTaskId
       // Only a standalone Guard header in the first real submission can
       // identify a launch. Never search assistant text, tool output or quotes.
       if (!c.firstInputSeen && meter.userTurns === 1) {
@@ -483,6 +492,17 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
     if (msgType === 'task_started') {
       const id = typeof payload.turn_id === 'string' ? payload.turn_id : undefined
       if (!id || id !== meter.counting.lastTaskId) {
+        const c = meter.counting
+        c.completedBeforeStart = id && meter.ended && c.closed && c.completedTask === c.lastTaskId &&
+          c.taskAt && c.completedAt && c.completedAt >= c.taskAt && ts >= c.completedAt &&
+          !meter.unmatchedTools && !c.awaitingSnapshot &&
+          !meter.abnormal && !meter.compacted ? c.completedTask : undefined
+        // A launch and its plan confirmation can both precede the first
+        // scan. Only the untouched, single launch input may bridge that gap.
+        c.completedLaunch = c.completedBeforeStart && c.completedBeforeStart === c.launchTask &&
+          c.launchTurn === 1 && meter.userTurns === 1 && meter.userRoles === meter.instructionRoles + 1 &&
+          !c.unauthorizedInput && !c.grantMarker ? c.launchId : undefined
+        c.userTask = undefined
         meter.counting.shell = undefined
         meter.counting.followupTo = undefined
         meter.counting.followupAt = undefined

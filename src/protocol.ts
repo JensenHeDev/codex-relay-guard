@@ -79,7 +79,7 @@ export interface MonitoredSession {
   canReviewLock?: boolean
   reauthorization?: string
   lockNearLimit?: boolean
-  chain?: { direct?: true; id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
+  chain?: { direct?: true; ordinary?: true; id: string; step: number; total: number; count: number; max: number; until: number; issue?: string }
   canBind?: boolean
   detached?: boolean
   brakeReason?: string

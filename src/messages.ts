@@ -48,6 +48,7 @@ const english = {
   "手动新建，请先选择工作区。": "Choose a workspace for manual launch.",
   "清空草稿": "Clear draft",
   "后继直接执行": "Direct continuation",
+  "普通自动接力": "Automatic relay",
   "单任务 · 到限续窗": "One task · Continue in a new window",
   "多阶段 · 本窗开始": "Stage plan · Start here",
   "核对并解锁": "Review lock",

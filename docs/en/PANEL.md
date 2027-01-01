@@ -54,7 +54,7 @@ Each compact row shows separate meters for assistant responses and context. A ty
 
 ## Read relay progress
 
-**First window** marks a verified starting point. A count of 3/24 means three successors have opened and 21 remain. The initial window is excluded. **Stage 3/8** is a position in the plan. **Direct continuation** covers one task. A warning appears at 80% or with one relay left. Reaching or exceeding the limit prevents another relay. Pausing leaves in-flight work alone.
+**First window** marks a verified starting point. A count of 3/24 means three successors have opened and 21 remain. The initial window is excluded. **Stage 3/8** is a position in the plan. **Direct continuation** lets a successor work within the approved scope of one task. **Automatic relay** appears when a native Chat takes a [new request after a natural finish](RELAY.md). The original deadline and relay budget still apply. Permission to execute the previous task has ended. A warning appears at 80% or with one relay left. Reaching or exceeding the limit prevents another relay. Pausing leaves in-flight work alone.
 
 A pending review means the link is uncertain. Check the original before opening anything. Ended and detached cards show the last count. History retains the budget recorded then. Normal closing shows the outstanding event while actual risks stay visible.
 

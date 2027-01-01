@@ -25,6 +25,9 @@ test('stage budget honors the grant and current cap independently of the origina
   const lower = { ...DEFAULT_SETTINGS, maxRelaysPerChain: 5 }
   assert.equal(relayProgress(plan, lower)?.label, '接力 8/5 · 已超链上限')
   assert.equal(relayProgress(plan, DEFAULT_SETTINGS)?.stage, '阶段 1/4')
+  const resumed = { ...base, chain: { ...chain, total: 1, direct: true as const, ordinary: true as const } }
+  assert.equal(relayProgress(resumed, DEFAULT_SETTINGS)?.stage, '普通自动接力')
+  assert.equal(relayProgress(resumed, { ...DEFAULT_SETTINGS, language: 'en' })?.stage, 'Automatic relay')
   for (const binding of ['unknown','previous','observed'] as const)
     assert.ok(relayProgress({ ...plan, binding }, lower)?.pending)
   for (const patch of [{ relayOrigin: undefined }, { incomplete: true }, { chainCount: -1 }, { chainCount: 99 }])

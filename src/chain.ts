@@ -6,7 +6,7 @@ import { launchEffort, planHint, type LaunchTarget } from './launch'
 import { modelName } from './runtime'
 import { uuid } from './chat'
 import { CLOSE_EN, englishRules } from './english-prompts'
-import { CLOSE_TOOLS, evaluateHandoffText, normalizePath, type RolloutCursor } from './rollout'
+import { buildRelayLaunchPrompt, CLOSE_TOOLS, evaluateHandoffText, normalizePath, type RolloutCursor } from './rollout'
 
 export const NIGHT = { min: 16, hours: 12, perStage: 5, unchanged: 2, bindingMs: 120_000 }
 export interface Chain {
@@ -24,7 +24,9 @@ export interface Chain {
   // Only a freshly verified replacement can inherit the previous input fence.
   priorGrant?: string
   replaces?: string
-  recovery?: 'review' | 'blocked'
+  recovery?: 'review' | 'blocked' | 'natural'
+  // A new user task inherits the window's limits, never the old direct-execution scope.
+  ordinary?: true
   stages: string[]
   index: number
   count: number
@@ -85,7 +87,11 @@ export function validChain(id: string, c: Chain): boolean {
     integer(c.attempt, 1, NIGHT.perStage) && integer(c.repeats, 0, NIGHT.unchanged) &&
     integer(c.started, 1, c.at) && Number.isSafeInteger(c.at) && typeof c.before === 'string' &&
     ['reserved','running','paused','done'].includes(c.phase) &&
-    (c.recovery === undefined || c.recovery === 'review' || c.recovery === 'blocked') &&
+    (c.recovery === undefined || c.recovery === 'review' || c.recovery === 'blocked' ||
+      (c.recovery === 'natural' && c.phase === 'done' && !!c.direct && !!c.chat && !c.terminal &&
+        !!c.task && !!c.thread && !!c.file && integer(c.priorTurns!, 1, Number.MAX_SAFE_INTEGER) &&
+        integer(c.priorRoles!, 0, Number.MAX_SAFE_INTEGER))) &&
+    (c.ordinary === undefined || (c.ordinary === true && !!c.direct)) &&
     (!c.priorGrant || !!c.replaces) &&
     [c.chat,c.thread,c.parent,c.request,c.replaces,c.priorGrant].every(v => v === undefined || uuid(v)) &&
     (c.pendingAt === undefined || integer(c.pendingAt, c.at, Number.MAX_SAFE_INTEGER)) &&
@@ -101,6 +107,7 @@ export function expired(c: Chain, now: number) {
 
 export function directPrompt(c: Chain, settings: GuardSettings) {
   if (!c.direct || c.parent || c.phase !== 'reserved') throw Error('连续授权已过期')
+  if (c.ordinary) return buildRelayLaunchPrompt(c.project, { ...settings, ...relayLimits(settings) }, c.target)
   const [scope, acceptance] = c.stages
   const target = c.target.model + ' / ' + c.target.effort
   const { warningRounds, warningTokensK } = relayLimits(settings)
