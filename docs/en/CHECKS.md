@@ -1,6 +1,6 @@
 # Stage verification
 
-[Manual](README.md) · [简体中文](../zh-CN/CHECKS.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/CHECKS.md) · [Home](../../README.en.md) · v0.14.0
 
 **Why would a passing suite pause a stage?** Staged `DONE` requires a current grant, paired coding tools, a verifiable check and a valid handoff. Guard reads local tool records. It never executes commands from a log and cannot judge test coverage. See [Choose a relay mode](RELAY.md) for regular and single-task continuation.
 

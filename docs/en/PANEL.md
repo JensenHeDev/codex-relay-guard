@@ -1,6 +1,6 @@
 # Sidebar and settings
 
-[Manual](README.md) · [简体中文](../zh-CN/PANEL.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/PANEL.md) · [Home](../../README.en.md) · v0.14.0
 
 Open the sidebar from **Codex** in the status bar or the command palette. Palette commands can also refresh the monitor or toggle protection.
 
@@ -33,7 +33,7 @@ Switching languages preserves workspace selection, drafts and authorization. New
 
 **Active** counts all displayed windows whose host state is working, waiting or blocked. This includes stalled windows and ignored windows. Ignored is a subset of active and is excluded from the highest guarded usage and automatic interventions. **Finished** counts every displayed card whose host state is `done`, including pending verification, interruptions awaiting dismissal and follow-ups. Their sum is the full list size before filters. Healthy completions may leave the desktop list. The status bar tooltip uses the same counts. The review strip counts only its own subset. Historical samples have a separate denominator.
 
-The **Settings / 守护设置** section starts closed. Open it for language, automatic protection, automatic relays, native Chat, mobile reports and the rules and paths section. The panel remembers this layout locally. Pause, invalid model and report errors remain visible when closed. Select the metrics row for sample counts, uncertain cases, the observation start and the strict comparison. Output is measured in tokens per second.
+**Guard settings** starts closed. Use **Language / 语言** to switch languages. Each switch shows its state in text. If you turn off automatic protection while automatic relay is on, the relay switch reads **Paused**. The section also contains native Chat and mobile report preferences, rules and paths. The panel remembers this layout locally. Pause, invalid model and report errors remain visible when closed. Select the metrics row for sample counts, uncertain cases, the observation start and the strict comparison. Output is measured in tokens per second.
 
 **Submitted** excludes recognized Guard stops. **User records** shows whether the local minimum of two is met and flags an included project instruction. Local results cannot guarantee platform acceptance. Tools and the coding tools included in that total share one row. See [counting rules](MODELS.md).
 
@@ -63,7 +63,7 @@ In **Smart dispatch**, enter the development or verification task, check the wor
 
 The compact list puts higher risks first. Check the project, status and short Chat or CLI identifier. **Rounds** and **Context** show current usage against that window’s thresholds. **Pending** means context usage has yet to sync.
 
-- Use the locate icon to find a window. Where available, the square stop icon sends that window a request to wrap up. **Stop chain** beside relay progress stops future relays. Check the project and identifier before choosing either action.
+- Use the locate icon to find a window. Where available, **Stop** sends that window a request to wrap up. Hover or focus to check the target. **Stop chain** to the right of relay progress stops future relays. Check the project and identifier before choosing either action.
 - Expand a row for authorization, binding, handoff, stop and ignore controls. With one to four windows, **Full cards** shows all cards and the review list. **Compact** returns to the list. The panel remembers the layout.
 - Open **Details** below the controls for the full branch, observed model and effort, launch requirements, elapsed time, cache, submission and tool counts, local minimums, thread verification and the active grant’s expiry in local time. Cards expand independently. Refreshing or switching languages preserves the selection for the same task. A new task in the same window starts with details closed.
 - Early progress toward the local minimum stays in **Details**. Hard limits, strict rule alerts, missing tool results, relay issues and requests for manual intervention remain visible on the card.

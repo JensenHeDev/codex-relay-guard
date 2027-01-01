@@ -1,6 +1,6 @@
 # 工作原理与权限
 
-[说明书目录](README.md) · [English](../en/INTERNALS.md) · [首页](../../README.md) · v0.13.0
+[说明书目录](README.md) · [English](../en/INTERNALS.md) · [首页](../../README.md) · v0.14.0
 
 ## 从日志到操作
 

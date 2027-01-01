@@ -12,7 +12,7 @@ assert len(settings)==12 and len(manifest['capabilities'])==8
 assert {s['key']:s['default'] for s in settings if s['key'] in ('enabled','autoRelay')} == {'enabled':False,'autoRelay':False}
 assert 'not affiliated with or endorsed by OpenAI' in manifest['description']
 assert settings[0]['key']=='language' and settings[0]['default']=='zh-CN'
-assert json.loads((root/'package.json').read_text('utf-8'))['version']==manifest['version']=='0.13.0'
+assert json.loads((root/'package.json').read_text('utf-8'))['version']==manifest['version']=='0.14.0'
 defaults = {s['key']: s['default'] for s in settings}
 assert (defaults['warningRounds'], defaults['warningTokensK']) == (75, 180)
 md=MarkdownIt('commonmark',{'html':True}).enable('table')
@@ -40,7 +40,7 @@ for lang in ("en", "zh-CN"):
     for c in chapters:
         body = (directory / (c+".md")).read_text("utf-8")
         other = "zh-CN" if lang == "en" else "en"
-        assert "](../"+other+"/"+c+".md)" in body and "v0.13.0" in body, (lang, c)
+        assert "](../"+other+"/"+c+".md)" in body and "v0.14.0" in body, (lang, c)
         assert c == "README" or "](README.md)" in body, (lang, c)
         assert body.count("```") % 2 == 0, (lang, c)
 assert {s["theme"] for s in manifest["screenshots"]} == {"dark", "light"}

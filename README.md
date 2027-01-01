@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="docs/zh-CN/QUICKSTART.md"><strong>核心必读 · 快速上手</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0"><strong>下载 v0.13.0</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0"><strong>下载 v0.14.0</strong></a> &nbsp;·&nbsp;
   <a href="docs/zh-CN/README.md">详细指南</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">版本变更</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">安全与权限</a> &nbsp;·&nbsp;
@@ -72,15 +72,15 @@ orca plugin update "<pluginKey>" --json
 
 需要启用插件的 Orca 桌面版。清单最低版本为 **1.4.300**，本版在 Windows 上使用 **1.4.329** 验证。原生 Chat 核验依赖 Windows 本机只读索引，远程与 WSL 工作区不在支持范围内。
 
-1. 从 [v0.13.0 发布页](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0) 下载 ZIP 和 SHA-256 文件。比对哈希，确认一致后解压到空目录。
+1. 从 [v0.14.0 发布页](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0) 下载 ZIP 和 SHA-256 文件。比对哈希，确认一致后解压到空目录。
 2. 进入含 `orca-plugin.json` 的目录，核对来源、版本与 [8 项权限](SECURITY.md)，确认可信后安装。发行版无需安装开发依赖。
 3. 如返回 `approval_required`，核对授权内容后使用**本次安装响应**给出的完整命令。确认 `local.codex-relay-guard` 已运行。
 
 ```powershell
-Get-FileHash ./codex-relay-guard-0.13.0.zip -Algorithm SHA256
-Get-Content ./codex-relay-guard-0.13.0.zip.sha256
-Expand-Archive ./codex-relay-guard-0.13.0.zip -DestinationPath ./guard-0.13.0
-Set-Location ./guard-0.13.0
+Get-FileHash ./codex-relay-guard-0.14.0.zip -Algorithm SHA256
+Get-Content ./codex-relay-guard-0.14.0.zip.sha256
+Expand-Archive ./codex-relay-guard-0.14.0.zip -DestinationPath ./guard-0.14.0
+Set-Location ./guard-0.14.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -89,7 +89,7 @@ orca plugin install . --json
 
 ## 开始使用
 
-- 点击底部 Codex 状态栏项。展开 **守护设置 / Settings** 可切换语言、调整四个开关，或查看“规则与路径”。暂停状态和异常提醒在收起设置后仍可见。
+- 点击底部 Codex 状态栏项。展开 **守护设置**，在 **语言 / Language** 切换语言。这里还可以调整四个开关，或查看“规则与路径”。暂停状态和异常提醒在收起设置后仍可见。
 - 在窗口列表上方查看最近两条接力结果。点 **全部记录** 查看最多 30 条历史及交接文件，点统计摘要查看合规明细。
 - 窗口按风险排序。展开单项查看模型、进度和操作。1～4 个窗口可切换到完整卡片，5 个及以上点 **筛选** 打开筛选与搜索。定位不发送消息。
 - 正常结束的卡片约 3 分钟后收起，未处理的异常保留在 **待核对记录**。连接重试不会掩盖无进展超时，疑似停滞只提示核对原窗口。

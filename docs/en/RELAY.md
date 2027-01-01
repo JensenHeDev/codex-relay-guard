@@ -1,6 +1,6 @@
 # Choose a relay mode
 
-[Manual](README.md) · [简体中文](../zh-CN/RELAY.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/RELAY.md) · [Home](../../README.en.md) · v0.14.0
 
 ## When a stop request fires
 

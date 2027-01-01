@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "codex-relay-guard",
   "name": "Codex Relay Guard",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "icon": "assets/icon.png",
   "description": "非官方社区插件，不隶属于 OpenAI，也未获得 OpenAI 认可。监控本机 Codex，可选开启守护与接力。 / Unofficial community plugin, not affiliated with or endorsed by OpenAI. Monitor Codex with optional protection and relays.",
   "author": {

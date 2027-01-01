@@ -1,6 +1,6 @@
 # 选择接力方式
 
-[说明书目录](README.md) · [English](../en/RELAY.md) · [首页](../../README.md) · v0.13.0
+[说明书目录](README.md) · [English](../en/RELAY.md) · [首页](../../README.md) · v0.14.0
 
 ## 什么时候会要求收尾
 

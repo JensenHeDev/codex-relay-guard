@@ -1,6 +1,6 @@
 # Status and recovery
 
-[Manual](README.md) · [简体中文](../zh-CN/STATUS.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/STATUS.md) · [Home](../../README.en.md) · v0.14.0
 
 ## Check the original window first
 
@@ -35,7 +35,7 @@ An older notice clears automatically only when the original window and log confi
 | Wrong language in old entries | Check the event date. Historical messages, external text and drafts are preserved. |
 | Phone data older than two minutes | Reopen the file. Check desktop availability, registration, ownership and access. |
 
-- Local compliance uses up to 20 recent completed strict main sessions from a pool of up to 50. Subagents, duplicates and incomplete or active logs are excluded. Model violations, compression, missing tool returns and excess rounds take priority. Errors and interruptions can be uncertain. Missing tools, insufficient responses, ambiguous tool evidence, a 15-response boundary and insufficient user roles are classified separately. Uncertain entries are excluded from the ordinary denominator. With 13 passing, four failing and three uncertain sessions, the result is 13/17. The strict comparison counts uncertain entries against the total. Resetting the observation start filters the display without deleting logs.
+- Local compliance uses up to 20 recent completed strict main sessions from a pool of up to 50. Subagents, duplicates and incomplete or active logs are excluded. Model violations, compression, missing tool returns and excess rounds take priority. Errors and interruptions can be uncertain. Missing tools, insufficient responses, ambiguous tool evidence, a 15-response boundary and insufficient user roles are classified separately. Uncertain entries are excluded from the ordinary denominator. With 13 passing, four failing and three uncertain sessions, the result is 13/17. Reasons explain the sessions in each group. For example, if 19 sessions pass and one is uncertain due to an error, the rate is 19/19 (100%). The error is the reason for that single exclusion. The strict comparison counts uncertain entries against the total. Resetting the observation start filters the display without deleting logs.
 
 ---
 

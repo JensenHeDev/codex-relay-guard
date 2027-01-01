@@ -1,5 +1,27 @@
 # Changelog · 版本变更
 
+## [0.14.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0)
+
+### 指定历史 Chat 原线程续发与侧栏精修
+
+- **指定历史 Chat 续发**：智能派发支持将任务投递到已结束或已关闭标签页的原生 Chat 原线程。仅在明确选择历史投递时按需只读核验本机 Orca v2 索引、Codex 完整日志与 CLI 工作区状态，拦截运行中、待审批、异常中断、凭据拦截或接近上限的会话。
+- **侧栏排版与交互精修**：
+  - 紧凑列表与卡片统一边缘对齐；折叠态「最近接力记录」固定右侧两列对齐。
+  - 紧凑行「刹车」改用带文字的警示按钮，「停止本链」独立靠右成描边按钮。
+  - 「估算合规」明确区分可判定场次与存疑不计入分母原因，避免分母误解。
+  - 补充高对比度开关状态标识、中英文设置标题本地化与紧凑可关闭操作提示。
+- 沿用原有八项权限，默认开关与模型安全规则不变。
+
+### Historical Chat follow-ups and sidebar polish
+
+- **Historical Chat dispatch**: Smart dispatch supports continuing settled or closed-tab native Codex Chat threads on demand after read-only v2 index, rollout log, and CLI workspace verification, blocking busy, pending-approval, aborted, credential-flagged, or near-limit sessions.
+- **Sidebar polish**:
+  - Aligned collapsed recent relays, compact row actions, and card edges cleanly.
+  - Added a labeled warning **Stop** button on compact rows and an outlined **Stop chain** button.
+  - Clarified **Estimated compliance** denominators (`judged` vs `uncertain`, excluded from denominator).
+  - Localized settings headings, added high-contrast switch state labels, and compacted dismissible action banners.
+- Preserves the eight host capabilities, off-by-default automatic switches, and model safety rules.
+
 ## [0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0)
 
 ### 智能派发、暂停恢复与接力警戒线

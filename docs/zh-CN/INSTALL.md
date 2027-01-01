@@ -1,6 +1,6 @@
 # 安装、升级与回退
 
-[说明书目录](README.md) · [English](../en/INSTALL.md) · [首页](../../README.md) · v0.13.0
+[说明书目录](README.md) · [English](../en/INSTALL.md) · [首页](../../README.md) · v0.14.0
 
 Windows 本机 Orca 桌面版，清单最低 1.4.300，本版核对环境 1.4.329。开启设置中的插件系统，使用同机 CLI、本地工作区和可读 Codex 日志。原生 Chat 核验依赖 Windows 索引与内置 SQLite。远程和 WSL 工作区不受接管。
 
@@ -26,14 +26,14 @@ orca plugin update "<pluginKey>" --json
 按版本标签安装可跟随新标签，指定分支则跟随分支，固定提交不会自动前进。更新后核对版本，确保只有一个守护 Worker 在运行。社区插件商店的收录与同步可能滞后，请核对来源及版本。通过目录源安装的副本跟随该目录提供的版本，避免再次直装。
 ## 本地 ZIP 与源码
 
-从 [v0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0) 同时下载 ZIP 和同名校验文件。确认下载来源可信，再在下载目录中执行。源码安装只对干净目录执行最后两行。无需安装开发依赖。
+从 [v0.14.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0) 同时下载 ZIP 和同名校验文件。确认下载来源可信，再在下载目录中执行。源码安装只对干净目录执行最后两行。无需安装开发依赖。
 
 ```powershell
-$zip = 'codex-relay-guard-0.13.0.zip'
+$zip = 'codex-relay-guard-0.14.0.zip'
 $expected = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
-Expand-Archive $zip -DestinationPath ./guard-0.13.0
-Set-Location ./guard-0.13.0
+Expand-Archive $zip -DestinationPath ./guard-0.14.0
+Set-Location ./guard-0.14.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```

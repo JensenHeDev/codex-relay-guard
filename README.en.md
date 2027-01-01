@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="docs/en/QUICKSTART.md"><strong>Quick start · Essentials</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0"><strong>Download v0.13.0</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0"><strong>Download v0.14.0</strong></a> &nbsp;·&nbsp;
   <a href="docs/en/README.md">User guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
@@ -72,15 +72,15 @@ A version tag tracks newer tags. A branch follows its latest commit and a commit
 
 Use Orca Desktop with plugins enabled. The manifest requires **Orca 1.4.300 or later**. This version was checked on Windows with **1.4.329**. Native Chat verification depends on a local Windows index. Remote and WSL workspaces are outside the supported scope.
 
-1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0). Compare the hash, then extract the archive into an empty folder.
+1. Download [the ZIP and its SHA-256 file](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0). Compare the hash, then extract the archive into an empty folder.
 2. From the folder containing `orca-plugin.json`, inspect the version, publisher and [eight permissions](SECURITY.md). Run the install command only if you trust the source.
 3. If Orca returns `approval_required`, review the grants and use the exact command from **that install response**. Confirm that `local.codex-relay-guard` is running. No dependency install is needed for the ZIP.
 
 ```powershell
-Get-FileHash ./codex-relay-guard-0.13.0.zip -Algorithm SHA256
-Get-Content ./codex-relay-guard-0.13.0.zip.sha256
-Expand-Archive ./codex-relay-guard-0.13.0.zip -DestinationPath ./guard-0.13.0
-Set-Location ./guard-0.13.0
+Get-FileHash ./codex-relay-guard-0.14.0.zip -Algorithm SHA256
+Get-Content ./codex-relay-guard-0.14.0.zip.sha256
+Expand-Archive ./codex-relay-guard-0.14.0.zip -DestinationPath ./guard-0.14.0
+Set-Location ./guard-0.14.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```
@@ -89,7 +89,7 @@ orca plugin install . --json
 
 ## First run
 
-- Click the Codex status item. Open **守护设置 / Settings** and choose **English** under **语言 / Language**. The same section contains the four switches, protection rules and report paths. Pause and error notices stay visible when it closes.
+- Click the Codex status item. Open **守护设置** and choose **English** under **语言 / Language**. The section is called **Guard settings** in English. The same section contains the four switches, protection rules and report paths. Pause and error notices stay visible when it closes.
 - The two latest relay outcomes appear above the windows. Choose **Show all** for up to 30 records and their handoff links. Select the metrics row to inspect compliance.
 - Expand a window for its model, usage and actions. **Full cards** is available for one to four windows. With five or more, choose **Filter** for the full-width filter and search fields. **Locate** sends no input.
 - Finished cards leave the main list after about three minutes. Unresolved alerts stay in **Pending reviews**. Reconnect messages alone no longer hide a possible stall. A stall alert never restarts a task.

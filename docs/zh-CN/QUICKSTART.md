@@ -1,6 +1,6 @@
 # 快速上手
 
-[说明书目录](README.md) · [English](../en/QUICKSTART.md) · [首页](../../README.md) · v0.13.0
+[说明书目录](README.md) · [English](../en/QUICKSTART.md) · [首页](../../README.md) · v0.14.0
 
 Codex Relay Guard 在 Windows 本机 Orca 中监控 Codex Chat 和 CLI。任务接近上限时，它可以提醒原窗口收尾，并在核验交接后开新窗继续。
 

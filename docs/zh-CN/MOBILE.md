@@ -1,6 +1,6 @@
 # 在手机查看进度
 
-[说明书目录](README.md) · [English](../en/MOBILE.md) · [首页](../../README.md) · v0.13.0
+[说明书目录](README.md) · [English](../en/MOBILE.md) · [首页](../../README.md) · v0.14.0
 
 ## 从 Orca 手机端使用
 

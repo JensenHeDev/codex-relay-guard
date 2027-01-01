@@ -71,7 +71,8 @@ const loadingAtom = atom<boolean>(true)
 const refreshingAtom = atom<boolean>(false)
 const actionErrorAtom = atom<string | null>(null)
 const snapshotErrorAtom = atom<string | null>(null)
-const actionNoticeAtom = atom<{ message: string; warning?: boolean } | null>(null)
+type ActionNotice = { message: string; warning?: boolean }
+const actionNoticeAtom = atom<ActionNotice | null>(null)
 const busyKeyAtom = atom<string | null>(null)
 const bindingAtom = atom<{ identity: string; ticket: string; thread: string } | null>(null)
 
@@ -134,7 +135,7 @@ async function chainAction(item: MonitoredSession, plan?: string, direct?: Direc
     } else if (direct && direct.ticket === item.directTicket && direct.identity === windowIdentity(item)) {
       const { ticket, scope, acceptance } = direct
       applySnapshot(await plugin.request('guard.authorizeDirect', { ref: windowRef(item), ticket, scope, acceptance }))
-      set(actionNoticeAtom, { message: t('已授权后继直接执行，未向当前窗口发送指令。') })
+      set(actionNoticeAtom, { message: t('已授权后继直接执行，未向本窗发指令。') })
       set(directForm, null)
     } else if (plan && item.canAuthorize) {
       applySnapshot(await plugin.request('guard.authorize', { ref: windowRef(item), plan }))
@@ -155,11 +156,17 @@ function chainControls(item: MonitoredSession, cfg: GuardSettings, compact = fal
   const lock = read(lockForm)
   const p = relayProgress(item, cfg)
   if (c && p) return <Stack gap={compact ? 'none' : 'xs'}>
-    <Row gap="xs" align="center" wrap>
-      {p.stage ? <Text size="xs" weight="medium">{compact || c.direct ? p.stage : t('连续任务') + ' · ' + p.stage}</Text> : null}
-      {progressText(p)}
-      {!c.issue && !item.detached ?
-        <Button size="xs" variant="ghost" disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button> : null}
+    <Row gap="sm" justify="between" align="center">
+      <Box direction="row" gap="xs" align="center" grow shrink minWidth={0} wrap>
+        {p.stage ? <Text size="xs" weight="medium">{compact || c.direct ? p.stage : t('连续任务') + ' · ' + p.stage}</Text> : null}
+        {progressText(p)}
+      </Box>
+      {!c.issue && !item.detached ? (
+        <Box shrink={false}>
+          <Button size="xs" variant="outline" tooltip={t('停止后续接力，当前操作自然结束')}
+            disabled={disabled} onPress={() => void chainAction(item)}>{t('停止本链')}</Button>
+        </Box>
+      ) : null}
     </Row>
     {c.issue ? <Text size="xs" tone="warning">{fixedMessage(cfg.language, c.issue)}</Text> : null}
     {item.lockNearLimit ? <Text size="xs" tone="warning">{t('接近警戒线，无法解锁。请收尾后新开会话。')}</Text> : null}
@@ -704,16 +711,18 @@ function reasonLabels(): Record<ComplianceReason, string> {
 
 }
 
-function reasonRows(counts: ReasonCounts) {
+function reasonRows(counts: ReasonCounts, grouped = false) {
   const labels = reasonLabels()
   return (Object.keys(labels) as ComplianceReason[])
     .map((key) => ({ key, count: counts[key] ?? 0 }))
     .filter(({ count }) => count > 0)
     .sort((a, b) => b.count - a.count)
-    .map(({ key, count }) => (
-      <Row key={key} justify="between" align="center">
-        <Text size="sm">{labels[key]}</Text>
-        <Text size="sm" weight="medium">{t('{0} 场', count)}</Text>
+    .map(({ key, count }, _, reasons) => (
+      <Row key={key} justify="between" align="center" gap="xs">
+        <Box grow shrink minWidth={0}><Text size="xs">{labels[key]}</Text></Box>
+        {grouped && reasons.length === 1 ? null : (
+          <Box shrink={false}><Text size="xs" weight="medium">{count === 1 ? t('1 场') : t('{0} 场', count)}</Text></Box>
+        )}
       </Row>
     ))
 }
@@ -737,18 +746,22 @@ function complianceDetails(metrics: GuardSnapshot['metrics'], stats: ReturnType<
       ) : (
         <Text size="sm">{unknown ? t('暂无可判定样本') : since ? t('起点后暂无新会话结束') : t('暂无可统计的已结束会话')}</Text>
       )}
-      {reasonRows(stats.failures)}
-      {unknown ? (
-        <Stack gap="xs">
-          <Separator />
-          <Row justify="between" align="center">
-            <Text size="sm" weight="semibold">{t('存疑 · 不计入比例')}</Text>
-            <Text size="sm" weight="semibold">{t('{0} 场', unknown)}</Text>
-          </Row>
-          {reasonRows(stats.uncertain)}
-        </Stack>
+      {missed ? (
+        <Box gap="none" paddingX="sm">
+          <Text size="xs" muted>{t('未达标原因')}</Text>
+          {reasonRows(stats.failures, true)}
+        </Box>
       ) : null}
-      <Text size="xs" muted>{t('只统计有模型证据的严格会话，每场归入一类。收录、豁免和判卷以 Pirten 官网为准。')}</Text>
+      {unknown ? (
+        <Box padding="xs" gap="xs" background="muted" radius="sm">
+          <Text size="sm" weight="semibold">{t('存疑 {0} 场 · 不计入分母', unknown)}</Text>
+          <Box gap="none" paddingX="sm">
+            <Text size="xs" muted>{t('存疑原因')}</Text>
+            {reasonRows(stats.uncertain, true)}
+          </Box>
+        </Box>
+      ) : null}
+      <Text size="xs" muted>{t('达标率 = 达标场数 ÷ 可判定场数。仅统计有模型证据的严格会话，收录、豁免和判卷以 Pirten 官网为准。')}</Text>
       <Separator />
       {since ? (
         <Stack gap="xs">
@@ -779,7 +792,7 @@ function overview(metrics: GuardSnapshot['metrics']) {
   const stats = recentCompliance(metrics?.samples ?? [], since)
   const { percent, passed, counted, unknown } = stats
   const scope = since ? t('起点后 {0} 场', counted + unknown) : t('本地近 {0} 场', counted + unknown)
-  const note = unknown ? t('{0} 场存疑未计', unknown) : counted > 0 && counted < 5 ? t('样本较少') : t('按当前规则估算')
+  const note = unknown ? t('可判定 {0} 场', counted) : counted > 0 && counted < 5 ? t('样本较少') : t('按当前规则估算')
   const columns = [
     [t('缓存命中'), metrics?.cachePct == null ? '—' : metrics.cachePct + '%'],
     [t('输出 t/s'), speed == null ? '—' : speed >= 10000 ? '≥10k' : speed.toFixed(speed >= 100 ? 0 : 1)]
@@ -911,18 +924,21 @@ function compactRow(item: MonitoredSession, tag: string, settings: GuardSettings
             <Text size="xs" muted truncate>{compactName(item.branch, 12)}</Text>
           </Box> : null}
         </Box>
-        {!item.detached && risk.current && !item.brakeReason && item.binding !== 'observed' && canRequestBrake(item, review.hard) ? (
-          <IconButton label={t('刹车 {0} {1}', item.project, tag)} icon="stop" tone="warning"
-            tooltip={t('刹车 {0} {1}', item.project, tag)} variant="ghost" size="xs"
-            disabled={!!busyKey} onPress={() => brakeWindow(item)} />
-        ) : null}
-        {!item.detached && (item.terminalId || item.sessionId) ? (
-          <IconButton label={t('定位 {0} {1}', item.project, tag)} icon={item.terminalId ? 'terminal' : 'search'}
-            tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')} variant="ghost" size="xs"
-            disabled={!!busyKey} onPress={() => locateWindow(item, tag)} />
-        ) : null}
-        <IconButton label={t('{0}窗口 {1} {2}', t('展开'), item.project, tag)}
-          icon="expand" variant="ghost" size="xs" onPress={() => set(expandedWindow, identity)} />
+        <Box direction="row" gap="sm" align="center" shrink={false}>
+          {!item.detached && risk.current && !item.brakeReason && item.binding !== 'observed' && canRequestBrake(item, review.hard) ? (
+            <Button size="xs" variant="outline" tone="warning" tooltip={t('向 {0} {1} 发送收尾提醒', item.project, tag)}
+              disabled={!!busyKey} onPress={() => brakeWindow(item)}>{t('刹车')}</Button>
+          ) : null}
+          <Row gap="xs" align="center">
+            {!item.detached && (item.terminalId || item.sessionId) ? (
+              <IconButton label={t('定位 {0} {1}', item.project, tag)} icon={item.terminalId ? 'terminal' : 'search'}
+                tooltip={item.terminalId ? t('核对并聚焦原终端') : t('仅打开工作区，不选择 Chat 标签或发送消息')} variant="ghost" size="xs"
+                disabled={!!busyKey} onPress={() => locateWindow(item, tag)} />
+            ) : null}
+            <IconButton label={t('{0}窗口 {1} {2}', t('展开'), item.project, tag)}
+              icon="expand" variant="ghost" size="xs" onPress={() => set(expandedWindow, identity)} />
+          </Row>
+        </Box>
       </Row>
       <Row justify="between" align="start" gap="xs">
         <Box direction="row" align="center" gap="xs" wrap grow shrink minWidth={0}>
@@ -1384,11 +1400,18 @@ function recentRelays(recent: RelayRecord[], idle: boolean) {
         const meta = outcomeMeta(rec.outcome)
         const progress = historyProgress(rec, language(), true)
         return (
-          <Row key={rec.id} align="center" gap="xs">
-            <Box grow shrink minWidth={0}><Text size="xs" truncate>{rec.project}</Text></Box>
-            {progress ? <Text size="xs" muted>{progress}</Text> : null}
-            <Text size="xs" weight="medium" tone={meta.tone}>{meta.label}</Text>
-            <RelativeTime at={rec.completedAt} format="short" muted />
+          <Row key={rec.id} align="center" gap="none">
+            <Box direction="row" grow shrink minWidth={0} gap="xs" align="center" wrap>
+              <Box width={44} grow shrink minWidth={0}><Text size="xs" truncate>{rec.project}</Text></Box>
+              {progress ? <Text size="xs" muted>{progress}</Text> : null}
+            </Box>
+            <Box width={64} shrink={false} align="end">
+              <Text size="xs" weight="medium" tone={meta.tone}>{meta.label}</Text>
+            </Box>
+            {/* Match the xs button's text inset and keep live time changes inside one column. */}
+            <Box width={80} paddingX="sm" shrink={false} align="end">
+              <Text size="xs" muted><RelativeTime at={rec.completedAt} format="short" /></Text>
+            </Box>
           </Row>
         )
       })}
@@ -1448,6 +1471,31 @@ function renderLogRow(entry: GuardLogEntry) {
       </Text>
     </Box>
   )
+}
+
+// Orca owns the switch track color. Keep the native control and make its state readable in both themes.
+function settingSwitch(label: string, checked: boolean, onChange: (value: boolean) => void, disabled = false) {
+  return (
+    <Row align="center" gap="sm">
+      <Box grow shrink minWidth={0}>
+        <Switch label={label} checked={checked} disabled={disabled} onChange={onChange} />
+      </Box>
+      <Badge tone={checked && !disabled ? 'success' : 'neutral'}>
+        {checked ? disabled ? t('已暂停') : t('已开启') : t('已关闭')}
+      </Badge>
+    </Row>
+  )
+}
+
+function feedbackNotice(notice: ActionNotice) {
+  const content = (
+    <Row justify="between" align="center" gap="xs">
+      <Box grow shrink minWidth={0}><Text size="xs">{notice.message}</Text></Box>
+      <IconButton icon="close" label={t('关闭提示')} size="xs" variant="ghost" onPress={() => set(actionNoticeAtom, null)} />
+    </Row>
+  )
+  return notice.warning ? <Callout tone="warning" icon="info">{content}</Callout>
+    : <Box paddingX="sm" paddingY="xs" radius="sm" background="accent">{content}</Box>
 }
 
 export default function Panel() {
@@ -1554,7 +1602,7 @@ export default function Panel() {
           </Row>
         </Row>
 
-        <Collapsible title={t('守护设置 / Settings')} open={read(settingsOpen)}
+        <Collapsible title={t('守护设置')} open={read(settingsOpen)}
           onChange={value => set(settingsOpen, value)}>
           {read(settingsOpen) ? (
             <Stack gap="xs">
@@ -1562,14 +1610,11 @@ export default function Panel() {
                 <Select label={t('语言 / Language')} value={settings.language}
                   options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'en', label: 'English' }]}
                   onChange={v => void changeOption('language', v === 'en' ? 'en' : 'zh-CN')} />
-                <Switch label={t('自动守护')} checked={settings.enabled}
-                  onChange={v => void toggleEnabled(v)} />
-                <Switch label={t('自动开窗接力')} checked={settings.autoRelay} disabled={!settings.enabled}
-                  onChange={v => void changeOption('autoRelay', v)} />
-                <Switch label={t('优先原生 Chat')} checked={settings.launchSurface === 'chat'}
-                  onChange={v => void changeOption('launchSurface', v ? 'chat' : 'terminal')} />
-                <Switch label={t('手机端窗口摘要')} checked={settings.mobileReport}
-                  onChange={v => void changeOption('mobileReport', v)} />
+                {settingSwitch(t('自动守护'), settings.enabled, v => void toggleEnabled(v))}
+                {settingSwitch(t('自动开窗接力'), settings.autoRelay, v => void changeOption('autoRelay', v), !settings.enabled)}
+                {settingSwitch(t('优先原生 Chat'), settings.launchSurface === 'chat',
+                  v => void changeOption('launchSurface', v ? 'chat' : 'terminal'))}
+                {settingSwitch(t('手机端窗口摘要'), settings.mobileReport, v => void changeOption('mobileReport', v))}
               </Box>
               <Collapsible title={t('规则与路径')} open={read(helpOpen)} onChange={open => set(helpOpen, open)}>
                 <Stack gap="xs">
@@ -1676,20 +1721,7 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {actionNotice ? (
-        <Callout tone={actionNotice.warning ? 'warning' : 'accent'} icon="info">
-          <Row justify="between" align="center" gap="xs">
-            <Text size="xs">{actionNotice.message}</Text>
-            <IconButton
-              icon="close"
-              label={t('关闭提示')}
-              size="xs"
-              variant="ghost"
-              onPress={() => set(actionNoticeAtom, null)}
-            />
-          </Row>
-        </Callout>
-      ) : null}
+      {actionNotice ? feedbackNotice(actionNotice) : null}
 
       {overview(snapshot?.metrics)}
       {recentRelays(recent, idle)}

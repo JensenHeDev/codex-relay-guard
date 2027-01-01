@@ -353,6 +353,17 @@ export function dashboard(language: GuardSnapshot['settings']['language'] = 'zh-
   }
 }
 
+// Distinct time lengths and a single excluded error exercise the sidebar's two breakdowns.
+export function sidebarDetails(language: GuardSnapshot['settings']['language']): GuardSnapshot {
+  const snap = directCards(language)
+  snap.recent[0] = { ...snap.recent[0], project: 'release-automation-with-a-long-name', outcome: 'done',
+    completedAt: NOW - 60_000, chainCount: 0 }
+  snap.recent[1] = { ...snap.recent[1], outcome: 'blocked', completedAt: NOW - 52 * 60_000, chainCount: 12, relayLimit: 24 }
+  snap.metrics = { cachePct: 93, tokensPerSecond: 31, passed: 19, total: 20,
+    failures: { error: 1 }, samples: samples(19, 'error') }
+  return snap
+}
+
 export function chainCard(): GuardSnapshot['active'][number] {
   return { ...activeSnapshot.active[3], key: 'sess:demo', terminalId: null, userTurns: 3, brakeTurns: 1,
     userRoles: 2, instructionRoles: 0, programTools: 8, binding: 'host', roundStatus: 'in_range', canAuthorize: true }
@@ -586,6 +597,10 @@ export default defineCheck({
       })
     }
   },
+  sidebar_details: { theme: 'dark', persisted: { plugin: { complianceOpen: true } },
+    requests: { 'guard.snapshot': () => sidebarDetails('zh-CN') } },
+  sidebar_details_en: { theme: 'light', persisted: { plugin: { complianceOpen: true } },
+    requests: { 'guard.snapshot': () => sidebarDetails('en') } },
   compliance_details: {
     persisted: { plugin: { complianceOpen: true } },
     requests: {

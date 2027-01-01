@@ -1,13 +1,13 @@
 # Quick start
 
-[Manual](README.md) · [简体中文](../zh-CN/QUICKSTART.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/QUICKSTART.md) · [Home](../../README.en.md) · v0.14.0
 
 Codex Relay Guard monitors local Codex Chat and CLI sessions in Orca on Windows. As a task approaches a limit, Guard can ask it to wrap up and open a successor after verifying the handoff.
 
 ## First run
 
 1. **New installs monitor only.** Both switches are off by default. Upgrades retain explicit settings. Check running windows before opting in. Pick one [installation method](../../README.en.md). If you use a local copy, install the new ZIP over it. Keep only one copy running and let relays finish before upgrading.
-2. Select **Codex** in Orca’s status bar. Open **守护设置 / Settings**, choose English and select a mode below.
+2. Select **Codex** in Orca’s status bar. Open **守护设置**, choose **English** under **语言 / Language** and select a mode below.
 3. Expand the window and check its project, branch and session identifier. The two bars track assistant responses and peak context. A warning appears when either reaches 80% of its threshold.
 
 | Goal | Auto guard | Automatic relay |

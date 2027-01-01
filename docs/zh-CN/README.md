@@ -1,4 +1,4 @@
-# Codex Relay Guard 使用说明书 · v0.13.0
+# Codex Relay Guard 使用说明书 · v0.14.0
 
 [中文首页](../../README.md) · [English](../en/README.md)
 

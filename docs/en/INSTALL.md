@@ -1,6 +1,6 @@
 # Install, upgrade and roll back
 
-[Manual](README.md) · [简体中文](../zh-CN/INSTALL.md) · [Home](../../README.en.md) · v0.13.0
+[Manual](README.md) · [简体中文](../zh-CN/INSTALL.md) · [Home](../../README.en.md) · v0.14.0
 
 The manifest targets Orca 1.4.300 and newer. This guide describes Windows desktop 1.4.329. Native Chat verification needs the local Windows index and a runtime with built-in SQLite. Keep the application and CLI on the same host. A local folder or worktree and readable Codex session logs are required. The plugin does not control WSL or remote workspaces.
 
@@ -27,14 +27,14 @@ A version tag tracks newer tags. A branch follows its latest commit and a commit
 
 ## Local ZIP or source
 
-Download both the ZIP and its checksum from [v0.13.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.13.0). Check the source first. Run this from the download directory. For clean source use only the last two commands. No development dependencies are needed.
+Download both the ZIP and its checksum from [v0.14.0](https://github.com/JensenHeDev/codex-relay-guard/releases/tag/v0.14.0). Check the source first. Run this from the download directory. For clean source use only the last two commands. No development dependencies are needed.
 
 ```powershell
-$zip = 'codex-relay-guard-0.13.0.zip'
+$zip = 'codex-relay-guard-0.14.0.zip'
 $expected = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
-Expand-Archive $zip -DestinationPath ./guard-0.13.0
-Set-Location ./guard-0.13.0
+Expand-Archive $zip -DestinationPath ./guard-0.14.0
+Set-Location ./guard-0.14.0
 orca plugin inspect . --json
 orca plugin install . --json
 ```

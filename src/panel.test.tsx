@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
 import { Box } from 'orca'
 import * as panelModule from './panel'
-import { chainCard, lockCard, dashboard, manyWindows, sixWindows, relayIssues, relayWindows, standby } from './panel.check'
+import { chainCard, lockCard, dashboard, manyWindows, sixWindows, relayIssues, relayWindows, sidebarDetails, standby } from './panel.check'
 import { DEFAULT_SETTINGS, type ComplianceSample, type LocalMetrics, type GuardSnapshot } from './protocol'
 
 const NOW = 1_770_000_000_000
@@ -34,7 +34,7 @@ function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
 
 for (const language of ['zh-CN', 'en'] as const) {
   const en = language === 'en'
-  const settings = { label: en ? 'Settings / 守护设置' : '守护设置 / Settings' }
+  const settings = { label: en ? 'Guard settings' : '守护设置' }
   const filters = { text: en ? 'Filter' : '筛选' }
   const search = { label: en ? 'Search windows' : '搜索窗口' }
   const show = { text: en ? 'Show all' : '全部记录' }
@@ -50,12 +50,13 @@ for (const language of ['zh-CN', 'en'] as const) {
     const details = { label: (en ? 'Details' : '详情') + ' · Chat · 000006' }
     const stop = { text: en ? 'Stop chain' : '停止本链' }
     const hidden = /gpt-6\.3-astra|xhigh|本地用户记录|User records|已核验 Chat|Chat receipt|授权至|Authorized until|提交 2 次|2 submitted/
-    assert.ok(view.find(stop))
+    assert.equal(view.find(stop)?.props.variant, 'outline')
+    assert.ok(view.find(stop)?.props.tooltip)
     assert.ok(!hidden.test(JSON.stringify(view.tree())))
     await view.press({ text: en ? 'Full cards' : '展开卡片' })
     assert.equal(view.find(details)?.props.open, false)
     assert.ok(!hidden.test(JSON.stringify(view.tree())))
-    assert.ok(view.find(stop))
+    assert.equal(view.find(stop)?.props.variant, 'outline')
     assert.equal(view.findAll({ text: en ? 'Stop' : '刹车' }).length, 2)
     assert.equal(view.find({ text: 'flux' })?.props.size, 'md')
     assert.equal(view.find({ text: 'flux' })?.props.weight, 'semibold')
@@ -119,7 +120,7 @@ for (const language of ['zh-CN', 'en'] as const) {
     const snap = relayWindows(language)
     const item = { ...snap.active[0], branch: null, rounds: 42, userRoles: 2, roundStatus: 'in_range' as const }
     const single = { ...snap, active: [item], recent: [] }
-    const stop = { label: en ? 'Request stop for alpha Chat · 000001' : '刹车 alpha Chat · 000001' }
+    const stop = { type: 'Button', text: en ? 'Stop' : '刹车' }
     const requests: unknown[] = []
     view = await mount(panelModule, { host: mockHost({ requests: {
       'guard.snapshot': () => single,
@@ -128,7 +129,14 @@ for (const language of ['zh-CN', 'en'] as const) {
         return { ok: true, message: 'ok', snapshot: { ...single, active: [{ ...item, warned: true, health: 'braked' }] } }
       }
     } }) })
-    assert.equal(view.find(stop)?.props.icon, 'stop')
+    const brake = view.find(stop)
+    assert.equal(brake?.props.tone, 'warning')
+    assert.equal(brake?.props.variant, 'outline')
+    assert.equal(brake?.props.tooltip, en ? 'Ask alpha Chat · 000001 to wrap up' : '向 alpha Chat · 000001 发送收尾提醒')
+    const actions = nestedBoxes(view.tree()).find(box => box.children?.some(child =>
+      typeof child !== 'string' && child.props?.tooltip === brake?.props.tooltip))
+    assert.equal(actions?.props?.gap, 'sm')
+    assert.equal(actions?.props?.shrink, false)
     await view.press(stop)
     assert.deepEqual(requests, [{ key: item.key, sessionId: item.sessionId, stateStartedAt: item.stateStartedAt }])
     assert.equal(view.find(stop), null)
@@ -187,6 +195,45 @@ for (const language of ['zh-CN', 'en'] as const) {
     assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
   })
 
+  test('preview columns stay fixed and one excluded error is only a reason · ' + language, async () => {
+    const snap = sidebarDetails(language)
+    view = await mount(panelModule, { host: mockHost({ requests: { 'guard.snapshot': () => snap } }) })
+    const checkPreview = () => {
+      const boxes = nestedBoxes(view!.tree())
+      const preview = boxes.find(b => b.children?.some(child => typeof child !== 'string' &&
+        child.type === 'Row' && JSON.stringify(child).includes(snap.recent[0].project)))
+      const rows = preview?.children?.slice(1) as TreeSnapshot[]
+      assert.equal(rows.length, 2)
+      for (const row of rows) {
+        const columns = row.children as TreeSnapshot[]
+        assert.deepEqual(columns.map(c => c.props?.width), [undefined, 64, 80])
+        assert.ok(columns.slice(1).every(c => c.props?.shrink === false && c.props.align === 'end'))
+        assert.equal(columns[2].props?.paddingX, 'sm')
+      }
+      assert.deepEqual(view!.findAll({ type: 'RelativeTime' }).slice(0, 2).map(t => t.props.at),
+        snap.recent.map(rec => rec.completedAt))
+    }
+    checkPreview()
+    snap.recent = snap.recent.map((rec, i) => i ? rec : { ...rec, completedAt: rec.completedAt - 2 * 3_600_000 })
+    await view.post('guard.updated', { ...snap, updatedAt: snap.updatedAt + 1 })
+    checkPreview()
+    await view.press({ type: 'ListItem' })
+    for (const text of en
+      ? ['100%', '19/19 sessions', 'Last 20 local sessions · 19 conclusive', 'Passed · 19', 'Below target · 0']
+      : ['100%', '19/19 场', '本地近 20 场 · 可判定 19 场', '达标 19 场', '未达标 0 场'])
+      assert.ok(view.find({ text }), text)
+    const excluded = en ? 'Uncertain · 1 excluded from the rate' : '存疑 1 场 · 不计入分母'
+    const group = view.find({ type: 'Box', text: new RegExp(excluded) })!
+    assert.equal(group.props.background, 'muted')
+    assert.ok(group.text.includes(en ? 'Reasons for uncertainty' : '存疑原因'))
+    assert.ok(group.text.includes(en ? 'Current turn failed' : '本轮有报错'))
+    assert.equal(view.find({ text: en ? '1 session' : '1 场' }), null)
+    assert.equal(view.find({ text: en ? 'Why sessions fell short' : '未达标原因' }), null)
+    await view.toggle({ testId: 'strict-history' })
+    assert.ok(view.find({ text: en ? '1 session' : '1 场' }))
+    assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
+  })
+
   test('monitor first, persistent settings, two previews and full history · ' + language, async () => {
     const snap = dashboard(language, 30)
     const host = mockHost({ requests: {
@@ -206,6 +253,12 @@ for (const language of ['zh-CN', 'en'] as const) {
     await view.toggle(settings)
     assert.equal(view.findAll({ type: 'Switch' }).length, 4)
     assert.ok(view.persisted.plugin.settingsOpen)
+    assert.ok(view.find({ label: en ? 'Language / 语言' : '语言 / Language' }))
+    assert.equal(view.findAll({ type: 'Badge', text: en ? 'On' : '已开启' }).length, 4)
+    await view.post('guard.updated', { ...snap, settings: { ...snap.settings, enabled: false, mobileReport: false } })
+    assert.ok(view.find({ label: en ? 'Automatic relay' : '自动开窗接力' })?.disabled)
+    assert.equal(view.findAll({ type: 'Badge', text: en ? 'Off' : '已关闭' }).length, 2)
+    assert.equal(view.findAll({ type: 'Badge', text: en ? 'On' : '已开启' }).length, 1)
     await view.post('guard.updated', snap)
     assert.equal(view.findAll({ type: 'Switch' }).length, 4)
     await view.toggle(settings)
@@ -277,14 +330,14 @@ test('language changes preserve drafts, effort locks and the selected workspace'
   await view.press({ text: '新建接力任务' })
   await view.select({ label: '目标工作区' }, 'ws-1')
   await view.type({ label: '任务目标' }, draft, { replace: true })
-  await view.toggle({ label: '守护设置 / Settings' })
+  await view.toggle({ label: '守护设置' })
   await view.select({ label: '语言 / Language' }, 'en')
   assert.equal(view.find({ label: 'Task goal' })!.props.value, draft)
   assert.equal(view.find({ label: 'Reasoning effort' })!.props.value, 'xhigh')
   assert.equal(view.find({ label: 'Workspace' })!.props.value, 'ws-1')
   await view.select({ label: 'Task preset' }, 'audit')
   assert.ok(String(view.find({ label: 'Task goal' })!.props.value).startsWith('Audit'))
-  await view.select({ label: 'Language' }, 'zh-CN')
+  await view.select({ label: 'Language / 语言' }, 'zh-CN')
   await view.select({ label: '任务预设' }, 'feature')
   assert.equal(view.find({ label: '任务目标' })!.props.value, draft)
   assert.deepEqual(calls, ['en', 'zh-CN'])
@@ -517,6 +570,13 @@ for (const en of [false, true]) test('direct continuation needs both fields, the
   assert.equal(count, 1)
   assert.ok(view.find({ text: en ? 'Direct continuation' : '后继直接执行' }), JSON.stringify(view.tree()).slice(0,700))
   assert.ok(!view.find({ text: /Stage 1\/1|阶段 1\/1/ }))
+  const notice = { text: en ? 'Direct continuation authorized. Nothing sent here.' : '已授权后继直接执行，未向本窗发指令。' }
+  assert.ok(view.find(notice))
+  assert.ok(nestedBoxes(view.tree()).some(b => b.props?.background === 'accent' &&
+    b.props.paddingY === 'xs' && JSON.stringify(b).includes(notice.text)))
+  await view.press({ label: en ? 'Dismiss' : '关闭提示' })
+  assert.equal(view.find(notice), null)
+  assert.equal(count, 1)
   await view.press({ text: en ? 'Stop chain' : '停止本链' })
   assert.equal(count, 2)
   assert.deepEqual([...view.errors, ...view.warnings, ...view.refusals], [])
@@ -699,7 +759,7 @@ test('successful push does not hide an unrelated action error', async () => {
     'guard.setSetting': () => { throw new Error('设置保存失败') }
   } })
   view = await mount(panelModule, { host })
-  await view.toggle({ label: '守护设置 / Settings' })
+  await view.toggle({ label: '守护设置' })
   await view.toggle({ label: '自动守护' })
   assert.ok(JSON.stringify(view.tree()).includes('设置保存失败'))
   await view.post('guard.updated', makeSnapshot())
@@ -730,13 +790,16 @@ test('exposes the phone report location, launch mode and sync errors in the pane
     'guard.snapshot': () => snapshot,
     'guard.setSetting': input => { changes.push(input); return snapshot }
   } }) })
-  await view.toggle({ label: '守护设置 / Settings' })
+  await view.toggle({ label: '守护设置' })
   const switches = view.findAll({ type: 'Switch' })
   assert.deepEqual(switches.map(s => s.props.label), ['自动守护', '自动开窗接力', '优先原生 Chat', '手机端窗口摘要'])
-  const group = view.findAll({ type: 'Box' }).find(box => box.props.columns === 1)
-  assert.equal(group?.props.width, '100%')
-  assert.equal(group?.props.align, 'stretch')
-  assert.ok(switches.every(control => control.path.slice(0, control.path.lastIndexOf('/')) === group?.path))
+  const group = nestedBoxes(view.tree()).find(box => box.props?.columns === 1)
+  assert.equal(group?.props?.width, '100%')
+  assert.equal(group?.props?.align, 'stretch')
+  const rows = group?.children?.slice(1) as TreeSnapshot[]
+  assert.equal(rows.length, switches.length)
+  assert.ok(rows.every(row => row.type === 'Row' && (row.children?.[1] as TreeSnapshot)?.type === 'Badge'))
+  assert.equal(view.findAll({ type: 'Badge', text: '已开启' }).length, 4)
   assert.equal(view.find({ type: 'Text', text: /手机摘要 · Codex Relay Guard|本地参考/ }), null)
   await view.toggle({ label: '规则与路径' })
   assert.ok(view.find({ text: /手机可对话/ }))
@@ -989,7 +1052,7 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
         settingChanged = input
         return makeSnapshot({
           ...activeSnap,
-          settings: { ...DEFAULT_SETTINGS, enabled: Boolean(input.value) }
+          settings: { ...activeSnap.settings, enabled: Boolean(input.value) }
         })
       }
     }
@@ -1012,10 +1075,12 @@ test('renders active cards, triggers manual brake, ignore toggle, and receives l
   await view.press({ label: '忽略窗口 demo-app' })
   assert.deepEqual(toggledIgnore, { key: 'term:t-1', ignored: true })
 
-  await view.toggle({ label: '守护设置 / Settings' })
+  await view.toggle({ label: '守护设置' })
   await view.toggle({ label: '自动守护' })
   assert.deepEqual(settingChanged, { key: 'enabled', value: false })
   assert.ok(view.find({ label: '自动开窗接力' })?.disabled)
+  assert.ok(view.find({ type: 'Badge', text: '已关闭' }))
+  assert.equal(view.find({ type: 'Badge', text: '已暂停' })?.props.tone, 'neutral')
 
   // Worker pushes a live update event
   await view.post(
@@ -1052,7 +1117,8 @@ test('compliance stays open on updates and separates recent risks, unknowns and 
   assert.equal(view.find({ text: '2/3 场' }), null)
   assert.equal(view.find({ text: '用户角色证据不足' }), null)
   await view.press({ type: 'ListItem' })
-  for (const text of ['估算合规', '2/3 场', '本地近 6 场 · 3 场存疑未计', '达标 2 场', '未达标 1 场', '用户角色证据不足', '工具结果缺失', '存疑 · 不计入比例',
+  for (const text of ['估算合规', '2/3 场', '本地近 6 场 · 可判定 3 场', '达标 2 场', '未达标 1 场', '未达标原因',
+    '用户角色证据不足', '工具结果缺失', '存疑 3 场 · 不计入分母', '存疑原因',
     '此前曾中断或出错', '本轮有报错']) assert.ok(view.find({ text }), text)
   await view.toggle({ testId: 'strict-history' })
   assert.ok(view.find({ text: '近 6 场均按当前规则复核，含存疑场次，不受统计起点影响。' }))
@@ -1065,7 +1131,7 @@ test('compliance stays open on updates and separates recent risks, unknowns and 
   await view.post('guard.updated', makeSnapshot({ metrics: sampleMetrics(null, null, null) }))
   assert.ok(view.find({ text: '100%' }))
   assert.ok(view.find({ text: '达标 3 场' }))
-  assert.equal(view.find({ text: '存疑 · 不计入比例' }), null)
+  assert.equal(view.find({ text: '存疑原因' }), null)
   await view.post('guard.updated', makeSnapshot())
   assert.ok(view.find({ text: '暂无可统计的已结束会话' }))
   assert.ok(view.find({ text: '▴' }))
