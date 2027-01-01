@@ -6,7 +6,7 @@ import type { Chain } from './chain'
 
 export const AUDIT_EN = '【Codex Relay Guard Read-only audit】'
 export const SECTIONS_EN = ['Current Progress', 'Changed Files', 'Validation Results', 'Next Steps'] as const
-export const CLOSE_EN = 'Obtain a receipt for each tool call already issued. Never interrupt a process. A background handle is a receipt, not an exit result. Do not poll repeatedly or rerun the command. For a short command allow at most one brief follow-up. If the result is unknown, record pending validation, how to check it and any risk of concurrent writes. Do not claim success or write DONE. Use BLOCKED if background writes make continuation unsafe.'
+export const CLOSE_EN = 'Obtain a receipt for each tool call already issued. Never interrupt a process. A background handle confirms receipt only. When closing, do not poll repeatedly or rerun the command. For a short command, allow at most one brief write_stdin with empty input on the same handle. If the result is unknown, do not claim success or write DONE. Record the pending check, how to verify it and any risk of concurrent writes. Use BLOCKED if background writes make continuation unsafe.'
 const headings = 'Use these four headings in order, each with substantive content on the following lines. ' +
   SECTIONS_EN.map(x => '## ' + x).join(', ') + '.'
 const auditEnd = 'Report findings, evidence and gaps in chat only. Do not write files or open another window.'
@@ -60,9 +60,9 @@ export function englishLaunch(project: string, settings: GuardSettings, target: 
 
 export function englishRules(c: Chain) {
   return [
-    'First line # ' + c.project + ' ' + (c.index + 1) + '/' + c.stages.length + ' DONE. Use DONE only with successful test or check evidence. Use CONTINUE for remaining work in this stage, or BLOCKED for approval, ambiguity, failure or blockers.',
+    'First line # ' + c.project + ' ' + (c.index + 1) + '/' + c.stages.length + ' DONE. Use DONE only if this window has a passing round of checks that began after the last edit finished. Failures, empty test runs, truncation or unknown results rule out success. Use CONTINUE for safe remaining work in this stage or BLOCKED for approval, ambiguity, failure or blockers.',
     '<!-- codex-relay-guard: ' + c.marker + ' -->',
-    'Keep that unique marker verbatim. After successful validation add a separate line <!-- guard-check: passed -->. ' +
+    'Write root HANDOFF.md in a separate edit. Keep that unique marker verbatim. For DONE only, include <!-- guard-check: passed --> exactly once on its own line. ' +
       headings + ' Include actual progress, relative paths, check results and specific next actions.'
   ]
 }

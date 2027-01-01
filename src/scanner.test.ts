@@ -34,6 +34,28 @@ const activity = (rounds = 16) => task() +
   task() + Array.from({ length: rounds - 1 }, (_, i) => usage(280 + i * 140)).join('')
 const session = (id: string, rounds = 16) => line('session_meta', { id, cwd: '/demo', model: 'gpt-6.3' }) + activity(rounds)
 
+test('an appended poll closes only its own grant without mutating or retaining raw evidence', async () => {
+  const { home, dir } = fixture()
+  const file = join(dir, 'rollout-evidence.jsonl')
+  const cache = new Map<string, RolloutCacheEntry>()
+  const scan = async () => (await readMeter((await listRecentRollouts(home, 2, now))[0], cache))!
+  const item = (payload: object) => line('response_item', payload)
+  writeFileSync(file, line('session_meta', { id: 'demo', cwd: '/demo' }) +
+    item({ type: 'message', role: 'user', content: '【Codex Relay Guard 本次授权｜11111111-1111-4111-8111-111111111111】\nTest' }) +
+    item({ type: 'function_call', call_id: 'a', name: 'exec_command', arguments: '{"cmd":"java tests/RunjSmoke.java"}' }) +
+    item({ type: 'function_call_output', call_id: 'a', output: '{"session_id":987654321,"output":"RunjSmoke OK"}' }))
+  const before = await scan()
+  const snapshot = JSON.stringify(before.cursor.counting.work)
+  assert.ok(!/RunjSmoke|987654321|java/.test(snapshot))
+  assert.equal(before.cursor.counting.work?.verified, false)
+  appendFileSync(file, item({ type: 'function_call', call_id: 'b', name: 'write_stdin', arguments: '{"session_id":987654321,"chars":""}' }) +
+    item({ type: 'function_call_output', call_id: 'b', output: '{"exit_code":0}' }))
+  const after = await scan()
+  assert.equal(after.cursor.counting.work?.verified, true)
+  assert.equal(JSON.stringify(before.cursor.counting.work), snapshot)
+  assert.ok(await new RolloutIndex().confirmForAction(after))
+})
+
 test('weight cache by input, speed by timed output, ignoring duplicated snapshots and tool wait', () => {
   const m = createEmptyMeter()
   assert.deepEqual(aggregate([m], []), { cachePct: null, tokensPerSecond: null, passed: 0, total: 0, failures: {}, samples: [] })

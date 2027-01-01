@@ -1,4 +1,5 @@
 import { assert, test } from 'orca/testing'
+import { readFileSync } from 'node:fs'
 import { buildBrakePrompt, buildQuickTaskPrompt, buildRelayLaunchPrompt, createEmptyMeter,
   evaluateHandoffText, observeRolloutEvent } from './rollout'
 import { markedPrompt } from './cli'
@@ -28,6 +29,25 @@ test('only English is opt-in and interpolation preserves model and project value
 })
 
 for (const cfg of [optedIn, english]) {
+  test('the documented stage handoff needs both the live marker and paired receipt in ' + cfg.language, () => {
+    const manual = readFileSync(new URL('../docs/' + cfg.language + '/RELAY.md', import.meta.url), 'utf8')
+    const example = /^```markdown\r?\n(# demo-app 1\/2 DONE[\s\S]*?)\r?\n```/m.exec(manual)?.[1]
+    const output = /`(\{"exit_code":0,"output":"RunjSmoke OK"\})`/.exec(manual)?.[1]
+    const cmd = 'java tests/RunjSmoke.java'
+    assert.ok(example && output && example.includes(cmd))
+    const c = newChain('ws', '/demo', null, 'demo-app', target, 'Parser\nCLI', cfg, 1000, 'before')
+    const m = submit(chainPrompt(c, cfg, true))
+    const check = (body: string) => advance(c, { body, hash: 'new', time: 1100 }, 1200, 24, m.counting.work)
+    const marked = example.replace(/^\[.+\]$/m, '<!-- codex-relay-guard: ' + c.marker + ' -->')
+    assert.ok('stop' in check(marked))
+    observeRolloutEvent(m, { type: 'response_item', payload: {
+      type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd }), call_id: 'smoke'
+    } })
+    observeRolloutEvent(m, { type: 'response_item', payload: { type: 'function_call_output', call_id: 'smoke', output } })
+    assert.ok('stop' in check(example))
+    assert.ok('next' in check(marked))
+  })
+
   test('launch, audit, grant and brake recognition in ' + cfg.language, () => {
     const mark = (s: string) => markedPrompt(marker, s, cfg.language)
     assert.ok(/等待用户确认|Wait for confirmation/.test(buildRelayLaunchPrompt('demo', cfg, target)))
@@ -63,6 +83,17 @@ for (const cfg of [optedIn, english]) {
     const c = newChain('ws', '/demo', null, 'demo', target, '任务A\nTask B', cfg, 1000, 'before')
     const prompt = chainPrompt(c, cfg)
     assert.ok(prompt.includes('任务A') && prompt.includes('Task B') && prompt.includes('xhigh'))
+    for (const text of [prompt, chainPrompt(c, cfg, true)]) {
+      const expected = cfg.language === 'en'
+        ? ['last edit finishes', 'complete tool receipts', 'final exit codes', 'explicit passing output',
+          'positive test count', 'each batch item', 'empty input', 'same handle', 'unknown results', 'For DONE only']
+        : ['最后一次编辑完成后', '完整工具回执', '最终退出码', '明确的通过输出', '非零用例统计', '逐项完整输出',
+          '空输入', '原句柄', '结果未知', '仅在 DONE 时']
+      for (const term of [...expected, 'java tests/RunjSmoke.java', 'python -I -B -m unittest discover -s tests', 'write_stdin'])
+        assert.ok(text.includes(term), term)
+      for (const marker of ['<!-- guard-check: passed -->', '<!-- codex-relay-guard: ' + c.marker + ' -->'])
+        assert.equal(text.split(marker).length, 2)
+    }
     assert.ok(boundInput(c, submit(markedPrompt(c.marker, prompt, cfg.language)), false))
     assert.equal(submit(chainPrompt(c, cfg, true)).counting.grantMarker, c.marker)
   })

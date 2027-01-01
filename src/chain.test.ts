@@ -7,6 +7,8 @@ import { assessRuntime } from './runtime'
 import { acceptedSteer } from './chat'
 import { planHint, TASK_PRESETS } from './launch'
 
+import * as examples from './check-evidence.fixtures'
+
 const verified = { pending: {}, paired: 1, changed: false, verified: true }
 const advance = (c: Chain, snap: ReturnType<typeof report>, at: number, limit: number) =>
   decide(c, snap, at, limit, verified)
@@ -20,6 +22,17 @@ function report(c: Chain, status = 'DONE') {
     body: ['# demo ' + (c.index + 1) + '/' + c.stages.length + ' ' + status,
       '<!-- codex-relay-guard: ' + c.marker + ' -->', '<!-- guard-check: passed -->',
       '## 当前进度', 'fixed', '## 已改文件', 'src/parser.ts', '## 验证结果', 'tests passed', '## 下一步清单', 'verify next component'].join('\n') }
+}
+
+for (const group of Object.values(examples)) for (const [id, expected, ...items] of group) {
+  test('stage evidence · ' + id, () => {
+    const m = createEmptyMeter(), c = create()
+    const grant = { type: 'message', role: 'user', content: chainPrompt(c, DEFAULT_SETTINGS, true) }
+    for (const payload of [grant, ...items]) observeRolloutEvent(m, { type: 'response_item', payload })
+    const work = m.counting.work!
+    assert.equal(work.verified === true, expected, id)
+    assert.equal('next' in decide(c, report(c), now, 24, work), expected, id)
+  })
 }
 
 test('both languages show the effective round and context limits independently for each grant', () => {
@@ -93,7 +106,8 @@ test('self-reported checks, invalid stage templates and duplicate markers cannot
   for (const work of [undefined, { ...verified, paired: 0 }, { ...verified, verified: false }]) {
     assert.ok('stop' in decide(c, doc, now, 24, work))
   }
-  for (const extra of ['<!-- codex-relay-guard: ' + c.marker + ' -->', ' <!-- guard-check: failed -->', '## 当前进度']) {
+  for (const extra of ['<!-- codex-relay-guard: ' + c.marker + ' -->', ' <!-- guard-check: failed -->',
+    'result <!-- guard-check: passed -->', '<!-- guard-check: passed -->', '## 当前进度']) {
     assert.ok('stop' in advance(c, { ...doc, body: doc.body + '\n' + extra }, now, 24))
   }
   for (const template of TASK_PRESETS) assert.ok(planHint(template.text + '\nImplement parser', 24))
@@ -148,8 +162,11 @@ test('only matched post-grant work is credited and invalidated by a later edit o
   call('exec_command', 'npm test')
   result('{"session_id":73,"output":"3 passed"}')
   assert.equal(work().verified, false)
-  call('exec_command', 'npm test')
-  result('Process exited with code 0')
+  for (const session_id of [9123, 73]) {
+    call('write_stdin', JSON.stringify({ session_id, chars: '' }))
+    result('Process exited with code 0')
+  }
+  assert.ok(work().verified)
   call('exec_command', 'echo npm test')
   result('Process exited with code 1')
   assert.equal(work().verified, true)
@@ -161,6 +178,9 @@ test('only matched post-grant work is credited and invalidated by a later edit o
   assert.equal(work().verified, false)
   call('mcp__agy_fast__run_checks', '{}')
   result('Checks: 2/2 passed')
+  assert.equal(work().verified, false)
+  call('mcp__agy_fast__run_checks', '{"commands":[{"command":"npm test"},{"command":"go vet ./..."}]}')
+  result('Checks: 2/2 passed')
   assert.ok(work().verified)
   call('exec_command', 'npm test')
   result('Process exited with code 1\n2 passed, 1 failed')
@@ -171,9 +191,9 @@ test('only matched post-grant work is credited and invalidated by a later edit o
   assert.ok(!JSON.stringify(work()).includes('parser'))
 })
 
-test('stage check command examples in both manuals match the rollout classifier', () => {
+test('additional runner and isolation forms with only a final zero exit', () => {
   const cases = [
-    [true, ['npm test', 'npm run test:unit', 'pnpm run typecheck', 'yarn build', 'npx vitest run',
+    [true, ['npm test', 'npm --prefix app test', 'npm run test:unit', 'pnpm run typecheck', 'yarn build', 'npx vitest run',
       'node --test', 'node node_modules/typescript/lib/tsc.js --noEmit', 'bun test', 'deno test', 'pnpm exec vitest',
       'pytest -q', 'uv run pytest', 'python3 -m unittest discover', 'python -m pytest', 'ruff check .', 'mypy src',
       'python3.12 -m pytest', 'py -3.12 -B -m unittest discover -s tests -v', 'uv run python -m pytest',
@@ -185,7 +205,7 @@ test('stage check command examples in both manuals match the rollout classifier'
       'gradle test', 'go test ./...', 'go vet ./...', 'cargo test --workspace', 'cargo check', 'cargo clippy',
       'dotnet test', 'dotnet.exe test', 'dotnet build', 'git diff --check', 'make test', 'orca plugin check .',
       'orca.exe plugin validate .', '/tools/pytest -q']],
-    [false, ['npm ci', 'npm --prefix app test', 'npx jest-cli --help && npm test', 'pytest.exe -q | tee log',
+    [false, ['npm ci', 'npx jest-cli --help && npm test', 'pytest.exe -q | tee log',
       'python -c "print(55)"', 'python -m unrelated pytest', 'pytest --collect-only', 'pytest --help', 'cargo test --no-run', 'npm test --if-present',
       'gradle build -x test', 'gradle test --dry-run',
       'mvn test -DskipTests', 'uv run echo pytest', 'npm test || true', 'python -m pytest; exit 0',

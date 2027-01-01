@@ -2348,15 +2348,19 @@ test('a missing reply with no new terminal remains unconfirmed after restart', a
 })
 
 
-function testEvidence(at: number) {
-  return [{ type: 'function_call', name: 'exec_command', arguments: '{"cmd":"npm test"}' },
-    { type: 'function_call_output', output: 'Process exited with code 0' }].map(payload =>
+function testEvidence(at: number, native?: 'pass' | 'empty') {
+  const cmd = native ? 'java tests/RunjSmoke.java' : 'npm test'
+  const output = native ? JSON.stringify({ exit_code: 0, output: native === 'pass' ? 'RunjSmoke OK' : 'Ran 0 tests' })
+    : 'Process exited with code 0'
+  return [{ type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd }) },
+    { type: 'function_call_output', output }].map(payload =>
       JSON.stringify({ timestamp: at, type: 'response_item', payload: { ...payload, call_id: 'verify' } }) + '\n').join('')
 }
 
 // All send and launch paths below are in-memory fakes. No real agent is addressed.
-for (const start of ['done', 'working']) {
-  test('ordinary Chat authorizes once and advances a naturally finished stage from ' + start, async () => {
+for (const mode of ['done', 'working', 'empty-native']) {
+  const start = mode === 'empty-native' ? 'done' : mode
+  test('ordinary Chat verifies a naturally finished stage exactly once · ' + mode, async () => {
     const f = makeFixture({ rounds: 18, tokens: 12000 })
     const now = Date.now()
     f.agent.terminalId = null
@@ -2390,7 +2394,7 @@ for (const start of ['done', 'working']) {
     const turn_id = start === 'done' ? 'implementation' : '1'
     if (start === 'done') appendFileSync(file, logEvent('task_started', now, { turn_id }) + model)
     const marker = submitted.match(/<!-- codex-relay-guard: [\da-f-]+ -->/)![0]
-    appendFileSync(file, inputEvent(submitted, now) + testEvidence(now) + usageEvent(now + 1, 22) + logEvent('task_complete', now + 2, { turn_id }))
+    appendFileSync(file, inputEvent(submitted, now) + testEvidence(now, mode === 'empty-native' ? 'empty' : 'pass') + usageEvent(now + 1, 22) + logEvent('task_complete', now + 2, { turn_id }))
     const doc = (step: number, mark: string) => ['# demo ' + step + '/2 DONE', mark, '<!-- guard-check: passed -->',
       '## 当前进度','implemented','## 已改文件','src/demo.ts','## 验证结果','tests passed','## 下一步清单',
       step === 1 ? 'Integrate and verify' : '无'].join('\n')
@@ -2398,6 +2402,14 @@ for (const start of ['done', 'working']) {
     f.agent.state = 'done'
     f.agent.stateStartedAt = now + 2
     const next = await w.request('guard.refresh')
+    if (mode === 'empty-native') {
+      assert.equal(next.recent[0].outcome, 'blocked')
+      assert.equal(launches, 0)
+      await w.request('guard.refresh')
+      assert.equal(launches, 0)
+      await w.deactivate()
+      return
+    }
     assert.equal(launches, 1, next.logs[0]?.message)
     assert.ok(launch.includes('当前阶段 2/2 Integrate and verify'))
     assert.ok(!launch.includes('等待用户确认'))

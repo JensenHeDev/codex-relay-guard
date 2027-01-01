@@ -1,7 +1,7 @@
 // Read-only local Codex session JSONL parser, rollout matcher, project-relay avoidance,
 // HANDOFF.md classifier, and Pirten-compliant prompt builders.
-import { checkInvocation } from './check-command'
-import { observeShell, unfinishedCommand, type ShellHints } from './background'
+import { observeWork, type Work } from './check-work'
+import { observeShell, type ShellHints } from './background'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -118,7 +118,7 @@ export interface RolloutCursor extends RolloutMeter {
     launchTurn?: number
     launchTask?: string
     // Only derived facts from matching calls made after the current grant.
-    work?: { pending: Record<string, 'edit' | 'check' | 'read'>; paired: number; changed: boolean; verified?: boolean }
+    work?: Work
     // Unlike lastEventAt, this excludes reconnects, repeated usage and metadata.
     progressAt?: number
     inputAt?: number
@@ -189,73 +189,6 @@ function programmingCall(payload: Record<string, unknown>) {
   if (!/^(?:functions\.)?exec$/.test(name)) return false
   const body = payload.input ?? payload.arguments
   return typeof body === 'string' && /\btools\.(?:exec_command|apply_patch|write_stdin|mcp__agy_fast__(?:read_slices|quick_outline|apply_edits|batch_search|run_checks))\s*\(/.test(body)
-}
-
-function workKind(payload: Record<string, unknown>): 'edit' | 'check' | 'read' {
-  const name = String(payload.name ?? '')
-  const input = String(payload.input ?? payload.arguments ?? '')
-  const raw = input.slice(0, 32768)
-  const wrapper = /^(?:functions\.)?exec$/.test(name)
-  if (/^(?:mcp__)?agy_fast(?:__|\.)run_checks$/.test(name) ||
-      (wrapper && /\btools\.mcp__agy_fast__run_checks\s*\(/.test(raw))) return 'check'
-  if (/^(?:functions\.)?(?:shell_command|shell|exec_command)$/.test(name) ||
-      (wrapper && /\btools\.exec_command\s*\(/.test(raw))) {
-    if (input.length === raw.length && checkInvocation(raw, wrapper)) return 'check'
-  }
-  if (!/HANDOFF\.md/i.test(raw) && (/(?:^|[._])(?:apply_patch|apply_edits)$/.test(name) ||
-      (wrapper && /\btools\.(?:apply_patch|mcp__agy_fast__apply_edits)\s*\(/.test(raw)))) return 'edit'
-  return 'read'
-}
-
-// Classify bounded result metadata in memory. Never persist commands or output.
-// An unfamiliar result cannot attest a successful check.
-function successfulResult(output: unknown, edit = false) {
-  if (typeof output !== 'string' || !output || output.length > 65536) return false
-  let text = output.replace(/^Script completed\r?\n(?:Wall time: [^\r\n]+\r?\n)?Output:\s*/, '').trim()
-  if (unfinishedCommand(text)) return false
-  let exited = false
-  if (text.startsWith('{')) {
-    try {
-      const result = JSON.parse(text)
-      if (result.isError || result.ok === false || result.success === false || result.session_id != null) return false
-      if ('exit_code' in result) {
-        if (result.exit_code !== 0) return false
-        exited = true
-        text = typeof result.output === 'string' ? result.output : ''
-      }
-    } catch { return false }
-  }
-  if (unfinishedCommand(text) || /^(?:BUILD FAILED|# tests 0|# cancelled [1-9]|\s*FATAL\b)/im.test(text) ||
-      /\b(?:Ran 0 tests?|no tests? (?:ran|collected|found)|collected 0 items|Tests run: 0|0 passed(?!,\s*[1-9])|no tests to run|tests are skipped)\b/i.test(text) ||
-      /\b(?:failures|errors)\s*[:=]\s*[1-9]|\bBUILD FAILURE\b|\b[1-9]\d* (?:failed|errors?)\b/i.test(text) ||
-      /exit(?:ed with)?[_ ]code["']?\s*[:=]?\s*-?[1-9]|"isError"\s*:\s*true|"ok"\s*:\s*false/i.test(text) ||
-      /^not ok\b|^\s*(?:FAIL(?:ED)?|ERROR)\b|# fail [1-9]/im.test(text)) return false
-  const summaries = [...text.matchAll(/^(?:Checks:\s*)?(\d+)\/(\d+) passed\b/gim)]
-  if (summaries.length) return summaries.every(([, passed, total]) => +passed > 0 && +passed === +total)
-  if (exited || /^(?:Chunk ID: [^\r\n]+\r?\n)?(?:Wall time: [^\r\n]+\r?\n)?(?:Process exited with code 0|exit[_ ]code\s*[:=]\s*0)\b/i.test(text)) return true
-  return edit ? /(?:"success"\s*:\s*true|^Success\. Updated the following files|^Applied edits to [1-9])/im.test(text)
-    : /^\s*[1-9]\d* passed\b/im.test(text)
-}
-
-function recordWork(c: RolloutCursor['counting'], payload: Record<string, unknown>, key: string,
-  call: boolean, pending: number) {
-  if (!c.work || typeof payload.call_id !== 'string' || !payload.call_id) return
-  const kind = c.work.pending[key]
-  if (call && !pending && !programmingCall(payload)) return
-  if (!call && !kind) return
-  // A cursor can be cloned for a speculative incremental read.
-  const w = c.work = { ...c.work, pending: { ...c.work.pending } }
-  if (call && !pending) w.pending[key] = workKind(payload)
-  else {
-    delete w.pending[key]
-    if (call || pending !== 1) return
-    w.paired++
-    if (kind === 'check') w.verified = successfulResult(payload.output)
-    if (kind === 'edit') {
-      w.changed ||= successfulResult(payload.output, true)
-      w.verified = undefined
-    }
-  }
 }
 
 function isUserInput(content: unknown): boolean {
@@ -483,7 +416,8 @@ export function observeRolloutEvent(meter: RolloutCursor, event: Record<string, 
       const key = kind + ':' + (typeof payload.call_id === 'string' ? payload.call_id : '')
       const pending = c.pending.get(key) ?? 0
       c.shell = observeShell(c.shell, payload, key, call, pending)
-      recordWork(c, payload, key, call, pending)
+      if (c.work && (!call || pending || programmingCall(payload)))
+        c.work = observeWork(c.work, payload, key, call, pending, c.lastTaskId, meter.meta?.cwd)
       if (call) {
         meter.toolCalls++
         if (programmingCall(payload)) meter.programTools++
@@ -677,7 +611,7 @@ export function evaluateHandoffText(text: string): HandoffEvaluation {
   }
 }
 
-export const CLOSE_TOOLS = '先取得每次已发工具调用的对应回执，不强行中断。已返回后台运行标识的命令无需等到退出，禁止反复轮询或重跑。短命令至多再做一次短时确认。未见最终结果要注明验证待核实、后续核对方法和并发风险，不得报通过或写 DONE。可能继续修改工作区且无法安全接续时标为 BLOCKED。'
+export const CLOSE_TOOLS = '先取得每次已发工具调用的对应回执，不强行中断。后台句柄仅表示已收到回执。收尾时禁止反复轮询或重跑，短命令至多用原句柄和空输入做一次短时 write_stdin 确认。未见最终结果要注明验证待核实、后续核对方法和并发风险，不得报通过或写 DONE。可能继续修改工作区且无法安全接续时标为 BLOCKED。'
 
 export function buildBrakePrompt(
   rounds: number,
